@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import base64
 import importlib.util
 import json
 import logging
@@ -16,6 +17,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from unittest import mock
+import urllib.parse
 import uuid
 
 
@@ -42,6 +44,31 @@ def _websockets_stubs():
         "websockets.asyncio.server": websockets_server,
         "websockets.exceptions": exceptions,
     }
+
+
+def _http_stubs():
+    """The two websockets modules process_request imports at call time, not at load time.
+
+    loaded_relay's stub package has no submodules, so a test that drives the HTTP push endpoint
+    has to supply these itself -- only the status code and the body matter to the callers here.
+    """
+    http11 = types.ModuleType("websockets.http11")
+
+    class Response:
+        def __init__(self, status_code, reason_phrase, headers, body):
+            self.status_code = status_code
+            self.reason_phrase = reason_phrase
+            self.headers = headers
+            self.body = body
+
+    http11.Response = Response
+    datastructures = types.ModuleType("websockets.datastructures")
+
+    class Headers(list):
+        pass
+
+    datastructures.Headers = Headers
+    return {"websockets.http11": http11, "websockets.datastructures": datastructures}
 
 
 @contextmanager
@@ -2418,6 +2445,10 @@ class RelaySubprocessConcurrencyTests(unittest.TestCase):
         self.assertIn("run_herdr", blocking)
         self.assertIn("read_pane", blocking)
         self.assertIn("get_all_agents", blocking)
+        self.assertIn("store_upload", blocking)
+        self.assertIn("upload_ssh", blocking)
+        self.assertIn("sweep_ended_uploads", blocking)
+        self.assertIn("expire_uploads", blocking)
 
         offenders = [
             f"{RELAY_PATH.name}:{line} {call}() inside async def {holder}()"
@@ -2440,6 +2471,801 @@ def _dotted(node):
     return None
 
 
+
+
+UPLOAD_CHUNK = 256 * 1024
+
+
+def upload_messages(upload_id, data, name="shot.png", pane_id="w1:p1", size=None):
+    msgs = [{"type": "upload_start", "pane_id": pane_id, "upload_id": upload_id,
+             "name": name, "size": len(data) if size is None else size}]
+    for seq, start in enumerate(range(0, len(data), UPLOAD_CHUNK)):
+        msgs.append({"type": "upload_chunk", "upload_id": upload_id, "seq": seq,
+                     "data": base64.b64encode(data[start:start + UPLOAD_CHUNK]).decode()})
+    msgs.append({"type": "upload_end", "upload_id": upload_id})
+    return [json.dumps(m) for m in msgs]
+
+
+class _LingeringWebSocket(_FakeWebSocket):
+    """Holds the connection open for `linger` seconds after its last message, so a timer can fire."""
+
+    def __init__(self, messages, linger):
+        super().__init__(messages)
+        self._linger = linger
+
+    async def __anext__(self):
+        try:
+            return next(self._messages)
+        except StopIteration:
+            await asyncio.sleep(self._linger)
+            raise StopAsyncIteration
+
+
+class RelayUploadTests(unittest.TestCase):
+    """The six upload messages, driven through handle_client the way a web client sends them."""
+
+    PANE = "w1:p1"
+    UPLOAD_ID = "upload-0001"
+
+    def run_client(self, relay, messages, ws=None):
+        ws = ws or _FakeWebSocket(messages)
+        with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()):
+            asyncio.run(relay.handle_client(ws))
+        return [json.loads(m) for m in ws.sent]
+
+    @contextmanager
+    def relay_with_root(self):
+        with loaded_relay() as relay, tempfile.TemporaryDirectory() as root:
+            relay.UPLOAD_ROOT = root
+            relay.known_panes.add(self.PANE)
+            yield relay
+
+    @staticmethod
+    def results(sent):
+        return [m for m in sent if m.get("type") == "upload_result"]
+
+    def spool_files(self, relay):
+        if not os.path.isdir(relay.UPLOAD_SPOOL_DIR):
+            return []
+        return os.listdir(relay.UPLOAD_SPOOL_DIR)
+
+    def test_a_small_file_lands_and_the_result_names_its_path(self):
+        data = b"\x89PNG small file"
+        with self.relay_with_root() as relay:
+            sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, data))
+
+            acks = [m for m in sent if m.get("type") == "upload_ack"]
+            self.assertEqual([a["received"] for a in acks], [0, len(data)])
+            self.assertTrue(all(a["upload_id"] == self.UPLOAD_ID for a in acks))
+            (result,) = self.results(sent)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["upload_id"], self.UPLOAD_ID)
+            path = result["path"]
+            self.assertEqual(Path(path).read_bytes(), data)
+            self.assertTrue(os.path.realpath(path).startswith(os.path.realpath(relay.UPLOAD_ROOT) + os.sep))
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertTrue(path.endswith("-shot.png"))
+
+    def test_a_file_over_two_chunks_is_reassembled_in_order(self):
+        data = os.urandom(300 * 1024)
+        with self.relay_with_root() as relay:
+            sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, data))
+
+            acks = [m["received"] for m in sent if m.get("type") == "upload_ack"]
+            self.assertEqual(acks, [0, UPLOAD_CHUNK, len(data)])
+            (result,) = self.results(sent)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(result["path"]).read_bytes(), data)
+
+    def test_an_empty_file_lands(self):
+        with self.relay_with_root() as relay:
+            sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, b""))
+
+            (result,) = self.results(sent)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(result["path"]).read_bytes(), b"")
+
+    def test_a_file_of_exactly_the_limit_lands_and_one_byte_more_is_refused(self):
+        with self.relay_with_root() as relay:
+            relay.UPLOAD_MAX_BYTES = 1000
+            exact = self.results(self.run_client(relay, upload_messages(self.UPLOAD_ID, b"x" * 1000)))
+            over = self.results(self.run_client(relay, upload_messages("upload-0002", b"x" * 1001)))
+
+            self.assertTrue(exact[0]["ok"], exact)
+            # Refused at upload_start. The chunks a careless client sends after it are refused
+            # too, as belonging to no upload, and nothing lands.
+            self.assertEqual(over[0], {"type": "upload_result", "upload_id": "upload-0002",
+                                       "ok": False, "error": "file is over the 1000-byte limit"})
+            self.assertFalse(any(r["ok"] for r in over))
+
+    def test_more_bytes_than_declared_is_refused(self):
+        with self.relay_with_root() as relay:
+            sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, b"x" * 20, size=10))
+
+            results = self.results(sent)
+            self.assertFalse(results[0]["ok"], results)
+            self.assertEqual(self.spool_files(relay), [])
+            self.assertEqual(list(Path(relay.UPLOAD_ROOT).rglob("*")), [])
+
+    def test_an_unknown_pane_is_refused(self):
+        with self.relay_with_root() as relay, mock.patch.object(relay, "audit") as audit:
+            sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, b"data", pane_id="w9:p9"))
+
+            results = self.results(sent)
+            self.assertFalse(results[0]["ok"])
+            self.assertIn("w9:p9", results[0]["error"])
+            audit.assert_not_called()
+
+    def test_a_chunk_out_of_order_is_refused(self):
+        with self.relay_with_root() as relay:
+            messages = [
+                json.dumps({"type": "upload_start", "pane_id": self.PANE,
+                            "upload_id": self.UPLOAD_ID, "name": "a.txt", "size": 4}),
+                json.dumps({"type": "upload_chunk", "upload_id": self.UPLOAD_ID, "seq": 1,
+                            "data": base64.b64encode(b"data").decode()}),
+            ]
+            sent = self.run_client(relay, messages)
+
+            (result,) = self.results(sent)
+            self.assertFalse(result["ok"])
+            self.assertEqual(self.spool_files(relay), [])
+
+    def test_a_second_upload_while_one_runs_is_refused(self):
+        with self.relay_with_root() as relay:
+            first = upload_messages(self.UPLOAD_ID, b"first")
+            second_start = upload_messages("upload-0002", b"second")[0]
+            sent = self.run_client(relay, [first[0], second_start, *first[1:]])
+
+            results = self.results(sent)
+            self.assertEqual([(r["upload_id"], r["ok"]) for r in results],
+                             [("upload-0002", False), (self.UPLOAD_ID, True)])
+            self.assertEqual(Path(results[1]["path"]).read_bytes(), b"first")
+
+    def test_uploads_off_refuses_and_advertises_nothing(self):
+        with self.relay_with_root() as relay:
+            relay.UPLOADS_ENABLED = False
+            sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, b"data"))
+
+            self.assertFalse(self.results(sent)[0]["ok"])
+            self.assertEqual(relay.upload_advert(), {})
+            self.assertEqual(list(Path(relay.UPLOAD_ROOT).rglob("*")), [])
+
+    def test_a_closed_connection_deletes_its_spool(self):
+        with self.relay_with_root() as relay:
+            messages = upload_messages(self.UPLOAD_ID, os.urandom(300 * 1024))[:2]
+            sent = self.run_client(relay, messages)
+
+            self.assertEqual(self.results(sent), [])
+            self.assertEqual(self.spool_files(relay), [])
+
+    def test_cancel_deletes_the_spool(self):
+        with self.relay_with_root() as relay:
+            messages = upload_messages(self.UPLOAD_ID, os.urandom(300 * 1024))[:2]
+            messages.append(json.dumps({"type": "upload_cancel", "upload_id": self.UPLOAD_ID}))
+            ws = _LingeringWebSocket(messages, linger=0.05)
+            spool_during = []
+
+            async def watch():
+                await asyncio.sleep(0.03)
+                spool_during.extend(self.spool_files(relay))
+
+            async def drive():
+                with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()):
+                    await asyncio.gather(relay.handle_client(ws), watch())
+
+            asyncio.run(drive())
+            self.assertEqual(spool_during, [])
+            self.assertEqual(self.results([json.loads(m) for m in ws.sent]), [])
+
+    def test_an_idle_upload_times_out_and_its_spool_goes(self):
+        with self.relay_with_root() as relay:
+            relay.UPLOAD_IDLE_SECONDS = 0.05
+            messages = upload_messages(self.UPLOAD_ID, b"data")[:1]
+            ws = _LingeringWebSocket(messages, linger=0.3)
+            sent = self.run_client(relay, messages, ws=ws)
+
+            (result,) = self.results(sent)
+            self.assertEqual(result, {"type": "upload_result", "upload_id": self.UPLOAD_ID,
+                                      "ok": False, "error": "upload timed out"})
+            self.assertEqual(self.spool_files(relay), [])
+
+    def test_a_remote_pane_pipes_the_bytes_over_ssh(self):
+        data = os.urandom(1000)
+        printed = "/home/u/.cache/herdr-remote/uploads/p-0123456789abcdef/x-shot.png"
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["stdin"] = kwargs["stdin"].read()
+            return subprocess.CompletedProcess(cmd, 0, stdout=(printed + "\n").encode(), stderr=b"")
+
+        with self.relay_with_root() as relay:
+            relay.pane_remote_map[self.PANE] = "user@box"
+            with mock.patch.object(relay.subprocess, "run", side_effect=fake_run):
+                sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, data))
+
+            (result,) = self.results(sent)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["path"], printed)
+            cmd = captured["cmd"]
+            self.assertEqual(cmd[:-1], ["ssh", *relay.SSH_BASE_ARGS, "user@box"])
+            self.assertTrue(cmd[-1].startswith("sh -c '"), cmd[-1])
+            self.assertTrue(cmd[-1].endswith("'"), cmd[-1])
+            self.assertEqual(captured["stdin"], data)
+            self.assertEqual(self.spool_files(relay), [])
+            self.assertEqual(list(Path(relay.UPLOAD_ROOT).rglob("*")), [])
+            self.assertEqual(relay.upload_ledger[0]["host"], "user@box")
+            self.assertEqual(relay.upload_ledger[0]["remote"], "user@box")
+
+    def test_a_failed_remote_write_is_refused_without_leaking_detail(self):
+        def fake_run(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"mkdir: /secret: denied")
+
+        with self.relay_with_root() as relay:
+            relay.pane_remote_map[self.PANE] = "user@box"
+            with mock.patch.object(relay.subprocess, "run", side_effect=fake_run):
+                sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, b"data"))
+
+            (result,) = self.results(sent)
+            self.assertFalse(result["ok"])
+            self.assertNotIn("secret", result["error"])
+            self.assertEqual(self.spool_files(relay), [])
+            self.assertEqual(relay.upload_ledger, [])
+
+    def test_a_finished_upload_is_audited_and_recorded(self):
+        with self.relay_with_root() as relay, mock.patch.object(relay, "audit") as audit:
+            relay.pane_refs_by_host["local"] = (None, {self.PANE: "id:abc"})
+            sent = self.run_client(relay, upload_messages(
+                self.UPLOAD_ID, b"data", name="Screenshot_20261020-101500.png"))
+
+            (result,) = self.results(sent)
+            audit.assert_called_once()
+            args = audit.call_args.args
+            self.assertEqual(args[0], "upload")
+            self.assertEqual(args[3], self.PANE)
+            # audit() keeps the first 120 characters of the detail, so the path has to lead it:
+            # behind the name, an ordinary screenshot's path was cut off the end of the line.
+            self.assertTrue(args[4].startswith(f"path={result['path']!r}"), args[4])
+            (entry,) = relay.upload_ledger
+            self.assertEqual(entry["host"], "local")
+            self.assertIsNone(entry["remote"])
+            self.assertEqual(entry["pane_id"], self.PANE)
+            self.assertEqual(entry["ref"], "id:abc")
+            self.assertEqual(entry["path"], result["path"])
+            self.assertTrue(relay.uploads.valid_entry(entry))
+            self.assertEqual(relay.uploads.load_ledger(relay.UPLOAD_LEDGER_FILE), [entry])
+
+    def test_a_spool_deleted_between_chunks_refuses_the_next_chunk(self):
+        # A second relay on the same HERDR_LOG_DIR empties the spool when it starts. Appending must
+        # not create the file again, or the later chunks alone would land as the whole file.
+        data = os.urandom(300 * 1024)
+        with self.relay_with_root() as relay:
+            append = relay.append_upload_spool
+            calls = []
+
+            def delete_before_second(path, chunk):
+                calls.append(path)
+                if len(calls) == 2:
+                    os.remove(path)
+                append(path, chunk)
+
+            with mock.patch.object(relay, "append_upload_spool", side_effect=delete_before_second):
+                sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, data))
+
+            results = self.results(sent)
+            self.assertFalse(results[0]["ok"], results)
+            self.assertFalse(any(r["ok"] for r in results), results)
+            self.assertEqual(list(Path(relay.UPLOAD_ROOT).rglob("*")), [])
+            self.assertEqual(relay.upload_ledger, [])
+
+    def test_the_spool_opens_in_binary_mode_where_the_platform_has_one(self):
+        # Without O_BINARY a Windows relay writes every \n as \r\n, and the size check then
+        # refuses almost every binary file as "upload incomplete".
+        fake_binary = 0x40000000
+        real_open = os.open
+        flags_seen = []
+
+        def recording_open(path, flags, *args):
+            flags_seen.append(flags)
+            return real_open(path, flags & ~fake_binary, *args)
+
+        with self.relay_with_root() as relay:
+            path = relay.create_upload_spool()
+            with mock.patch.object(relay.os, "O_BINARY", fake_binary, create=True), \
+                 mock.patch.object(relay.os, "open", side_effect=recording_open):
+                relay.append_upload_spool(path, b"a\nb")
+
+            self.assertEqual(Path(path).read_bytes(), b"a\nb")
+            (flags,) = flags_seen
+            self.assertTrue(flags & fake_binary, hex(flags))
+
+    def test_a_spool_whose_size_differs_from_the_declared_size_is_refused(self):
+        data = b"0123456789"
+        with self.relay_with_root() as relay, mock.patch.object(relay, "audit") as audit:
+            append = relay.append_upload_spool
+
+            def append_then_truncate(path, chunk):
+                append(path, chunk)
+                os.truncate(path, 4)
+
+            with mock.patch.object(relay, "append_upload_spool", side_effect=append_then_truncate):
+                sent = self.run_client(relay, upload_messages(self.UPLOAD_ID, data))
+
+            (result,) = self.results(sent)
+            self.assertEqual(result, {"type": "upload_result", "upload_id": self.UPLOAD_ID,
+                                      "ok": False, "error": "upload incomplete"})
+            self.assertEqual(list(Path(relay.UPLOAD_ROOT).rglob("*")), [])
+            self.assertEqual(relay.upload_ledger, [])
+            self.assertEqual(self.spool_files(relay), [])
+            audit.assert_not_called()
+
+    def test_the_snapshot_advertises_the_limit(self):
+        with loaded_relay() as relay:
+            ws = _FakeWebSocket([])
+            with mock.patch.object(relay, "sessions_message", return_value={"type": "sessions"}), \
+                 mock.patch.object(relay, "get_all_panes", return_value=([], [])), \
+                 mock.patch.object(relay, "refresh_spaces", return_value={"workspaces": [], "tabs": []}):
+                asyncio.run(relay.send_current_snapshot(ws))
+
+            (agents,) = [json.loads(m) for m in ws.sent if json.loads(m).get("type") == "agents"]
+            self.assertEqual(agents["upload_max_bytes"], relay.UPLOAD_MAX_BYTES)
+
+    def test_a_failed_pane_list_marks_the_host_not_ok(self):
+        with loaded_relay() as relay:
+            with mock.patch.object(relay, "run_herdr", return_value=""):
+                relay.list_panes_from_host()
+            self.assertIs(relay.pane_list_ok["local"], False)
+            empty = json.dumps({"result": {"panes": []}})
+            with mock.patch.object(relay, "run_herdr", return_value=empty):
+                relay.list_panes_from_host()
+            self.assertIs(relay.pane_list_ok["local"], True)
+
+    def test_a_herdr_error_reply_marks_the_host_not_ok(self):
+        # herdr prints its errors to stdout as JSON and exits 1, and run_herdr returns stdout
+        # whatever the exit code. Read as a pane list, that reply would say "no panes".
+        error = json.dumps({"error": {"code": "x", "message": "y"}})
+        with loaded_relay() as relay:
+            with mock.patch.object(relay, "run_herdr", return_value=error):
+                self.assertEqual(relay.list_panes_from_host(), ([], []))
+            self.assertIs(relay.pane_list_ok["local"], False)
+
+
+class RelayUploadConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    """Placing a file holds a thread of the executor the poll and every keystroke also use.
+
+    One upload per connection caps one client; nothing caps connections, and the remote branch
+    holds its thread for up to UPLOAD_SSH_TIMEOUT.
+    """
+
+    async def test_no_more_files_are_placed_at_once_than_there_are_slots(self):
+        with loaded_relay() as relay:
+            relay.known_panes.add("w1:p1")
+            live = 0
+            peak = 0
+            started = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+
+            def slow_store(spool_path, pane_id, name):
+                nonlocal live, peak
+                live += 1
+                peak = max(peak, live)
+                loop.call_soon_threadsafe(started.set)
+                # Blocking on purpose: this runs in a worker thread, as store_upload does.
+                release.wait(timeout=5)
+                live -= 1
+                return "/tmp/upload"
+
+            with mock.patch.object(relay, "store_upload", side_effect=slow_store), \
+                 mock.patch.object(relay, "spool_size", return_value=1), \
+                 mock.patch.object(relay, "create_upload_spool", return_value="/tmp/spool"), \
+                 mock.patch.object(relay, "append_upload_spool"), \
+                 mock.patch.object(relay, "delete_upload_spool"), \
+                 mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()):
+                clients = [_FakeWebSocket(upload_messages(f"upload-{i:04d}", b"x"))
+                           for i in range(relay.UPLOAD_STORE_SLOTS + 2)]
+                tasks = [asyncio.create_task(relay.handle_client(ws)) for ws in clients]
+                await asyncio.wait_for(started.wait(), timeout=5)
+                await asyncio.sleep(0.2)
+                self.assertLessEqual(peak, relay.UPLOAD_STORE_SLOTS)
+                release.set()
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
+
+            results = [json.loads(m) for ws in clients for m in ws.sent
+                       if json.loads(m).get("type") == "upload_result"]
+            # Every one of them still lands: a slot queues an upload, it does not refuse it.
+            self.assertEqual(len(results), len(clients))
+            self.assertTrue(all(r["ok"] for r in results), results)
+            self.assertLessEqual(peak, relay.UPLOAD_STORE_SLOTS)
+
+
+class RelayUploadSweepTests(unittest.TestCase):
+    """Rule 1 (the conversation ended) and rule 2 (the TTL) of the upload sweep, driven by hand.
+
+    Each test seeds the ledger and real folders under a temp UPLOAD_ROOT, then sets what a poll
+    would have recorded -- pane_list_ok and pane_refs_by_host -- before calling the sweep.
+    """
+
+    PANE = "w1:p1"
+    REF = "id:abc"
+
+    @contextmanager
+    def relay_with_root(self):
+        with loaded_relay() as relay, tempfile.TemporaryDirectory() as root:
+            relay.UPLOAD_ROOT = root
+            yield relay
+
+    def seed(self, relay, pane_id=PANE, ref=REF, host="local", session=None, at=None):
+        """One ledger entry, and its folder on disk when the host is local."""
+        folder = relay.uploads.folder_for_key(pane_id, ref)
+        remote = None if host == "local" else host
+        if remote is None:
+            os.makedirs(os.path.join(relay.UPLOAD_ROOT, folder), exist_ok=True)
+            Path(relay.UPLOAD_ROOT, folder, "a1b2c3d4-shot.png").write_bytes(b"x")
+        entry = {"host": host, "remote": remote, "session": session, "pane_id": pane_id,
+                 "folder": folder, "ref": ref, "path": f"/x/{folder}/a1b2c3d4-shot.png",
+                 "at": time.time() if at is None else at}
+        relay.upload_ledger.append(entry)
+        return entry
+
+    @staticmethod
+    def poll_saw(relay, host, live, ok=True):
+        relay.pane_list_ok[host] = ok
+        relay.pane_refs_by_host[host] = (relay.active_session_for(None if host == "local" else host),
+                                         dict(live))
+
+    def folder_exists(self, relay, entry):
+        return os.path.isdir(os.path.join(relay.UPLOAD_ROOT, entry["folder"]))
+
+    def test_a_closed_pane_loses_its_folder(self):
+        with self.relay_with_root() as relay:
+            entry = self.seed(relay)
+            self.poll_saw(relay, "local", {})
+            relay.sweep_ended_uploads()
+            self.assertFalse(self.folder_exists(relay, entry))
+            self.assertEqual(relay.upload_ledger, [])
+            self.assertEqual(relay.uploads.load_ledger(relay.UPLOAD_LEDGER_FILE), [])
+
+    def test_a_live_conversation_keeps_its_folder(self):
+        with self.relay_with_root() as relay:
+            entry = self.seed(relay)
+            self.poll_saw(relay, "local", {self.PANE: self.REF})
+            relay.sweep_ended_uploads()
+            self.assertTrue(self.folder_exists(relay, entry))
+            self.assertEqual(relay.upload_ledger, [entry])
+
+    def test_a_new_conversation_in_the_same_pane_ends_the_old_one(self):
+        with self.relay_with_root() as relay:
+            entry = self.seed(relay)
+            self.poll_saw(relay, "local", {self.PANE: "id:other"})
+            relay.sweep_ended_uploads()
+            self.assertFalse(self.folder_exists(relay, entry))
+
+    def test_a_failed_pane_list_deletes_nothing(self):
+        with self.relay_with_root() as relay:
+            entry = self.seed(relay)
+            self.poll_saw(relay, "local", {}, ok=False)
+            relay.sweep_ended_uploads(force=True)
+            self.assertTrue(self.folder_exists(relay, entry))
+            self.assertEqual(relay.upload_ledger, [entry])
+
+    def test_an_unrecorded_folder_survives(self):
+        with self.relay_with_root() as relay:
+            stray = os.path.join(relay.UPLOAD_ROOT, "s-" + "0" * 16)
+            os.makedirs(stray)
+            self.poll_saw(relay, "local", {})
+            relay.sweep_ended_uploads(force=True)
+            self.assertTrue(os.path.isdir(stray))
+
+    def test_an_entry_from_another_herdr_session_survives(self):
+        with self.relay_with_root() as relay:
+            relay.ACTIVE_SESSIONS[None] = "personal"
+            self.assertEqual(relay.active_session_for(None), "personal")
+            entry = self.seed(relay, session="work")
+            self.poll_saw(relay, "local", {})
+            relay.sweep_ended_uploads(force=True)
+            self.assertTrue(self.folder_exists(relay, entry))
+            self.assertEqual(relay.upload_ledger, [entry])
+
+    def test_a_folder_another_live_entry_uses_is_kept(self):
+        # Two herdr sessions can both hold a pane w1:p1 with no ref, and folder_for names both
+        # folders after the pane id alone, so they are one folder on disk.
+        with self.relay_with_root() as relay:
+            relay.ACTIVE_SESSIONS[None] = "personal"
+            ended = self.seed(relay, ref=None, session="personal")
+            other = self.seed(relay, ref=None, session="work")
+            self.assertEqual(ended["folder"], other["folder"])
+            self.poll_saw(relay, "local", {})
+            relay.sweep_ended_uploads()
+            self.assertTrue(self.folder_exists(relay, other))
+            self.assertEqual(relay.upload_ledger, [other])
+
+    def test_nothing_runs_again_until_the_panes_change(self):
+        with self.relay_with_root() as relay:
+            self.seed(relay, pane_id="w1:p9")
+            self.poll_saw(relay, "local", {self.PANE: self.REF})
+            calls = []
+            with mock.patch.object(relay.uploads, "delete_local_folders",
+                                   side_effect=lambda root, folders: calls.append(folders)):
+                relay.sweep_ended_uploads()
+                self.seed(relay, pane_id="w1:p8", ref="id:p8")
+                relay.sweep_ended_uploads()
+                self.assertEqual(len(calls), 1)
+                # The hourly force is what catches an entry the unchanged live set never revisits.
+                relay.sweep_ended_uploads(force=True)
+                self.assertEqual(len(calls), 2)
+
+    def test_panes_closed_while_the_relay_was_down_are_swept_on_the_first_good_poll(self):
+        with self.relay_with_root() as relay:
+            entry = self.seed(relay)
+            relay.uploads.save_ledger(relay.UPLOAD_LEDGER_FILE, list(relay.upload_ledger))
+            relay.upload_ledger[:] = relay.uploads.load_ledger(relay.UPLOAD_LEDGER_FILE)
+            self.assertEqual(relay.upload_ledger, [entry])
+            self.poll_saw(relay, "local", {})
+            relay.sweep_ended_uploads()
+            self.assertFalse(self.folder_exists(relay, entry))
+            self.assertEqual(relay.upload_ledger, [])
+
+    def test_a_remote_host_deletes_over_ssh(self):
+        with self.relay_with_root() as relay:
+            entry = self.seed(relay, host="user@box")
+            self.poll_saw(relay, "user@box", {})
+            with mock.patch.object(relay, "upload_ssh", return_value=(0, b"")) as ssh:
+                relay.sweep_ended_uploads()
+            ssh.assert_called_once()
+            remote, script = ssh.call_args.args[:2]
+            self.assertEqual(remote, "user@box")
+            self.assertIn(entry["folder"], script)
+            self.assertIn("rm -rf", script)
+            self.assertEqual(relay.upload_ledger, [])
+
+    def test_a_failed_remote_delete_keeps_the_entries_for_the_next_run(self):
+        with self.relay_with_root() as relay:
+            entry = self.seed(relay, host="user@box")
+            self.poll_saw(relay, "user@box", {})
+            for outcome in ({"return_value": (255, b"")}, {"side_effect": OSError("no ssh")},
+                            {"side_effect": subprocess.TimeoutExpired("ssh", 1)}):
+                with mock.patch.object(relay, "upload_ssh", **outcome):
+                    relay.sweep_ended_uploads(force=True)
+                self.assertEqual(relay.upload_ledger, [entry])
+            with mock.patch.object(relay, "upload_ssh", return_value=(0, b"")):
+                relay.sweep_ended_uploads(force=True)
+            self.assertEqual(relay.upload_ledger, [])
+
+    def test_a_pane_id_on_two_hosts_is_judged_per_host(self):
+        # Every herdr numbers its own panes, so w1:p1 exists on both. Here it is still running on
+        # this host and has closed on the remote one: only the remote entry may end.
+        with self.relay_with_root() as relay:
+            local = self.seed(relay, host="local")
+            remote = self.seed(relay, host="user@box")
+            self.poll_saw(relay, "local", {self.PANE: self.REF})
+            self.poll_saw(relay, "user@box", {})
+            with mock.patch.object(relay, "upload_ssh", return_value=(0, b"")) as ssh:
+                relay.sweep_ended_uploads()
+            ssh.assert_called_once()
+            self.assertEqual(ssh.call_args.args[0], "user@box")
+            self.assertTrue(self.folder_exists(relay, local))
+            self.assertEqual(relay.upload_ledger, [local])
+            self.assertNotIn(remote, relay.upload_ledger)
+
+    def test_a_good_pane_list_records_every_pane_and_its_ref_per_host(self):
+        listing = json.dumps({"result": {"panes": [
+            {"pane_id": "w1:p1", "agent": "claude", "agent_status": "idle",
+             "agent_session": {"kind": "id", "value": "abc", "agent": "claude"}},
+            {"pane_id": "w1:p2", "agent": "claude", "agent_status": "idle"},
+            {"pane_id": "w1:p3"},
+        ]}})
+        with loaded_relay() as relay, \
+             mock.patch.object(relay, "get_workspace_labels", return_value={}), \
+             mock.patch.object(relay, "get_agent_names", return_value={}):
+            with mock.patch.object(relay, "run_herdr", return_value=listing):
+                relay.list_panes_from_host(remote="user@box")
+            expected = {"w1:p1": "id:abc", "w1:p2": None, "w1:p3": None}
+            self.assertEqual(relay.live_upload_refs("user@box"), expected)
+            self.assertEqual(relay.live_upload_refs("local"), {})
+            with mock.patch.object(relay, "run_herdr", return_value=""):
+                relay.list_panes_from_host(remote="user@box")
+            self.assertEqual(relay.live_upload_refs("user@box"), expected)
+
+    def test_store_upload_names_the_folder_from_the_per_host_ref(self):
+        with self.relay_with_root() as relay:
+            relay.pane_refs_by_host["local"] = (None, {self.PANE: self.REF})
+            spool = os.path.join(relay.UPLOAD_ROOT, "spool.part")
+            Path(spool).write_bytes(b"x")
+            relay.store_upload(spool, self.PANE, "shot.png")
+            (entry,) = relay.upload_ledger
+            self.assertEqual(entry["ref"], self.REF)
+            self.assertEqual(entry["folder"], relay.uploads.folder_for_key(self.PANE, self.REF))
+
+    def test_expire_drops_entries_whose_folder_is_gone(self):
+        with self.relay_with_root() as relay:
+            kept = self.seed(relay, pane_id="w1:p1", ref=None)
+            gone = self.seed(relay, pane_id="w1:p2", ref=None)
+            shutil.rmtree(os.path.join(relay.UPLOAD_ROOT, gone["folder"]))
+            relay.expire_uploads()
+            self.assertEqual(relay.upload_ledger, [kept])
+            self.assertEqual(relay.uploads.load_ledger(relay.UPLOAD_LEDGER_FILE), [kept])
+
+    def test_expire_drops_entries_past_the_ttl_and_their_files(self):
+        with self.relay_with_root() as relay:
+            old_at = time.time() - relay.UPLOAD_TTL_HOURS * 3600 - 60
+            old = self.seed(relay, pane_id="w1:p1", ref=None, at=old_at)
+            fresh = self.seed(relay, pane_id="w1:p2", ref=None)
+            old_file = os.path.join(relay.UPLOAD_ROOT, old["folder"], "a1b2c3d4-shot.png")
+            os.utime(old_file, (old_at, old_at))
+            relay.expire_uploads()
+            self.assertFalse(self.folder_exists(relay, old))
+            self.assertEqual(relay.upload_ledger, [fresh])
+
+    def test_expire_runs_the_ttl_script_on_every_remote(self):
+        with self.relay_with_root() as relay:
+            relay.REMOTES = ["user@box", "user@other"]
+            relay.pane_list_ok.update({"user@box": True, "user@other": True})
+            with mock.patch.object(relay, "upload_ssh", side_effect=[OSError("down"), (0, b"")]) as ssh:
+                relay.expire_uploads()
+            self.assertEqual([c.args[0] for c in ssh.call_args_list], ["user@box", "user@other"])
+            self.assertIn(f"-mmin +{int(relay.UPLOAD_TTL_HOURS * 60)}", ssh.call_args.args[1])
+
+    def test_expire_skips_a_remote_whose_last_pane_list_was_not_good(self):
+        with self.relay_with_root() as relay:
+            relay.REMOTES = ["user@good", "user@failed", "user@unread"]
+            relay.pane_list_ok.update({"user@good": True, "user@failed": False})
+            with mock.patch.object(relay, "upload_ssh", return_value=(0, b"")) as ssh:
+                relay.expire_uploads()
+            self.assertEqual([c.args[0] for c in ssh.call_args_list], ["user@good"])
+
+    def test_the_sweep_scripts_get_a_short_ssh_timeout(self):
+        timeouts = []
+
+        def fake_run(cmd, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with self.relay_with_root() as relay:
+            relay.REMOTES = ["user@box"]
+            self.seed(relay, host="user@box")
+            self.poll_saw(relay, "user@box", {})
+            with mock.patch.object(relay.subprocess, "run", side_effect=fake_run):
+                relay.sweep_ended_uploads()
+                relay.expire_uploads()
+            self.assertEqual(relay.UPLOAD_SWEEP_SSH_TIMEOUT, 15)
+            self.assertEqual(timeouts, [relay.UPLOAD_SWEEP_SSH_TIMEOUT] * 2)
+
+    def run_polls(self, relay, count):
+        with mock.patch.object(relay, "get_all_panes", return_value=([], [])), \
+             mock.patch.object(relay, "probe_idle_questions", return_value={}), \
+             mock.patch.object(relay, "refresh_spaces", return_value={"workspaces": [], "tabs": []}), \
+             mock.patch.object(relay, "broadcast", new=mock.AsyncMock()), \
+             mock.patch.object(relay, "sweep_ended_uploads") as sweep, \
+             mock.patch.object(relay, "expire_uploads") as expire:
+            for _ in range(count):
+                asyncio.run(relay._poll_once())
+        return sweep, expire
+
+    def test_the_poll_sweeps_every_time_and_expires_on_the_first_poll(self):
+        with self.relay_with_root() as relay:
+            sweep, expire = self.run_polls(relay, 2)
+            self.assertEqual([c.kwargs for c in sweep.call_args_list],
+                             [{"force": True}, {"force": False}])
+            expire.assert_called_once_with()
+
+    def test_the_poll_expires_again_after_an_hour(self):
+        with self.relay_with_root() as relay:
+            self.run_polls(relay, 1)
+            relay._upload_expired_at -= relay.UPLOAD_EXPIRE_INTERVAL
+            sweep, expire = self.run_polls(relay, 1)
+            expire.assert_called_once_with()
+            sweep.assert_called_once_with(force=True)
+
+    def test_the_first_poll_empties_the_spool(self):
+        with self.relay_with_root() as relay:
+            os.makedirs(relay.UPLOAD_SPOOL_DIR, exist_ok=True)
+            Path(relay.UPLOAD_SPOOL_DIR, "left-over.part").write_bytes(b"x")
+            self.run_polls(relay, 1)
+            self.assertEqual(os.listdir(relay.UPLOAD_SPOOL_DIR), [])
+            Path(relay.UPLOAD_SPOOL_DIR, "in-flight.part").write_bytes(b"x")
+            self.run_polls(relay, 1)
+            self.assertEqual(os.listdir(relay.UPLOAD_SPOOL_DIR), ["in-flight.part"])
+
+    def test_nothing_runs_when_uploads_are_off(self):
+        with self.relay_with_root() as relay:
+            relay.UPLOADS_ENABLED = False
+            os.makedirs(relay.UPLOAD_SPOOL_DIR, exist_ok=True)
+            Path(relay.UPLOAD_SPOOL_DIR, "left-over.part").write_bytes(b"x")
+            sweep, expire = self.run_polls(relay, 1)
+            sweep.assert_not_called()
+            expire.assert_not_called()
+            self.assertEqual(os.listdir(relay.UPLOAD_SPOOL_DIR), ["left-over.part"])
+
+    def test_a_switch_during_the_pane_list_spares_the_new_sessions_uploads(self):
+        # The read starts under session A and a session_switch to B lands while it is in its
+        # worker thread. Judged against A's pane list, B's entry for w1:p5 would look closed.
+        listing = json.dumps({"result": {"panes": [
+            {"pane_id": "w1:p1", "agent": "claude", "agent_status": "idle"}]}})
+        with self.relay_with_root() as relay:
+            relay.ACTIVE_SESSIONS[None] = "A"
+            entry = self.seed(relay, pane_id="w1:p5", session="B")
+
+            def switch_mid_read(*args, **kwargs):
+                relay.ACTIVE_SESSIONS[None] = "B"
+                relay.POLL_GENERATION += 1
+                return listing
+
+            with mock.patch.object(relay, "run_herdr", side_effect=switch_mid_read), \
+                 mock.patch.object(relay, "get_workspace_labels", return_value={}), \
+                 mock.patch.object(relay, "get_agent_names", return_value={}), \
+                 mock.patch.object(relay, "probe_idle_questions", return_value={}), \
+                 mock.patch.object(relay, "refresh_spaces", return_value={"workspaces": [], "tabs": []}), \
+                 mock.patch.object(relay, "broadcast", new=mock.AsyncMock()):
+                asyncio.run(relay._poll_once())
+                relay.sweep_ended_uploads(force=True)
+            self.assertTrue(self.folder_exists(relay, entry))
+            self.assertEqual(relay.upload_ledger, [entry])
+            self.assertNotIn("local", relay.pane_refs_by_host)
+
+    def test_the_sweep_judges_entries_by_the_session_the_read_was_made_under(self):
+        with self.relay_with_root() as relay:
+            relay.ACTIVE_SESSIONS[None] = "B"
+            under_a = self.seed(relay, pane_id="w1:p1", ref="id:a", session="A")
+            under_b = self.seed(relay, pane_id="w1:p2", ref="id:b", session="B")
+            relay.pane_list_ok["local"] = True
+            relay.pane_refs_by_host["local"] = ("A", {})
+            relay.sweep_ended_uploads()
+            self.assertFalse(self.folder_exists(relay, under_a))
+            self.assertTrue(self.folder_exists(relay, under_b))
+            self.assertEqual(relay.upload_ledger, [under_b])
+
+    def test_store_upload_records_the_session_of_the_read(self):
+        with self.relay_with_root() as relay:
+            relay.ACTIVE_SESSIONS[None] = "personal"
+            relay.pane_refs_by_host["local"] = ("work", {self.PANE: self.REF})
+            spool = os.path.join(relay.UPLOAD_ROOT, "spool.part")
+            Path(spool).write_bytes(b"x")
+            relay.store_upload(spool, self.PANE, "shot.png")
+            (entry,) = relay.upload_ledger
+            self.assertEqual(entry["session"], "work")
+
+    def test_a_poll_a_switch_overtook_sweeps_nothing_and_claims_no_hour(self):
+        with self.relay_with_root() as relay:
+            def switch(_message):
+                relay.POLL_GENERATION += 1
+
+            with mock.patch.object(relay, "get_all_panes", return_value=([], [])), \
+                 mock.patch.object(relay, "probe_idle_questions", return_value={}), \
+                 mock.patch.object(relay, "refresh_spaces", return_value={"workspaces": [], "tabs": []}), \
+                 mock.patch.object(relay, "broadcast", new=mock.AsyncMock(side_effect=switch)), \
+                 mock.patch.object(relay, "sweep_ended_uploads") as sweep, \
+                 mock.patch.object(relay, "expire_uploads") as expire:
+                asyncio.run(relay._poll_once())
+            sweep.assert_not_called()
+            expire.assert_not_called()
+            sweep, expire = self.run_polls(relay, 1)
+            sweep.assert_called_once_with(force=True)
+            expire.assert_called_once_with()
+
+    def test_the_sweep_runs_after_the_snapshot_is_sent(self):
+        with self.relay_with_root() as relay:
+            order = []
+            with mock.patch.object(relay, "get_all_panes", return_value=([], [])), \
+                 mock.patch.object(relay, "probe_idle_questions", return_value={}), \
+                 mock.patch.object(relay, "refresh_spaces", return_value={"workspaces": [], "tabs": []}), \
+                 mock.patch.object(relay, "broadcast",
+                                   new=mock.AsyncMock(side_effect=lambda m: order.append(m["type"]))), \
+                 mock.patch.object(relay, "sweep_ended_uploads",
+                                   side_effect=lambda force: order.append("sweep")), \
+                 mock.patch.object(relay, "expire_uploads", side_effect=lambda: order.append("expire")):
+                asyncio.run(relay._poll_once())
+            self.assertEqual(order, ["agents", "sweep", "expire"])
+
+    def test_a_sweep_error_does_not_escape_into_the_poll(self):
+        with self.relay_with_root() as relay:
+            self.seed(relay)
+            self.poll_saw(relay, "local", {})
+            with mock.patch.object(relay.uploads, "delete_local_folders",
+                                   side_effect=PermissionError("denied")), \
+                 mock.patch.object(relay.uploads, "expire_local", side_effect=OSError("denied")):
+                relay.sweep_ended_uploads()
+                relay.expire_uploads()
 
 
 class RelayPaneReadSourceTests(unittest.TestCase):
@@ -2611,6 +3437,49 @@ class RelayPaneFieldTests(unittest.TestCase):
                          [("user", "does this work?"), ("assistant", "it does")])
         self.assertEqual(payload["total"], 2)
         self.assertFalse(payload["has_more"])
+
+    def test_get_history_reads_codex_rollouts_locally_and_over_ssh(self):
+        pane_id = "w0:p1"
+        session_id = "1b3d9f8a-2c4e-4a6b-8d0f-112233445566"
+        rows = [{"type": "response_item", "timestamp": "2026-10-23T12:00:00Z",
+                 "payload": {"type": "message", "role": role,
+                             "content": [{"type": kind, "text": text}]}}
+                for role, kind, text in (("user", "input_text", "does this work?"),
+                                         ("assistant", "output_text", "it does"))]
+        blob = ("\n".join(json.dumps(row) for row in rows) + "\n").encode()
+        frame = f"SIZE {len(blob)}\n".encode() + blob
+        for remote in (None, "build-box"):
+            with self.subTest(remote=remote), loaded_relay() as relay, \
+                 tempfile.TemporaryDirectory() as root:
+                directory = Path(root) / "2026" / "10" / "23"
+                directory.mkdir(parents=True)
+                (directory / f"rollout-2026-10-23T12-00-00-{session_id}.jsonl").write_bytes(blob)
+                relay.transcript.cache_clear()
+                relay.known_panes.add(pane_id)
+                relay.agent_cache[pane_id] = {"pane_id": pane_id, "agent": "codex"}
+                relay.pane_session_map[pane_id] = {
+                    "agent": "codex", "kind": "id", "value": session_id}
+                if remote:
+                    relay.pane_remote_map[pane_id] = remote
+                ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id})])
+                completed = subprocess.CompletedProcess([], 0, stdout=frame, stderr=b"")
+                with mock.patch.object(relay.transcript, "CODEX_ROOTS", [root]), \
+                     mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                     mock.patch.object(relay, "run_herdr") as herdr, \
+                     mock.patch.object(relay.subprocess, "run", return_value=completed) as ssh:
+                    asyncio.run(relay.handle_client(ws))
+                herdr.assert_not_called()
+                payload = json.loads(ws.sent[0])
+                self.assertEqual((payload["type"], payload["agent"], payload["unavailable"]),
+                                 ("history", "codex", None))
+                self.assertEqual([(m["role"], m["text"]) for m in payload["messages"]],
+                                 [("user", "does this work?"), ("assistant", "it does")])
+                if remote:
+                    ssh.assert_called_once()
+                    self.assertIn(f"rollout-*-{session_id}.jsonl", ssh.call_args.args[0][-1])
+                    self.assertNotIn(".claude", ssh.call_args.args[0][-1])
+                else:
+                    ssh.assert_not_called()
 
     def test_get_history_refuses_a_nonsense_cursor_type(self):
         pane_id = "w0:p1"
@@ -3342,6 +4211,55 @@ class ClaudeNumberedMenuTests(unittest.TestCase):
             message = relay.blocked_message("pane-1", "omp", "project", "local", CLAUDE_MENU)
             self.assertNotEqual(message["interaction"], "numbered")
 
+
+
+class GeminiNumberedMenuTests(unittest.TestCase):
+    """gemini-cli marks the selected option with `●` and often draws the menu inside a box, so
+    each row starts with the border `│`. The rows come from gemini-cli's own render snapshots."""
+
+    def test_reads_the_row_that_carries_the_dot_cursor(self):
+        screen = (
+            'Allow execution of MCP tool "test-tool" from server "test-server"?\n'
+            "\n"
+            "● 1. Allow once\n"
+            "  2. Allow tool for this session\n"
+            "  3. No, suggest changes (esc)\n"
+        )
+        with loaded_relay() as relay:
+            self.assertEqual(relay.detect_numbered_options(screen), [
+                "Allow once", "Allow tool for this session", "No, suggest changes (esc)",
+            ])
+
+    def test_reads_a_menu_drawn_inside_a_box(self):
+        screen = (
+            "╭──────────────────────────────────╮\n"
+            "│ Apply this change?               │\n"
+            "│                                  │\n"
+            "│ ● 1. Allow once                  │\n"
+            "│   2. Allow for this session      │\n"
+            "│   3. No, suggest changes (esc)   │\n"
+            "│                                  │\n"
+            "╰──────────────────────────────────╯\n"
+        )
+        with loaded_relay() as relay:
+            self.assertEqual(relay.detect_numbered_options(screen), [
+                "Allow once", "Allow for this session", "No, suggest changes (esc)",
+            ])
+
+    def test_joins_an_option_that_wraps_inside_the_box(self):
+        screen = (
+            "│ ● 1. Allow once                  │\n"
+            "│   2. Allow this command for all  │\n"
+            "│      future sessions             │\n"
+            "│   3. No, suggest changes (esc)   │\n"
+        )
+        with loaded_relay() as relay:
+            self.assertEqual(relay.detect_numbered_options(screen)[1],
+                             "Allow this command for all future sessions")
+
+    def test_a_single_boxed_number_is_not_a_menu(self):
+        with loaded_relay() as relay:
+            self.assertEqual(relay.detect_numbered_options("│ 1. only one │\n│ text │"), [])
 
 
 class AnswerKeyAfterMenuGoneTests(unittest.TestCase):
@@ -4233,6 +5151,301 @@ class QuestionProbeTests(unittest.TestCase):
                 found = relay.probe_idle_questions(panes)
             self.assertEqual(list(found), [("local", "w8:p1")])
 
+
+class RelayIdAllowlistTests(unittest.TestCase):
+    """Ids leave this relay into clients that interpolate them into markup and into JS strings.
+
+    The payloads below are the real exploit shape from GHSA-cxfh-cwv7-wvwm, not stand-ins: the
+    first one closes the quote of an inline `onclick` argument and runs its own statements, which
+    is why these tests assert the whole value is GONE rather than that some `<` was escaped -- an
+    HTML-escaped quote is decoded again before the handler is parsed, so escaping alone leaves a
+    working token exfiltration in place.
+    """
+
+    QUOTE_BREAKOUT = "x');window.__stolen__=localStorage.getItem('herdr_relay_token');//"
+    TAG_BREAKOUT = "x<img src=x onerror=alert(1)>"
+    REAL_IDS = ("w0:p1", "pane-7", "gone:pane", "w6:pH", "agent.worker_2-3")
+
+    @staticmethod
+    def _pane_list(*panes):
+        return json.dumps({"result": {"panes": list(panes)}})
+
+    @staticmethod
+    def _agent_pane(pane_id, **overrides):
+        pane = {"pane_id": pane_id, "agent": "claude", "agent_status": "idle",
+                "cwd": "/work/api", "workspace_id": "w1", "tab_id": "w1:t1"}
+        pane.update(overrides)
+        return pane
+
+    def test_a_real_id_passes_and_a_breakout_payload_does_not(self):
+        with loaded_relay() as relay:
+            for good in self.REAL_IDS:
+                with self.subTest(id=good):
+                    self.assertTrue(relay.valid_id(good))
+            refused = (
+                self.QUOTE_BREAKOUT, self.TAG_BREAKOUT, "w1:p1');alert(1)//",
+                'w1:p1"', "w1:p1 onload=alert(1)", "w1:p1`", "w1:p1\\", "", None,
+                ["w1:p1"], {"pane_id": "w1:p1"}, "x" * 129,
+            )
+            for bad in refused:
+                with self.subTest(id=bad):
+                    self.assertFalse(relay.valid_id(bad))
+
+    def test_a_trailing_newline_is_not_an_id(self):
+        """`$` also matches BEFORE a trailing newline; `fullmatch` does not.
+
+        A newline that rode through would be an unterminated string literal in every client that
+        builds a handler out of an id, so this is the one that must fail if the pattern is ever
+        rewritten as `re.match(... + "$")`.
+        """
+        with loaded_relay() as relay:
+            self.assertFalse(relay.valid_id("w1:p1\n"))
+            self.assertFalse(relay.valid_id("w1:p1\n');alert(1)//"))
+            self.assertFalse(relay.valid_id("w1:p1\r\n"))
+            # End to end as well, so the swap cannot survive anywhere between pattern and poll.
+            listing = self._pane_list(self._agent_pane("w1:p1\n"), self._agent_pane("w0:p1"))
+            with mock.patch.object(relay, "run_herdr",
+                                   side_effect=lambda *a, remote=None: listing
+                                   if a[:2] == ("pane", "list") else ""):
+                agents, _ = relay.list_panes_from_host()
+            self.assertEqual([a["pane_id"] for a in agents], ["w0:p1"])
+
+    def test_a_hostile_pane_id_from_pane_list_is_never_broadcast(self):
+        with loaded_relay(shell_panes="1") as relay:
+            listing = self._pane_list(
+                self._agent_pane(self.QUOTE_BREAKOUT),
+                self._agent_pane("w0:p1"),
+                self._agent_pane(self.TAG_BREAKOUT, agent=None, agent_status="unknown"),
+                self._agent_pane("w1:p2", agent=None, agent_status="unknown"),
+            )
+            with mock.patch.object(relay, "run_herdr",
+                                   side_effect=lambda *a, remote=None: listing
+                                   if a[:2] == ("pane", "list") else ""):
+                agents, shells = relay.list_panes_from_host()
+                relay.update_pane_maps(agents, shells)
+
+            self.assertEqual([a["pane_id"] for a in agents], ["w0:p1"])
+            self.assertEqual([s["pane_id"] for s in shells], ["w1:p2"])
+            self.assertEqual(relay.known_panes, {"w0:p1", "w1:p2"})
+            # The whole payload, not a fragment: a client decodes `&#39;` back to `'` before it
+            # parses the handler, so "the quote was escaped" is not a passing result.
+            outbound = json.dumps({"type": "agents", "agents": agents, "panes": shells})
+            self.assertNotIn(self.QUOTE_BREAKOUT, outbound)
+            self.assertNotIn("localStorage", outbound)
+            self.assertNotIn(self.TAG_BREAKOUT, outbound)
+
+    def test_a_hostile_grouping_id_blanks_the_chip_without_losing_the_pane(self):
+        """Drop the pane and the reader cannot answer it; drop its grouping and they only lose
+        the chip it sits under."""
+        with loaded_relay(shell_panes="1") as relay:
+            listing = self._pane_list(
+                self._agent_pane("w0:p1", workspace_id=self.QUOTE_BREAKOUT),
+                self._agent_pane("w1:p2", agent=None, agent_status="unknown",
+                                 tab_id=self.TAG_BREAKOUT),
+            )
+            with mock.patch.object(relay, "run_herdr",
+                                   side_effect=lambda *a, remote=None: listing
+                                   if a[:2] == ("pane", "list") else ""):
+                agents, shells = relay.list_panes_from_host()
+
+            self.assertEqual([a["pane_id"] for a in agents], ["w0:p1"])
+            self.assertEqual(agents[0]["workspace_id"], "")
+            self.assertEqual(agents[0]["tab_id"], "w1:t1")
+            self.assertEqual([s["pane_id"] for s in shells], ["w1:p2"])
+            self.assertEqual(shells[0]["tab_id"], "")
+            self.assertEqual(shells[0]["workspace_id"], "w1")
+
+    def test_a_hostile_workspace_or_tab_never_reaches_the_chip_strip(self):
+        with loaded_relay() as relay:
+            workspaces = {"result": {"workspaces": [
+                {"workspace_id": self.QUOTE_BREAKOUT, "label": "evil", "active_tab_id": "w9:t1"},
+                {"workspace_id": "w1", "label": "api", "active_tab_id": self.TAG_BREAKOUT},
+            ]}}
+            tabs = {"result": {"tabs": [
+                {"tab_id": self.TAG_BREAKOUT, "workspace_id": "w1", "label": "1"},
+                {"tab_id": "w1:t1", "workspace_id": self.QUOTE_BREAKOUT, "label": "1"},
+            ]}}
+
+            def herdr_stub(*args, remote=None, **kwargs):
+                if args[:2] == ("workspace", "list"):
+                    return json.dumps(workspaces)
+                if args[:2] == ("tab", "list"):
+                    return json.dumps(tabs)
+                return ""
+
+            with mock.patch.object(relay, "run_herdr", side_effect=herdr_stub):
+                spaces = relay.get_all_spaces()
+
+            self.assertEqual([w["workspace_id"] for w in spaces["workspaces"]], ["w1"])
+            self.assertEqual(spaces["workspaces"][0]["active_tab_id"], "")
+            self.assertEqual([t["tab_id"] for t in spaces["tabs"]], ["w1:t1"])
+            self.assertEqual(spaces["tabs"][0]["workspace_id"], "")
+            outbound = json.dumps(spaces)
+            self.assertNotIn(self.QUOTE_BREAKOUT, outbound)
+            self.assertNotIn(self.TAG_BREAKOUT, outbound)
+
+    def test_a_hostile_id_over_udp_is_dropped(self):
+        """UDP 8376 is bound to 127.0.0.1 with no token: anything on this host can push here."""
+        with loaded_relay() as relay:
+            plugin = relay.UDPPlugin()
+            hostile = {"type": "agent_event", "pane_id": self.QUOTE_BREAKOUT, "agent": "claude",
+                       "status": "blocked", "cwd": "/work/api", "project": "api"}
+            plugin.datagram_received(json.dumps(hostile).encode(), ("127.0.0.1", 51000))
+            plugin.datagram_received(b"{not json", ("127.0.0.1", 51000))
+            self.assertEqual(relay.event_queue.qsize(), 0)
+
+            legit = {**hostile, "pane_id": "gone:pane"}
+            plugin.datagram_received(json.dumps(legit).encode(), ("127.0.0.1", 51000))
+            self.assertEqual(relay.event_queue.qsize(), 1)
+            self.assertEqual(relay.event_queue.get_nowait()["pane_id"], "gone:pane")
+
+    def test_a_hostile_id_pushed_over_http_is_dropped(self):
+        with loaded_relay() as relay:
+            hostile = {"type": "agent_event", "pane_id": self.QUOTE_BREAKOUT, "agent": "claude",
+                       "status": "blocked", "cwd": "/work/api", "project": "api"}
+            legit = {**hostile, "pane_id": "pane-7"}
+
+            def push(event):
+                request = types.SimpleNamespace(
+                    path="/?d=" + urllib.parse.quote(json.dumps(event)),
+                    headers=types.SimpleNamespace(raw_items=lambda: ()),
+                )
+                with mock.patch.dict(sys.modules, _http_stubs(), clear=False):
+                    return asyncio.run(relay.process_request(None, request))
+
+            # Same 200 either way: the refusal is not an oracle for a prober on this port.
+            self.assertEqual(push(hostile).status_code, 200)
+            self.assertEqual(relay.event_queue.qsize(), 0)
+            self.assertEqual(push(legit).status_code, 200)
+            self.assertEqual(relay.event_queue.qsize(), 1)
+            self.assertEqual(relay.event_queue.get_nowait()["pane_id"], "pane-7")
+
+    def test_a_hostile_id_over_the_websocket_is_dropped(self):
+        with loaded_relay() as relay:
+            hostile = {"type": "agent_event", "pane_id": self.QUOTE_BREAKOUT, "agent": "claude",
+                       "status": "blocked", "cwd": "/work/api", "project": "api"}
+            ws = _FakeWebSocket(
+                [json.dumps(hostile), json.dumps({**hostile, "pane_id": "w0:p1"})],
+                headers={"X-Herdr-Remote-Command": "1"},
+            )
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()):
+                asyncio.run(relay.handle_client(ws))
+            self.assertEqual(relay.event_queue.qsize(), 1)
+            self.assertEqual(relay.event_queue.get_nowait()["pane_id"], "w0:p1")
+
+    def test_a_refused_id_is_logged_once_rather_than_every_poll(self):
+        with loaded_relay() as relay:
+            relay.log.disabled = False
+            listing = self._pane_list(self._agent_pane(self.QUOTE_BREAKOUT))
+            with mock.patch.object(relay, "run_herdr",
+                                   side_effect=lambda *a, remote=None: listing
+                                   if a[:2] == ("pane", "list") else ""):
+                with self.assertLogs("herdr-relay", level="WARNING") as logs:
+                    for _ in range(5):
+                        relay.list_panes_from_host()
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn("pane_id", logs.output[0])
+
+
+class RelayIdAllowlistEventQueueTests(unittest.IsolatedAsyncioTestCase):
+    """The queue is where UDP, HTTP and WebSocket meet, so it is gated on the way out too."""
+
+    async def test_the_consumer_drops_an_id_that_reached_the_queue(self):
+        with loaded_relay() as relay:
+            pane_id = RelayIdAllowlistTests.QUOTE_BREAKOUT
+            event = {"type": "agent_event", "pane_id": pane_id, "agent": "claude",
+                     "status": "blocked", "cwd": "/work/api", "project": "api", "host": "local"}
+            with mock.patch.object(relay, "get_all_panes", return_value=([], [])), \
+                 mock.patch.object(relay, "read_pane", return_value="Deploy to prod?"), \
+                 mock.patch.object(relay, "send_web_push", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "broadcast", new=mock.AsyncMock()) as broadcast:
+                task = asyncio.create_task(relay.event_push())
+                try:
+                    await relay.event_queue.put(event)
+                    await asyncio.sleep(0.05)
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+            broadcast.assert_not_awaited()
+            self.assertNotIn(pane_id, relay.agent_cache)
+            self.assertNotIn(pane_id, relay.known_panes)
+            self.assertNotIn(pane_id, relay.last_blocked_prompts)
+
+    async def test_a_legitimate_event_still_goes_all_the_way_through(self):
+        for pane_id in ("w0:p1", "pane-7", "gone:pane"):
+            with self.subTest(pane_id=pane_id), loaded_relay() as relay:
+                event = {"type": "agent_event", "pane_id": pane_id, "agent": "claude",
+                         "status": "idle", "cwd": "/work/api", "project": "api",
+                         "host": "local"}
+                seen = asyncio.Event()
+                messages = []
+
+                async def capture(message):
+                    messages.append(message)
+                    if message.get("type") == "agent_update":
+                        seen.set()
+
+                with mock.patch.object(relay, "get_all_panes", return_value=([], [])), \
+                     mock.patch.object(relay, "broadcast", side_effect=capture):
+                    task = asyncio.create_task(relay.event_push())
+                    try:
+                        await relay.event_queue.put(event)
+                        await asyncio.wait_for(seen.wait(), timeout=1)
+                    finally:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+
+                update = next(m for m in messages if m["type"] == "agent_update")
+                self.assertEqual(update["agent"]["pane_id"], pane_id)
+                self.assertEqual(relay.agent_cache[pane_id]["pane_id"], pane_id)
+
+
+class RelayWebSocketTokenTests(unittest.TestCase):
+    """A socket carries the token whatever path it names.
+
+    The asset exemption exists so a browser can fetch the stylesheet and the scripts before it has
+    authenticated. It was read before the upgrade header, so a handshake that named an exempt path
+    skipped the token and reached the command surface, which types into every pane.
+    """
+
+    HANDSHAKE = (("upgrade", "websocket"), ("origin", "http://localhost:8375"))
+
+    def request(self, path, headers=()):
+        return types.SimpleNamespace(
+            path=path,
+            headers=types.SimpleNamespace(raw_items=lambda: tuple(headers)),
+        )
+
+    def answer(self, relay, request):
+        with mock.patch.dict(sys.modules, _http_stubs(), clear=False):
+            return asyncio.run(relay.process_request(None, request))
+
+    def test_a_handshake_on_an_asset_path_still_needs_the_token(self):
+        for path in ("/app.css", "/js/cards.js", "/sw.js", "/manifest.webmanifest", "/logo.svg"):
+            with self.subTest(path=path), loaded_relay(relay_token="secret") as relay:
+                answer = self.answer(relay, self.request(path, self.HANDSHAKE))
+                self.assertIsNotNone(answer, f"{path} opened a socket with no token")
+                self.assertEqual(answer.status_code, 401)
+
+    def test_a_handshake_with_the_token_proceeds_on_any_path(self):
+        for path in ("/?token=secret", "/app.css?token=secret"):
+            with self.subTest(path=path), loaded_relay(relay_token="secret") as relay:
+                self.assertIsNone(self.answer(relay, self.request(path, self.HANDSHAKE)))
+
+    def test_a_plain_asset_fetch_still_needs_no_token(self):
+        """What the exemption is for: the page's own files load before anything has a cookie."""
+        with loaded_relay(relay_token="secret") as relay:
+            for path in ("/app.css", "/js/cards.js", "/sw.js"):
+                answer = self.answer(relay, self.request(path))
+                self.assertEqual(answer.status_code, 200, path)
+            self.assertEqual(self.answer(relay, self.request("/")).status_code, 401)
+
+    def test_a_tokenless_relay_still_opens_a_socket(self):
+        with loaded_relay() as relay:
+            self.assertIsNone(self.answer(relay, self.request("/", self.HANDSHAKE)))
 
 
 if __name__ == "__main__":

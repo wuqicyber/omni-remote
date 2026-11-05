@@ -4,12 +4,17 @@ Two separate claims. That every file the page asks for is reachable -- which use
 hand-maintained table and is why an asset could work on Cloudflare Pages and 404 over a tunnel.
 And that widening it to a directory did not also widen it into the filesystem, or past the token.
 """
+import asyncio
 import os
 import pathlib
 import re
+import sys
+import types
 import unittest
+from unittest import mock
+from urllib.parse import urlsplit
 
-from test_herdr_relay import loaded_relay
+from test_herdr_relay import _http_stubs, loaded_relay
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
@@ -25,16 +30,30 @@ def referenced_assets():
     """
     found = set(re.findall(r'<link rel="stylesheet" href="([^"]+)"', INDEX))
     found |= set(re.findall(r'<script src="([^"]+)"></script>', INDEX))
-    found |= set(re.findall(r'<link rel="(?:icon|apple-touch-icon)"[^>]*href="([^"]+)"', INDEX))
+    found |= set(re.findall(r'<link rel="(?:icon|apple-touch-icon|manifest)"[^>]*href="([^"]+)"', INDEX))
     paths = set()
     for ref in found:
         if ref.startswith(("http://", "https://", "data:")):
             continue
-        paths.add(ref if ref.startswith("/") else "/" + ref.lstrip("./"))
+        path = urlsplit(ref).path
+        paths.add(path if path.startswith("/") else "/" + path.lstrip("./"))
     return paths
 
 
 class WebAssetRoutingTests(unittest.TestCase):
+    def test_versioned_theme_assets_are_served_without_a_token(self):
+        """A new query bypasses stale browser caches, but the relay still resolves the same file."""
+        with loaded_relay(relay_token="test-token") as relay:
+            for path in ("app.css", "js/theme.js", "js/state.js"):
+                with self.subTest(path=path):
+                    request = types.SimpleNamespace(
+                        path="/" + path + "?v=themes-1",
+                        headers=types.SimpleNamespace(raw_items=lambda: ()))
+                    with mock.patch.dict(sys.modules, _http_stubs(), clear=False):
+                        response = asyncio.run(relay.process_request(None, request))
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.body, (WEB / path).read_bytes())
+
     def test_every_asset_the_page_loads_is_served(self):
         """The failure this replaces: add a file to web/, forget the relay, ship it broken."""
         assets = referenced_assets()
@@ -45,10 +64,10 @@ class WebAssetRoutingTests(unittest.TestCase):
                     self.assertIsNotNone(relay.web_asset(path), f"{path} is not served")
 
     def test_the_scripts_are_not_cached_forever(self):
-        """app.css and js/*.js change under a fixed name; immutable would pin browsers to them."""
+        """app.css, js/*.js and the manifest change under a fixed name; immutable would pin them."""
         with loaded_relay() as relay:
             for path in sorted(referenced_assets()):
-                if not path.endswith((".css", ".js")):
+                if not path.endswith((".css", ".js", ".webmanifest")):
                     continue
                 with self.subTest(path=path):
                     _, _, cache = relay.web_asset(path)
@@ -65,7 +84,8 @@ class WebAssetRoutingTests(unittest.TestCase):
         with loaded_relay() as relay:
             for path, expected in [("/app.css", "text/css"),
                                    ("/js/state.js", "text/javascript"),
-                                   ("/logo.svg", "image/svg+xml")]:
+                                   ("/logo.svg", "image/svg+xml"),
+                                   ("/manifest.webmanifest", "application/manifest+json")]:
                 with self.subTest(path=path):
                     self.assertIn(expected, relay.web_asset(path)[1])
 
@@ -128,14 +148,37 @@ class WebAssetContainmentTests(unittest.TestCase):
 
 
 class WebAssetAuthTests(unittest.TestCase):
+    """A browser fetches the stylesheet and the scripts before it can authenticate.
+
+    Asserted through process_request rather than against the source line that spells the rule:
+    what matters is which requests the relay answers without a token, and the exemption has to
+    stay narrow enough that index.html and a WebSocket handshake are not among them.
+    """
+
+    def answer(self, relay, path, headers=()):
+        request = types.SimpleNamespace(
+            path=path,
+            headers=types.SimpleNamespace(raw_items=lambda: tuple(headers)),
+        )
+        with mock.patch.dict(sys.modules, _http_stubs(), clear=False):
+            return asyncio.run(relay.process_request(None, request))
+
     def test_assets_are_exempt_from_the_token_but_the_app_is_not(self):
-        """A browser fetches the stylesheet and the scripts before it can authenticate."""
-        source = (ROOT / "relay" / "herdr_relay.py").read_text(encoding="utf-8")
-        # The exemption is written as an extra condition on the auth branch, so it can only ever
-        # widen to what web_asset resolves -- and web_asset refuses index.html.
-        self.assertIn(
-            "if AUTH_TOKEN and request_path not in public_paths and web_asset(request_path) is None:",
-            source)
+        with loaded_relay(relay_token="secret") as relay:
+            for path in ("/app.css", "/js/cards.js", "/logo.svg"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.answer(relay, path).status_code, 200)
+            for path in ("/", "/index.html"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.answer(relay, path).status_code, 401)
+
+    def test_the_exemption_does_not_reach_a_websocket_handshake(self):
+        """A socket is not a file fetch, and it lands on the surface that types into panes."""
+        with loaded_relay(relay_token="secret") as relay:
+            answer = self.answer(relay, "/app.css",
+                                 (("upgrade", "websocket"), ("origin", "http://localhost:8375")))
+            self.assertIsNotNone(answer)
+            self.assertEqual(answer.status_code, 401)
 
 
 if __name__ == "__main__":

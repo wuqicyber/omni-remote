@@ -86,6 +86,43 @@ check("binds a key only once",
       shortcuts([("No (n)", nil), ("Reject (n)", nil)]) == ["n", "-"])
 check("gives an option past 9 with no hint no key", shortcuts([("Green", 12)]) == ["-"])
 
+func ansiFixture(_ name: String) -> [String] {
+    let url = root.appendingPathComponent("fixtures/\(name).ansi")
+    return (try? String(contentsOf: url, encoding: .utf8))?.components(separatedBy: .newlines) ?? []
+}
+
+let trust = detectChoiceMenu(plain: fixture("claude-trust"), ansi: [])
+check("reads a list with a cursor and no numbers",
+      trust == ChoiceMenu(choices: ["No, exit", "Yes, I trust this folder"], selected: 0, horizontal: false),
+      "got \(String(describing: trust))")
+let row = detectChoiceMenu(plain: fixture("opencode-choices"), ansi: ansiFixture("opencode-choices"))
+check("reads choices side by side, with the selected one from its colour",
+      row == ChoiceMenu(choices: ["Allow once", "Allow always", "Reject"], selected: 0, horizontal: true),
+      "got \(String(describing: row))")
+let inline = detectChoiceMenu(plain: fixture("opencode-choices-inline-hints"),
+                              ansi: ansiFixture("opencode-choices-inline-hints"))
+check("leaves out key hints drawn far to the right on the same row as the choices",
+      inline == ChoiceMenu(choices: ["Allow once", "Allow always", "Reject"], selected: 0, horizontal: true),
+      "got \(String(describing: inline))")
+let pair = ["  \u{1B}[48;2;30;30;30m  \u{1B}[48;2;200;0;0m Yes \u{1B}[48;2;30;30;30m   No                \u{1B}[0m"]
+check("finds the selected one of two choices side by side",
+      detectChoiceMenu(plain: ["  Yes   No"], ansi: pair)
+          == ChoiceMenu(choices: ["Yes", "No"], selected: 0, horizontal: true))
+// A foreground colour whose components stray into the background codes, as a grey such as
+// 38;2;107;114;128 does, must not look like a background of its own and split the row.
+let foreground = ["  \u{1B}[48;2;30;30;30m  \u{1B}[48;2;200;0;0m Yes \u{1B}[48;2;30;30;30m  \u{1B}[38;2;107;114;128mNo\u{1B}[48;2;30;30;30m                \u{1B}[0m"]
+check("reads a row whose text colour carries background-looking numbers",
+      detectChoiceMenu(plain: ["  Yes   No"], ansi: foreground)
+          == ChoiceMenu(choices: ["Yes", "No"], selected: 0, horizontal: true))
+check("reads no choice menu from a plain row with no colour",
+      detectChoiceMenu(plain: fixture("opencode-choices"), ansi: []) == nil)
+check("reads no choice menu where there is a numbered menu",
+      detectChoiceMenu(plain: fixture("wrapped-grant"), ansi: []) == nil)
+check("presses Right twice and Enter to pick the third of three side by side",
+      row.map { keys(toChoose: 2, in: $0) } == ["Right", "Right", "Enter"])
+check("presses Down and Enter to pick the second of a list",
+      trust.map { keys(toChoose: 1, in: $0) } == ["Down", "Enter"])
+
 let question = fixture("question-with-descriptions")
 let excerpt = promptExcerpt(question, menuOptions(question))
 check("starts the card text below the divider",
@@ -97,6 +134,23 @@ check("sees that a new prompt replaced the one on the card",
       !promptStillShown(excerpt, lines: fixture("second-question")))
 check("sees that the prompt is gone", !promptStillShown(excerpt, lines: ["$ "]))
 check("never matches a card with no prompt", !promptStillShown(nil, lines: question))
+
+check("plays its own sound when macOS will not play one",
+      Quiet.playsOwnSound(macOSPlaysSound: false, soundWanted: true))
+check("leaves the sound to macOS when macOS will play one",
+      !Quiet.playsOwnSound(macOSPlaysSound: true, soundWanted: true))
+check("stays silent when the Sound toggle is off",
+      !Quiet.playsOwnSound(macOSPlaysSound: false, soundWanted: false))
+check("keeps the keyboard off a card when the setting is off",
+      !mayTakeKeyboard(enabled: false, secondsSinceKeyDown: 60))
+check("gives a card the keyboard when the setting is on and nobody is typing",
+      mayTakeKeyboard(enabled: true, secondsSinceKeyDown: 2))
+check("keeps the keyboard off a card while you type in another app",
+      !mayTakeKeyboard(enabled: true, secondsSinceKeyDown: 1.9))
+check("gives a card the keyboard when you press the shortcut, with the setting off",
+      mayTakeKeyboard(enabled: false, secondsSinceKeyDown: 60, askedByShortcut: true))
+check("gives a card the keyboard when you press the shortcut, while you type",
+      mayTakeKeyboard(enabled: true, secondsSinceKeyDown: 0, askedByShortcut: true))
 
 print(failures == 0 ? "PromptScan tests passed" : "PromptScan tests: \(failures) failed")
 exit(failures == 0 ? 0 : 1)

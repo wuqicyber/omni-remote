@@ -14,19 +14,9 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="theme-color" content="#f5f5f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
-<!-- The pin, before anything paints: someone who chose Dark must not be shown the OS's Light
-     first. Inline because this app is one file with no build step and no CSP to satisfy, and a
-     BARE string rather than JSON -- setTheme writes the same three words, and JSON.stringify
-     would store `"dark"` with the quotes and silently stop this from ever firing. Someone on
-     Auto -- the default -- needs none of it: `color-scheme: light dark` below gets their first
-     paint right with no JavaScript at all. -->
-<script>
-try {
-  var pinned = localStorage.getItem('herdr_theme');
-  if (pinned === 'dark' || pinned === 'light') document.documentElement.dataset.theme = pinned;
-} catch (e) {}  // Safari private mode throws on localStorage; Auto is the right fallback anyway.
-</script>
-<link rel="manifest" href="data:application/json,{&quot;name&quot;:&quot;herdr-remote&quot;,&quot;short_name&quot;:&quot;herdr&quot;,&quot;start_url&quot;:&quot;/&quot;,&quot;display&quot;:&quot;standalone&quot;,&quot;background_color&quot;:&quot;%230a0a0a&quot;,&quot;theme_color&quot;:&quot;%230a0a0a&quot;,&quot;icons&quot;:[{&quot;src&quot;:&quot;/icon-192.png&quot;,&quot;sizes&quot;:&quot;192x192&quot;,&quot;type&quot;:&quot;image/png&quot;},{&quot;src&quot;:&quot;/icon-512.png&quot;,&quot;sizes&quot;:&quot;512x512&quot;,&quot;type&quot;:&quot;image/png&quot;,&quot;purpose&quot;:&quot;any maskable&quot;},{&quot;src&quot;:&quot;/logo.svg&quot;,&quot;sizes&quot;:&quot;any&quot;,&quot;type&quot;:&quot;image/svg+xml&quot;}]}">
+<!-- Blocking, before the stylesheet: restore a saved appearance before the first paint. -->
+<script src="js/theme.js?v=themes-1"></script>
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
@@ -36,7 +26,7 @@ import { play, bind } from './js/cuelume.js';
 window.cue = play;
 document.addEventListener('DOMContentLoaded', () => bind());
 </script>
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=themes-1">
 </head>
 <body>
 
@@ -62,8 +52,20 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <button type="button" role="radio" data-theme-choice="auto" aria-checked="true" onclick="setTheme('auto')">Auto</button>
       <button type="button" role="radio" data-theme-choice="light" aria-checked="false" onclick="setTheme('light')">Light</button>
       <button type="button" role="radio" data-theme-choice="dark" aria-checked="false" onclick="setTheme('dark')">Dark</button>
+      <button type="button" role="radio" data-theme-choice="custom" aria-checked="false" onclick="setTheme('custom')" disabled>Custom</button>
     </div>
     <div class="hint">Auto follows the system. <span id="themeResolved"></span></div>
+    <details class="theme-editor">
+      <summary>Customize colors</summary>
+      <p class="hint" id="customThemeHint">Edit or paste a palette JSON, then apply to enable Custom. Use #RRGGBB colors with at least 4.5:1 text contrast. This changes the web interface and history, not live terminal colors.</p>
+      <label for="themePalette">Palette JSON</label>
+      <textarea id="themePalette" rows="14" maxlength="4096" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-describedby="customThemeHint themeStatus" aria-invalid="false"></textarea>
+      <div class="theme-actions">
+        <button type="button" onclick="applyCustomTheme()">Apply custom colors</button>
+        <button type="button" class="theme-reset" onclick="resetCustomTheme()">Reset custom colors</button>
+      </div>
+      <p class="hint" id="themeStatus" role="status" aria-live="polite"></p>
+    </details>
   </div>
   <div class="setting-group">
     <label for="relayUrl">Relay URL</label>
@@ -145,6 +147,10 @@ document.addEventListener('DOMContentLoaded', () => bind());
   <div class="qa-hint qa-error send-error" id="sendError" role="alert" hidden></div>
   <div class="term-input">
     <button class="term-cmd" onclick="openCommandPalette()" aria-label="Commands">/</button>
+    <!-- Shown only when the relay advertises upload_max_bytes (upload.js). No `accept`: every
+         type is allowed, and Android then offers photos, camera and files in one picker. -->
+    <button class="term-attach" id="attachBtn" hidden onclick="pickFiles()" aria-label="Attach files"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+    <input type="file" id="attachInput" multiple hidden onchange="queueUploads(this.files); this.value=''" />
     <!-- type/name plus the managers' own opt-outs: the page also holds a password field (the
          relay token), and password managers ignore autocomplete="off" and offer to fill this. -->
     <input id="termInput" type="text" name="message" placeholder="Type…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" />
@@ -219,13 +225,14 @@ document.addEventListener('DOMContentLoaded', () => bind());
   </div>
 </div>
 
-<script src="js/state.js"></script>
+<script src="js/state.js?v=themes-1"></script>
 <script src="js/markdown.js"></script>
 <script src="js/diff.js"></script>
 <script src="js/triage.js"></script>
 <script src="js/spaces.js"></script>
 <script src="js/cards.js"></script>
 <script src="js/mirror.js"></script>
+<script src="js/upload.js"></script>
 <script src="js/nav.js"></script>
 <script src="js/palette.js"></script>
 <script src="js/push.js"></script>

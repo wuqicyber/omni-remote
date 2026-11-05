@@ -4,7 +4,7 @@
 # dependencies = ["websockets>=14.0", "zeroconf>=0.80.0", "pywebpush>=2.0.0", "py-vapid>=1.9.0"]
 # ///
 """herdr-remote relay — polls herdr, accepts push events (HTTP POST + WebSocket + UDP), broadcasts to clients."""
-import asyncio, hashlib, json, logging, os, re, shlex, shutil, signal, socket, subprocess, threading, time
+import asyncio, base64, binascii, hashlib, json, logging, os, re, secrets, shlex, shutil, signal, socket, subprocess, tempfile, threading, time
 
 try:
     from websockets.asyncio.server import serve
@@ -39,6 +39,18 @@ except ModuleNotFoundError:
     )
     transcript = module_from_spec(_transcript_spec)
     _transcript_spec.loader.exec_module(transcript)
+
+try:
+    import uploads
+except ModuleNotFoundError:
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    _uploads_spec = spec_from_file_location(
+        "herdr_remote_uploads",
+        os.path.join(os.path.dirname(__file__), "uploads.py"),
+    )
+    uploads = module_from_spec(_uploads_spec)
+    _uploads_spec.loader.exec_module(uploads)
 
 def _get_log_dir():
     if sys.platform == "darwin":
@@ -172,8 +184,39 @@ ACTIVITY_FLUSH_DEBOUNCE = 10.0
 # at through the relay. So are the tab/workspace verbs, which name no pane.
 SEEN_ON = frozenset({
     "read_pane", "get_history", "respond", "send_keys", "send_text", "agent_prompt",
-    "question_toggle", "question_submit",
+    "question_toggle", "question_submit", "upload_start",
 })
+
+# Files a client uploads to an agent's machine (see relay/uploads.py for the naming rules). This is
+# a write power the relay did not have before: a file of the reader's choosing lands on the host,
+# and the pane's agent reads it. It is on by default because the files land outside every project,
+# in a folder the relay deletes when the conversation ends, and HERDR_UPLOADS=0 turns it off.
+UPLOADS_ENABLED = os.environ.get("HERDR_UPLOADS", "").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+UPLOAD_MAX_BYTES = int(os.environ.get("HERDR_UPLOAD_MAX_BYTES", "") or 20 * 1024 * 1024)
+UPLOAD_TTL_HOURS = float(os.environ.get("HERDR_UPLOAD_TTL_HOURS", "") or 72)
+UPLOAD_ROOT = os.path.expanduser("~/.cache/herdr-remote/uploads")
+# Which folders this relay wrote, so the sweep deletes its own and never another relay's.
+UPLOAD_LEDGER_FILE = os.path.join(LOG_DIR, "uploads.json")
+# Chunks collect here before the file is placed. A remote pane needs a local copy anyway -- the SSH
+# call pipes the whole file in one session -- and spooling a local pane too gives both one path.
+UPLOAD_SPOOL_DIR = os.path.join(LOG_DIR, "upload-spool")
+# An upload that sends no chunk for this long is dropped, so a phone that lost its signal mid-file
+# does not leave a spool file behind until the connection itself times out.
+UPLOAD_IDLE_SECONDS = 60
+# One SSH session carries the whole file. 20 MiB over a slow uplink takes far longer than the 15s a
+# herdr call gets, so this has its own ceiling.
+UPLOAD_SSH_TIMEOUT = 120
+# The sweep's delete and expire scripts move no file, so they get the herdr call's 15s. They run
+# inside the poll, and a hung sshd would otherwise hold every client's snapshot for 120s per host.
+UPLOAD_SWEEP_SSH_TIMEOUT = 15
+# How many files may be placed at once, across every connection. Placing a file runs on asyncio's
+# default executor, and the remote branch holds its thread for up to UPLOAD_SSH_TIMEOUT -- the same
+# pool the poll, every pane read and every keystroke use. One upload per connection caps a single
+# client, but nothing caps connections, so a handful of tabs finishing remote uploads together
+# would otherwise stall the relay itself rather than just the uploads.
+UPLOAD_STORE_SLOTS = int(os.environ.get("HERDR_UPLOAD_STORE_SLOTS", "") or 2)
 
 if RELAY_HOST not in {"127.0.0.1", "localhost", "::1"} and not AUTH_TOKEN:
     raise SystemExit("HERDR_RELAY_TOKEN is required when HERDR_RELAY_HOST binds beyond loopback")
@@ -256,6 +299,40 @@ tab_remote_map = {}
 _remote_locks = {}
 _remote_locks_guard = threading.Lock()
 _session_list_cache = {}  # source -> (monotonic_timestamp, sessions_list)
+# host label -> did the last `pane list` on that host parse. A failed read and a host with no panes
+# both come back from list_panes_from_host as ([], []), and the upload sweep must tell them apart:
+# reading "no panes" off a failed SSH call would delete every folder recorded for that host.
+pane_list_ok = {}
+# host label -> (herdr session, {pane_id: ref_key or None}) for every pane in that host's last good
+# `pane list`. The upload sweep's live set, and the ref store_upload names a folder from. Per host
+# because a pane id is only unique within one herdr: `w1:p1` exists on every host, and the bare-id
+# maps above (known_panes, pane_session_map) would let a pane alive on one host keep -- or a pane
+# closed on another delete -- the uploads of its namesake. The session is the one the read was
+# made under, not the one active when the sweep runs: a `session_switch` that lands while a read is
+# in its worker thread would otherwise judge session B's uploads against session A's panes. A
+# failed read, or one a switch overtook, leaves the host's previous pair here.
+pane_refs_by_host = {}
+# Every folder this relay has written an upload into (see uploads.valid_entry for the shape).
+# Appended from a worker thread by store_upload and swept from another by the poll, so every
+# change and every save goes through the lock.
+upload_ledger = uploads.load_ledger(UPLOAD_LEDGER_FILE)
+_upload_ledger_lock = threading.Lock()
+# Idle-timeout drops in flight. The loop keeps only a weak reference to a task, so one that is not
+# held here can be collected before it has deleted its spool.
+_upload_tasks = set()
+# Held while a file is placed, so the executor keeps threads for the poll and for keystrokes.
+_upload_store_slots = asyncio.Semaphore(UPLOAD_STORE_SLOTS)
+# host label -> the (session, live set) the last sweep of that host acted on. The sweep compares against it so
+# a remote host costs an SSH call when its panes or refs change, not one per poll.
+_upload_swept_refs = {}
+# monotonic time of the last TTL run, None until the first poll. The first poll also forces a sweep
+# of every host, which is what catches panes that closed while the relay was down.
+_upload_expired_at = None
+# Whether the first poll has emptied the spool. Its own flag rather than _upload_expired_at, because
+# a first poll that a switch overtook claims no hour, and the spool must not be cleared again once
+# known_panes is full and an upload can be in flight.
+_upload_spool_cleared = False
+UPLOAD_EXPIRE_INTERVAL = 3600
 
 
 WEB_APP_CSP = (
@@ -379,6 +456,76 @@ def key_is_allowed(key):
     if base.lower() in SAFE_SPECIAL_KEYS:
         return True
     return len(base) == 1 and base.isprintable()
+
+
+# --- Id allowlist ---
+# Ids come from herdr and look like `w0:p1`, `pane-7`, `gone:pane`. Anything outside this set
+# cannot be a real id, and is the shape a payload needs to break out of a quote or a tag in a
+# client that interpolates it.
+#
+# fullmatch, never `...$`: python's `$` also matches BEFORE a trailing newline, so `w1:p1\n`
+# would pass -- and a newline inside an id is an unterminated string literal in every client
+# that builds a handler out of one.
+ID_PATTERN = re.compile(r"[A-Za-z0-9:_.-]{1,128}")
+
+
+def valid_id(value):
+    return bool(value) and ID_PATTERN.fullmatch(str(value)) is not None
+
+
+# Values already refused, so the warning below is one line per offending id rather than one per
+# poll tick -- every ingest path this guards runs on a timer or an unauthenticated socket, and a
+# single bad pane would otherwise fill the log at POLL_INTERVAL forever. Bounded because the UDP
+# path takes datagrams from anything on this host: past the cap the ledger is emptied and the
+# next sighting of a value logs again, which costs a repeated line and never unbounded memory.
+REFUSED_ID_MEMORY = 512
+_refused_ids = set()
+
+
+def accept_id(field, value):
+    """True when `value` is an id the relay will pass on; otherwise False, logged once.
+
+    The refusal is never a rewrite. A sanitised id would still name a pane -- a DIFFERENT pane --
+    so every caller drops the record (or blanks the grouping field) instead of repairing it.
+    """
+    if valid_id(value):
+        return True
+    key = (field, str(value)[:160])
+    if key not in _refused_ids:
+        if len(_refused_ids) >= REFUSED_ID_MEMORY:
+            _refused_ids.clear()
+        _refused_ids.add(key)
+        log.warning("refusing %s %r: not a herdr id", field, str(value)[:160])
+    return False
+
+
+def grouping_id(field, value):
+    """A workspace/tab id, or "" when it is not one herdr could have produced.
+
+    Blanked rather than dropping the pane that carries it: a pane missing from the list is a pane
+    the reader cannot answer, while a pane missing its chip is still fully usable.
+    """
+    if not value:
+        return ""
+    return value if accept_id(field, value) else ""
+
+
+# Every id a pushed event may carry. `agent_event` is validated at each producer (UDP, HTTP `?d=`,
+# WebSocket) AND again when event_push dequeues it, because the queue is the one place all three
+# meet and nothing downstream of it looks at an id twice.
+EVENT_ID_FIELDS = ("pane_id", "workspace_id", "tab_id")
+
+
+def event_ids_are_safe(event):
+    """True when every id present on a pushed event is one herdr could have produced.
+
+    An absent or empty field passes: event_push already does nothing with an event that names no
+    pane. Anything PRESENT is held to the charset, since this is the last gate before the value
+    is cached under agent_cache and broadcast.
+    """
+    if not isinstance(event, dict):
+        return False
+    return all(not event.get(field) or accept_id(field, event[field]) for field in EVENT_ID_FIELDS)
 
 
 # --- Audit logging ---
@@ -830,6 +977,206 @@ def transcript_ssh(remote, script, ssh_args=()):
     return proc.returncode, proc.stdout
 
 
+def upload_ssh(remote, script, stdin_path, timeout=UPLOAD_SSH_TIMEOUT):
+    """Run an upload script on a remote host with a local file as its stdin. BLOCKING.
+
+    Unlike transcript_ssh this does NOT take _remote_lock. ControlMaster carries this session
+    beside the poll's on the one connection, and a 20 MiB transfer on a slow link held under the
+    lock would stall that host's polls -- and every read a client asks for -- for as long as it
+    runs. The script never calls herdr, so there is nothing for the lock to protect it from.
+    """
+    cmd = ["ssh", *SSH_BASE_ARGS, remote, "sh -c " + shlex.quote(script)]
+    with open(stdin_path, "rb") as source:
+        proc = subprocess.run(cmd, stdin=source, capture_output=True, timeout=timeout)
+    if proc.returncode != 0:
+        log.warning("upload ssh on %s exited %s: %s", remote, proc.returncode,
+                    proc.stderr.decode("utf-8", "replace").strip()[:200])
+    return proc.returncode, proc.stdout
+
+
+def store_upload(spool_path, pane_id, name):
+    """Put a finished spool file where the pane's agent can read it, and record the folder. BLOCKING.
+
+    Returns the absolute path on the agent's machine. The folder follows the pane's agent session
+    rather than its id (see uploads.folder_for), and the ledger entry keeps the herdr session this
+    relay polls for that host, so a sweep after a `session_switch` cannot mistake another session's
+    panes for ended ones. Raises OSError when the remote write fails.
+
+    The ref and the session come from pane_refs_by_host, the read the sweep compares against, so
+    the folder's name, the ledger's `ref` and its `session` all describe one `pane list`.
+    """
+    remote = pane_remote_map.get(pane_id)
+    session, refs = pane_refs_by_host.get(pane_host(pane_id), (active_session_for(remote), {}))
+    ref = refs.get(pane_id)
+    folder = uploads.folder_for_key(pane_id, ref)
+    name = uploads.stored_name(uploads.clean_name(name), secrets.token_hex(4))
+    if remote:
+        code, out = upload_ssh(remote, uploads.remote_write_script(folder, name), spool_path)
+        lines = out.decode("utf-8", "replace").strip().splitlines()
+        if code != 0 or not lines:
+            raise OSError(f"upload to {remote} exited {code}")
+        path = lines[-1]
+        os.remove(spool_path)
+    else:
+        path = uploads.place_local(spool_path, UPLOAD_ROOT, folder, name)
+    entry = {
+        "host": remote or "local",
+        "remote": remote,
+        "session": session,
+        "pane_id": pane_id,
+        "folder": folder,
+        "ref": ref,
+        "path": path,
+        "at": time.time(),
+    }
+    with _upload_ledger_lock:
+        upload_ledger.append(entry)
+        uploads.save_ledger(UPLOAD_LEDGER_FILE, list(upload_ledger))
+    return path
+
+
+def live_upload_refs(host):
+    """Pane id -> ref_key for every pane in `host`'s last good `pane list`. A copy, since the poll
+    replaces the map from another thread while a sweep reads it."""
+    return dict(pane_refs_by_host.get(host, (None, {}))[1])
+
+
+def _remote_upload_script(remote, script):
+    """Run a sweep script on a remote host. BLOCKING. True when it ran clean.
+
+    Failures are logged rather than raised: the sweep runs inside the poll, and an unreachable host
+    must cost its uploads a later retry, not the snapshot every client is waiting for.
+    """
+    try:
+        code, _ = upload_ssh(remote, script, os.devnull, timeout=UPLOAD_SWEEP_SSH_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("upload sweep on %s failed: %s", remote, exc)
+        return False
+    return code == 0
+
+
+def _sweep_host(host, session, live):
+    """Rule 1 for one host: delete the folders of entries whose conversation ended. BLOCKING.
+
+    The lock is held only to read and to rewrite the ledger, never across the delete, which on a
+    remote host is an SSH call. An entry store_upload appends in between is untouched, because the
+    rewrite drops the ended entries by identity rather than replacing the list with a stale copy.
+    """
+    remote = None if host == "local" else host
+    with _upload_ledger_lock:
+        ended = uploads.ended_entries(upload_ledger, host, session, live)
+        ended_ids = {id(entry) for entry in ended}
+        # Folders are per host, not per herdr session: two sessions' `w1:p1` with no ref share one.
+        still_used = {entry["folder"] for entry in upload_ledger
+                      if entry["host"] == host and id(entry) not in ended_ids}
+    if not ended:
+        return
+    folders = sorted({entry["folder"] for entry in ended} - still_used)
+    if folders and remote:
+        if not _remote_upload_script(remote, uploads.remote_delete_script(folders)):
+            return  # the entries stay, so the next forced or changed sweep tries again
+    elif folders:
+        uploads.delete_local_folders(UPLOAD_ROOT, folders)
+    with _upload_ledger_lock:
+        upload_ledger[:] = [entry for entry in upload_ledger if id(entry) not in ended_ids]
+        uploads.save_ledger(UPLOAD_LEDGER_FILE, list(upload_ledger))
+
+
+def sweep_ended_uploads(force=False):
+    """Rule 1 of the upload sweep, for every host whose last `pane list` read clean. BLOCKING.
+
+    A host whose read failed is skipped outright: its live set would be empty or stale, and an
+    empty one reads as "every pane closed". A host is swept again only when its live set changed,
+    or when `force` is set (the first poll and then hourly), which keeps a remote host to a few SSH
+    calls an hour rather than one per poll.
+    """
+    for host, ok in list(pane_list_ok.items()):
+        if ok is not True:
+            continue
+        read = pane_refs_by_host.get(host)
+        if read is None:
+            continue
+        session, live = read[0], dict(read[1])
+        if not force and _upload_swept_refs.get(host) == (session, live):
+            continue
+        # Recorded before the attempt, so a host that keeps failing retries on the next change or
+        # the hourly force rather than on every poll.
+        _upload_swept_refs[host] = (session, live)
+        try:
+            _sweep_host(host, session, live)
+        except (OSError, ValueError) as exc:
+            log.warning("upload sweep on %s failed: %s", host, exc)
+
+
+def clear_upload_spool():
+    """Delete every spool file. BLOCKING. Run once, before the first poll registers any pane.
+
+    Uploads are gated on known_panes, which only the poll fills, so before the first poll nothing
+    can be in flight and whatever sits in the spool is left from a relay that stopped mid-file.
+    """
+    try:
+        names = os.listdir(UPLOAD_SPOOL_DIR)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        log.warning("upload spool unreadable: %s", exc)
+        return
+    for name in names:
+        try:
+            os.unlink(os.path.join(UPLOAD_SPOOL_DIR, name))
+        except OSError as exc:
+            log.warning("upload spool file %s not removed: %s", name, exc)
+
+
+def expire_uploads():
+    """Rule 2 of the upload sweep: the TTL, on this host and every remote. BLOCKING.
+
+    Files past the TTL go first, then empty folders, then the ledger entries past the TTL and the
+    local ones whose folder is gone. A remote entry is not checked for its folder, since that would
+    cost an SSH call per entry. The TTL alone retires it.
+
+    A remote host runs the script only when its last `pane list` read clean. One that failed is
+    likely unreachable, and each try would cost the poll the whole SSH timeout.
+    """
+    now = time.time()
+    ttl_seconds = UPLOAD_TTL_HOURS * 3600
+    try:
+        uploads.expire_local(UPLOAD_ROOT, ttl_seconds, now)
+    except OSError as exc:
+        log.warning("upload expiry on this host failed: %s", exc)
+    script = uploads.remote_expire_script(UPLOAD_TTL_HOURS * 60)
+    for remote in REMOTES:
+        if pane_list_ok.get(remote) is not True:
+            continue
+        if not _remote_upload_script(remote, script):
+            log.warning("upload expiry on %s did not run clean", remote)
+    cutoff = now - ttl_seconds
+
+    def keep(entry):
+        if entry["at"] < cutoff:
+            return False
+        return entry["host"] != "local" or os.path.isdir(os.path.join(UPLOAD_ROOT, entry["folder"]))
+
+    with _upload_ledger_lock:
+        kept = [entry for entry in upload_ledger if keep(entry)]
+        if len(kept) == len(upload_ledger):
+            return
+        upload_ledger[:] = kept
+        try:
+            uploads.save_ledger(UPLOAD_LEDGER_FILE, list(upload_ledger))
+        except OSError as exc:
+            log.warning("upload ledger not saved: %s", exc)
+
+
+def upload_advert():
+    """The field an `agents` message carries so a client knows it may offer uploads, and how big.
+
+    Absent rather than zero when uploads are off: the web app shows its button on the field's
+    presence, and older clients never look for it at all.
+    """
+    return {"upload_max_bytes": UPLOAD_MAX_BYTES} if UPLOADS_ENABLED else {}
+
+
 def run_herdr_result(*args, remote=None):
     return _invoke_herdr(*args, remote=remote)
 
@@ -950,8 +1297,8 @@ def shell_pane_record(pane, host_label, remote, order=0):
         "project": os.path.basename(pane.get("cwd", "")),
         "host": host_label,
         "remote": remote,
-        "workspace_id": pane.get("workspace_id", ""),
-        "tab_id": pane.get("tab_id", ""),
+        "workspace_id": grouping_id("workspace_id", pane.get("workspace_id", "")),
+        "tab_id": grouping_id("tab_id", pane.get("tab_id", "")),
         "focused": bool(pane.get("focused")),
         # The reason scrollback is worth offering here and not on an agent pane: measured 34-693
         # rows on the shell panes of this host against a flat 0 on every agent pane, and a
@@ -978,26 +1325,46 @@ def list_panes_from_host(remote=None):
     interleaving away, so each record keeps its index in the list it came from. Per host, since a
     client only ever compares panes within one tab of one machine.
     """
+    session_at_read = active_session_for(remote)
     raw = run_herdr("pane", "list", remote=remote)
     host_label = remote or "local"
     try:
         data = json.loads(raw)
-        panes = data.get("result", {}).get("panes", [])
-        workspace_labels = get_workspace_labels(remote=remote) if panes else {}
-        agent_names = get_agent_names(remote=remote) if panes else {}
-    except (json.JSONDecodeError, KeyError):
+    except json.JSONDecodeError:
+        data = None
+    # herdr prints an error to stdout as JSON and exits 1, and run_herdr hands back stdout whatever
+    # the exit code, so `{"error": ...}` parses. Only a reply that really holds a pane list counts
+    # as one: the upload sweep reads an empty list as "every pane on this host is gone".
+    result = data.get("result") if isinstance(data, dict) and "error" not in data else None
+    panes = result.get("panes") if isinstance(result, dict) else None
+    if not isinstance(panes, list):
+        pane_list_ok[host_label] = False
         return [], []
+    pane_list_ok[host_label] = True
+    refs = {}
+    workspace_labels = get_workspace_labels(remote=remote) if panes else {}
+    agent_names = get_agent_names(remote=remote) if panes else {}
 
     agents, shells = [], []
     for order, p in enumerate(panes):
+        # The ids are copied verbatim out of herdr -- over SSH for every HERDR_REMOTES target --
+        # and land inside quoted strings in clients that do no escaping of their own. A pane
+        # whose id could break out of one is dropped here, before anything caches or broadcasts
+        # it; there is no pane this relay can usefully name without its id anyway.
+        if not accept_id("pane_id", p.get("pane_id")):
+            continue
         if not p.get("agent") and not (
             isinstance(p.get("agent_session"), dict)
             and p["agent_session"].get("agent")
         ):
-            if SHELL_PANES and p.get("pane_id"):
+            # Recorded even with SHELL_PANES off: the upload gate refuses these panes then, but a
+            # live set missing them would read a pane that is plainly there as closed.
+            refs[p["pane_id"]] = None
+            if SHELL_PANES:
                 shells.append(shell_pane_record(p, host_label, remote, order))
             continue
         session = pane_session_ref(p)
+        refs[p["pane_id"]] = uploads.ref_key(session)
         if session:
             pane_session_map[p["pane_id"]] = session
         else:
@@ -1023,8 +1390,8 @@ def list_panes_from_host(remote=None):
             "project": os.path.basename(p.get("cwd", "")),
             "host": host_label,
             "remote": remote,
-            "workspace_id": p.get("workspace_id", ""),
-            "tab_id": p.get("tab_id", ""),
+            "workspace_id": grouping_id("workspace_id", p.get("workspace_id", "")),
+            "tab_id": grouping_id("tab_id", p.get("tab_id", "")),
             # A working claude sets its terminal title to what it is doing, so this is live
             # activity rather than a stable session name. Idle and done panes report either
             # nothing or the harness's own banner, which says less than the cwd it would
@@ -1043,6 +1410,9 @@ def list_panes_from_host(remote=None):
             # history view. The ref itself stays in pane_session_map.
             "has_session": session is not None,
         })
+    # A switch that landed mid-read leaves no way to know which session herdr answered for.
+    if active_session_for(remote) == session_at_read:
+        pane_refs_by_host[host_label] = (session_at_read, refs)
     return agents, shells
 
 
@@ -1407,7 +1777,9 @@ def get_spaces_from_host(remote=None):
     except (json.JSONDecodeError, AttributeError):
         listed = []
     for w in listed:
-        if not w.get("workspace_id"):
+        # Same rule as a pane: the record's OWN id is what names it to a client, so a workspace
+        # that cannot be named safely is not listed at all.
+        if not accept_id("workspace_id", w.get("workspace_id")):
             continue
         worktree = w.get("worktree") or {}
         workspaces.append({
@@ -1421,7 +1793,7 @@ def get_spaces_from_host(remote=None):
             # Every pane, agent or not. The relay only lists agent panes, so the difference is
             # exactly how much of this workspace a client cannot see yet.
             "pane_count": w.get("pane_count", 0),
-            "active_tab_id": w.get("active_tab_id", ""),
+            "active_tab_id": grouping_id("active_tab_id", w.get("active_tab_id", "")),
             "repo": worktree.get("repo_name", ""),
             "host": host_label,
             "remote": remote,
@@ -1433,11 +1805,11 @@ def get_spaces_from_host(remote=None):
     except (json.JSONDecodeError, AttributeError):
         listed = []
     for t in listed:
-        if not t.get("tab_id"):
+        if not accept_id("tab_id", t.get("tab_id")):
             continue
         tabs.append({
             "tab_id": t["tab_id"],
-            "workspace_id": t.get("workspace_id", ""),
+            "workspace_id": grouping_id("workspace_id", t.get("workspace_id", "")),
             # Defaults to the tab number as a string, so it is only interesting once someone
             # renames it -- but then it is the only place that name exists.
             "label": t.get("label", ""),
@@ -1658,7 +2030,23 @@ def detect_approval_options(text):
 # and every client shows a blocked Claude with no way to answer it. The menu is driven by real
 # number keys -- exactly what `send_keys` delivers -- so the labels are harvested here and
 # clients bind key N to option N.
-NUMBERED_OPTION_RE = re.compile(r"^(\s*(?:[❯>›»▶]\s*)?)(\d{1,2})[.)]\s+(\S.*?)\s*$")
+#
+# gemini-cli marks the selected row with `●` instead, and draws its menus inside a box, so every
+# row starts with the border `│`:
+#
+#    │ ● 1. Allow once                │
+#    │   2. Allow for this session    │
+#
+# BOX_ROW_RE takes the borders off a row before NUMBERED_OPTION_RE reads it, which keeps the
+# column test for a wrapped label the same inside a box as outside one.
+NUMBERED_OPTION_RE = re.compile(r"^(\s*(?:[❯>›»▶●]\s*)?)(\d{1,2})[.)]\s+(\S.*?)\s*$")
+BOX_ROW_RE = re.compile(r"^\s*│(.*?)(?:│\s*)?$")
+
+
+def unboxed(line):
+    """`line` without the box border gemini-cli draws on each side of it."""
+    match = BOX_ROW_RE.match(line)
+    return match.group(1) if match else line
 
 
 # Claude draws a MULTI-SELECT question (AskUserQuestion with multiSelect) as a numbered menu
@@ -1982,7 +2370,7 @@ def detect_numbered_options(text):
     best = []
     current = []
     number_col = None
-    for line in text.splitlines():
+    for line in map(unboxed, text.splitlines()):
         match = NUMBERED_OPTION_RE.match(line)
         if match:
             number = int(match.group(2))
@@ -2489,7 +2877,8 @@ async def send_current_snapshot(ws):
     # waiting out the slow cadence would show it agents filed under ids for a few seconds.
     spaces = await asyncio.to_thread(refresh_spaces, force=True)
     await ws.send(json.dumps(
-        {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells}))
+        {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells,
+         **upload_advert()}))
     for agent in agents:
         if agent["status"] != "blocked":
             continue
@@ -2561,7 +2950,12 @@ def probe_idle_questions(agents):
 
 
 async def _poll_once():
+        global _upload_expired_at, _upload_spool_cleared
         gen = POLL_GENERATION
+        if UPLOADS_ENABLED and not _upload_spool_cleared:
+            # Before get_all_panes, while known_panes is still empty and no upload can start.
+            _upload_spool_cleared = True
+            await asyncio.to_thread(clear_upload_spool)
         agents, shells = await asyncio.to_thread(get_all_panes)
         # Before update_pane_maps and before the snapshot, so the activity ledger, the clients and
         # the blocked branch below all see one status for the pane rather than three.
@@ -2573,7 +2967,8 @@ async def _poll_once():
         # Always broadcast (even empty list) so clients stay in sync
         spaces = await asyncio.to_thread(refresh_spaces)
         await broadcast(
-            {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells})
+            {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells,
+             **upload_advert()})
         if gen != POLL_GENERATION:
             return          # a switch landed; this snapshot is stale
         for a in agents:
@@ -2637,9 +3032,27 @@ async def _poll_once():
                 # smaller cost than losing the channel.
                 last_blocked_prompts.pop(pid, None)
             last_statuses[pid] = status
+        # Last, so no SSH call here delays the snapshot or a blocked prompt, and behind every
+        # generation check above: a poll a session_switch overtook returns before it gets here.
+        # The hour is claimed only here, so an overtaken first poll still leaves the forced sweep
+        # and the TTL run to the next one.
+        if UPLOADS_ENABLED and gen == POLL_GENERATION:
+            now = time.monotonic()
+            upload_hourly = (_upload_expired_at is None
+                             or now - _upload_expired_at >= UPLOAD_EXPIRE_INTERVAL)
+            if upload_hourly:
+                _upload_expired_at = now
+            await asyncio.to_thread(sweep_ended_uploads, force=upload_hourly)
+            if upload_hourly:
+                await asyncio.to_thread(expire_uploads)
 async def event_push():
     while True:
         event = await event_queue.get()
+        # Last gate before an event's ids are cached and broadcast. Every producer checks too,
+        # but they are three (UDP, HTTP `?d=`, WebSocket) and this is the one place all three
+        # meet -- a fourth would otherwise arrive unguarded.
+        if not event_ids_are_safe(event):
+            continue
         gen = POLL_GENERATION
         pane_id = event.get("pane_id", "")
         update = None
@@ -2739,6 +3152,7 @@ WEB_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__
 WEB_ASSET_TYPES = {
     ".css": ("text/css; charset=utf-8", "no-cache"),
     ".js": ("text/javascript; charset=utf-8", "no-cache"),
+    ".webmanifest": ("application/manifest+json", "no-cache"),
     ".svg": ("image/svg+xml", "public, max-age=31536000, immutable"),
     ".png": ("image/png", "public, max-age=31536000, immutable"),
     ".woff2": ("font/woff2", "public, max-age=31536000, immutable"),
@@ -2787,11 +3201,25 @@ async def process_request(connection, request):
     public_paths = {"/sw.js", "/api/vapid-public-key"}
     request_path = (request.path or "/").split("?", 1)[0]
 
+    # Read the upgrade header before anything is exempted from the token. A WebSocket handshake is
+    # not a file fetch, whatever path it names: with the exemption checked first, a socket opened
+    # on `/app.css` skipped the token entirely and landed on the command surface, which can type
+    # into every pane. The path a socket names is otherwise unused.
+    upgrade = None
+    origin = None
+    for key, value in request.headers.raw_items():
+        if key.lower() == "upgrade":
+            upgrade = value.lower()
+        if key.lower() == "origin":
+            origin = value
+    is_handshake = upgrade == "websocket"
+
     # Token auth (if configured). Static assets under web/ are exempt because a browser fetches
     # the stylesheet, the scripts and the fonts before anything has authenticated, and the
     # service worker reads its notification icon with no session at all. index.html is NOT one of
     # them -- see web_asset -- so the app itself stays behind the token exactly as before.
-    if AUTH_TOKEN and request_path not in public_paths and web_asset(request_path) is None:
+    exempt = not is_handshake and (request_path in public_paths or web_asset(request_path) is not None)
+    if AUTH_TOKEN and not exempt:
         token = None
         for key, value in request.headers.raw_items():
             if key.lower() == "authorization":
@@ -2817,15 +3245,7 @@ async def process_request(connection, request):
             headers = Headers([("Content-Type", "text/plain")])
             return Response(401, "Unauthorized", headers, b"Invalid token\n")
 
-    # Check if this is a WebSocket upgrade
-    upgrade = None
-    origin = None
-    for key, value in request.headers.raw_items():
-        if key.lower() == "upgrade":
-            upgrade = value.lower()
-        if key.lower() == "origin":
-            origin = value
-    if upgrade == "websocket":
+    if is_handshake:
         # Validate origin to prevent drive-by attacks from malicious webpages
         if not trusted_websocket_origin(origin):
             log.warning("Rejected WebSocket from untrusted origin: %s", origin)
@@ -2854,8 +3274,12 @@ async def process_request(connection, request):
         if "d" in params:
             try:
                 event = json.loads(params["d"][0])  # parse_qs already decodes
-                event_queue.put_nowait(event)
-                log.debug("push: received event type=%s", event.get("type", "unknown"))
+                # Checked before the queue, not after: a refused event must not cost a dequeue,
+                # and the sender gets the same 200 either way (see below) so a prober learns
+                # nothing from the difference.
+                if event_ids_are_safe(event):
+                    event_queue.put_nowait(event)
+                    log.debug("push: received event type=%s", event.get("type", "unknown"))
             except Exception as e:
                 log.warning("push: unparseable event payload (%d bytes): %s", len(params["d"][0]), e)
             headers = Headers([("Access-Control-Allow-Origin", "*")])
@@ -2938,6 +3362,265 @@ async def process_request(connection, request):
     return Response(404, "Not Found", headers, b"not found\n")
 
 
+# --- Uploads: a file from a client, onto the agent's machine ---
+#
+# The client sends `upload_start`, then one `upload_chunk` at a time, each only after the ack for
+# the one before, then `upload_end`. A connection holds at most one upload, kept in a per-connection
+# slot rather than a module-wide table, so no client can name -- or cancel -- another's upload.
+# Every refusal is an `upload_result` with `ok: false` and a short `error` the web app shows as it
+# is, so the text never carries a local path or an exception's own words; those go to the log.
+
+
+def create_upload_spool():
+    """BLOCKING. mkstemp makes the file 0600, so a partial upload is never readable by others."""
+    os.makedirs(UPLOAD_SPOOL_DIR, mode=0o700, exist_ok=True)
+    fd, path = tempfile.mkstemp(dir=UPLOAD_SPOOL_DIR, suffix=".part")
+    os.close(fd)
+    return path
+
+
+def append_upload_spool(path, data):
+    """BLOCKING. Opened without O_CREAT, so a spool file that went missing fails the chunk.
+
+    A second relay sharing HERDR_LOG_DIR empties the spool when it starts. With "ab" the next chunk
+    would create the file again, and the later chunks alone would land as the whole file.
+    O_BINARY exists on Windows only. Without it each \\n lands as \\r\\n and fails the size check.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "ab") as spool:
+        spool.write(data)
+
+
+def spool_size(path):
+    """BLOCKING. The spool's size on disk, or None when it is gone."""
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def delete_upload_spool(path):
+    """BLOCKING. Already gone is fine: placing a local file consumes its spool."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def decode_upload_chunk(value):
+    """The chunk's bytes, or None. `validate` refuses stray characters rather than skipping them,
+    which would silently shorten the file."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def upload_limit_text():
+    mib = 1024 * 1024
+    if UPLOAD_MAX_BYTES >= mib and UPLOAD_MAX_BYTES % mib == 0:
+        return f"{UPLOAD_MAX_BYTES // mib} MiB"
+    return f"{UPLOAD_MAX_BYTES}-byte"
+
+
+def upload_result(upload_id, ok, **fields):
+    """An `upload_result`. The id is echoed only when it is a string, so a refusal of a malformed
+    one still reaches the client without the relay sending back whatever object it was given."""
+    message = {"type": "upload_result"}
+    if isinstance(upload_id, str):
+        message["upload_id"] = upload_id
+    message["ok"] = ok
+    message.update(fields)
+    return json.dumps(message)
+
+
+def pause_upload_timer(upload):
+    """Stop the idle clock while a message for this upload is being handled.
+
+    Bumping `armed` matters as much as the cancel: a timer that fired an instant ago has already
+    scheduled its drop, and the stale count is what tells that drop to stand down.
+    """
+    upload["armed"] += 1
+    if upload["timer"] is not None:
+        upload["timer"].cancel()
+        upload["timer"] = None
+
+
+def arm_upload_timer(ws, slot, upload):
+    pause_upload_timer(upload)
+    upload["timer"] = asyncio.get_running_loop().call_later(
+        UPLOAD_IDLE_SECONDS, _upload_went_idle, ws, slot, upload, upload["armed"])
+
+
+def _upload_went_idle(ws, slot, upload, armed):
+    """Runs on the loop from call_later, so it only schedules: the drop deletes a file, and that
+    goes through a worker thread like every other blocking call."""
+    task = asyncio.ensure_future(expire_upload(ws, slot, upload, armed))
+    _upload_tasks.add(task)
+    task.add_done_callback(_upload_tasks.discard)
+
+
+async def expire_upload(ws, slot, upload, armed):
+    if slot["upload"] is not upload or upload["armed"] != armed:
+        return
+    log.info("Upload %s timed out after %ss without a chunk", upload["id"], UPLOAD_IDLE_SECONDS)
+    await drop_upload(slot)
+    try:
+        await ws.send(upload_result(upload["id"], False, error="upload timed out"))
+    except (ConnectionClosedError, ConnectionClosedOK):
+        pass
+
+
+async def drop_upload(slot):
+    """Forget the connection's open upload, if any, and delete its spool."""
+    upload = slot["upload"]
+    if upload is None:
+        return
+    slot["upload"] = None
+    pause_upload_timer(upload)
+    await asyncio.to_thread(delete_upload_spool, upload["spool"])
+
+
+async def refuse_upload(ws, slot, upload_id, error):
+    """Refuse one upload message. The refusal ends the upload it names and only that one: a stray
+    message for another id must not cost the reader the file that is still on its way."""
+    upload = slot["upload"]
+    if upload is not None and upload["id"] == upload_id:
+        await drop_upload(slot)
+    await ws.send(upload_result(upload_id, False, error=error))
+
+
+def upload_start_error(slot, msg):
+    """Why this `upload_start` cannot begin, or None."""
+    pane_id, size = msg.get("pane_id"), msg.get("size")
+    if not UPLOADS_ENABLED:
+        return "uploads are turned off on this relay"
+    if not uploads.valid_upload_id(msg.get("upload_id")):
+        return "invalid upload_id"
+    if slot["upload"] is not None:
+        return "another upload is in progress"
+    if not isinstance(pane_id, str) or pane_id not in known_panes:
+        return f"unknown pane {pane_id}"
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        return "invalid size"
+    if size > UPLOAD_MAX_BYTES:
+        return f"file is over the {upload_limit_text()} limit"
+    return None
+
+
+async def start_upload(ws, slot, msg):
+    upload_id = msg.get("upload_id")
+    error = upload_start_error(slot, msg)
+    if error:
+        await refuse_upload(ws, slot, upload_id, error)
+        return
+    try:
+        spool = await asyncio.to_thread(create_upload_spool)
+    except OSError as exc:
+        log.warning("Upload %s: could not create a spool file: %s", upload_id, exc)
+        await refuse_upload(ws, slot, upload_id, "could not start the upload")
+        return
+    upload = {
+        "id": upload_id, "pane_id": msg["pane_id"], "name": msg.get("name"),
+        "size": msg["size"], "received": 0, "seq": 0, "spool": spool,
+        "timer": None, "armed": 0,
+    }
+    slot["upload"] = upload
+    arm_upload_timer(ws, slot, upload)
+    await ws.send(json.dumps({"type": "upload_ack", "upload_id": upload_id, "received": 0}))
+
+
+def upload_chunk_error(upload, msg, data):
+    """Why this chunk cannot be appended, or None."""
+    seq = msg.get("seq")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq != upload["seq"]:
+        return "chunk out of order"
+    if data is None:
+        return "invalid chunk data"
+    if len(data) > uploads.CHUNK_BYTES:
+        return "chunk too large"
+    if upload["received"] + len(data) > upload["size"]:
+        return "more bytes than declared"
+    return None
+
+
+async def append_upload_chunk(ws, slot, msg):
+    upload_id = msg.get("upload_id")
+    upload = slot["upload"]
+    if upload is None or upload["id"] != upload_id:
+        await refuse_upload(ws, slot, upload_id, "no such upload")
+        return
+    pause_upload_timer(upload)
+    data = decode_upload_chunk(msg.get("data"))
+    error = upload_chunk_error(upload, msg, data)
+    if error:
+        await refuse_upload(ws, slot, upload_id, error)
+        return
+    try:
+        await asyncio.to_thread(append_upload_spool, upload["spool"], data)
+    except OSError as exc:
+        log.warning("Upload %s: could not write to the spool: %s", upload_id, exc)
+        await refuse_upload(ws, slot, upload_id, "could not write the upload")
+        return
+    upload["received"] += len(data)
+    upload["seq"] += 1
+    arm_upload_timer(ws, slot, upload)
+    await ws.send(json.dumps(
+        {"type": "upload_ack", "upload_id": upload_id, "received": upload["received"]}))
+
+
+async def finish_upload(ws, slot, msg, ip, device):
+    upload_id = msg.get("upload_id")
+    upload = slot["upload"]
+    if upload is None or upload["id"] != upload_id:
+        await refuse_upload(ws, slot, upload_id, "no such upload")
+        return
+    pause_upload_timer(upload)
+    pane_id = upload["pane_id"]
+    if upload["received"] != upload["size"]:
+        await refuse_upload(ws, slot, upload_id, "upload incomplete")
+        return
+    # The count above is what this relay sent to the spool, not what is in it. A spool another
+    # relay deleted, or changed, between chunks must not be stored as the whole file.
+    on_disk = await asyncio.to_thread(spool_size, upload["spool"])
+    if on_disk != upload["size"]:
+        log.warning("Upload %s: spool holds %s bytes, %d declared", upload_id, on_disk, upload["size"])
+        await refuse_upload(ws, slot, upload_id, "upload incomplete")
+        return
+    # Checked again because the pane may have closed while the chunks were arriving, and a file
+    # placed for a pane that is gone would sit in a folder no sweep ties to a live session.
+    if pane_id not in known_panes:
+        await refuse_upload(ws, slot, upload_id, f"pane {pane_id} is gone")
+        return
+    try:
+        # Queued rather than refused: the client has already sent the bytes, and the wait is the
+        # one ahead of it finishing. The idle timer is paused above, so waiting cannot drop it.
+        async with _upload_store_slots:
+            path = await asyncio.to_thread(store_upload, upload["spool"], pane_id, upload["name"])
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log.warning("Upload %s for pane %s failed: %s", upload_id, pane_id, exc)
+        await refuse_upload(ws, slot, upload_id, "could not store the file")
+        return
+    slot["upload"] = None
+    clean = uploads.clean_name(upload["name"])
+    log.info("Upload from %s (%s): pane=%s name=%r size=%d path=%r",
+             ip, device, pane_id, clean, upload["size"], path)
+    # Path first, and no separate name: audit() keeps 120 characters of the detail, the clean name
+    # is already the end of the path, and behind it an ordinary screenshot's path was cut off.
+    audit("upload", ip, device, pane_id, f"path={path!r} size={upload['size']}")
+    await ws.send(upload_result(upload_id, True, path=path))
+
+
+async def cancel_upload(slot, msg):
+    """No reply: the client has already given up on this file, and an unknown id is one it gave
+    up on before the relay heard of it."""
+    upload = slot["upload"]
+    if upload is not None and upload["id"] == msg.get("upload_id"):
+        await drop_upload(slot)
+
+
 async def handle_client(ws):
     remote_addr = ws.remote_address
     ip = remote_addr[0] if remote_addr else "unknown"
@@ -2969,6 +3652,7 @@ async def handle_client(ws):
     log.info("Client connected: ip=%s device=%s origin=%s", ip, device, origin or "-")
     clients.add(ws)
     connected_at = time.monotonic()
+    upload_slot = {"upload": None}
     try:
         if not command_connection:
             await send_current_snapshot(ws)
@@ -3185,7 +3869,8 @@ async def handle_client(ws):
                         except Exception:
                             log.exception("post-switch poll failed")
             elif msg_type == "agent_event":
-                event_queue.put_nowait(msg)
+                if event_ids_are_safe(msg):
+                    event_queue.put_nowait(msg)
             elif msg_type == "read_pane":
                 pane_id = msg["pane_id"]
                 if pane_id not in known_panes:
@@ -3523,6 +4208,14 @@ async def handle_client(ws):
                     _mutate_herdr, *args, remote=remote
                 )
                 await ws.send(json.dumps({"type": "command_result", "command": "rename_agent", "ok": renamed}))
+            elif msg_type == "upload_start":
+                await start_upload(ws, upload_slot, msg)
+            elif msg_type == "upload_chunk":
+                await append_upload_chunk(ws, upload_slot, msg)
+            elif msg_type == "upload_end":
+                await finish_upload(ws, upload_slot, msg, ip, device)
+            elif msg_type == "upload_cancel":
+                await cancel_upload(upload_slot, msg)
             elif msg_type == "push_subscribe":
                 sub = msg.get("subscription")
                 if sub and sub not in push_subscriptions:
@@ -3542,14 +4235,22 @@ async def handle_client(ws):
         duration = int(time.monotonic() - connected_at)
         log.info("Client disconnected: ip=%s device=%s duration=%ds", ip, device, duration)
         clients.discard(ws)
+        # A closed connection can never finish its upload, so the partial file goes with it.
+        await drop_upload(upload_slot)
 
 
 class UDPPlugin(asyncio.DatagramProtocol):
     def datagram_received(self, data, addr):
+        # Bound to 127.0.0.1:8376 with no token, so anything running on this host can queue an
+        # event. An id off this socket is dropped rather than cleaned: the datagram is a whole
+        # agent_event, and one with a forged id has nothing left worth processing.
         try:
-            event_queue.put_nowait(json.loads(data.decode()))
+            event = json.loads(data.decode())
         except Exception:
-            pass
+            return
+        if not event_ids_are_safe(event):
+            return
+        event_queue.put_nowait(event)
 
 
 def start_mdns():

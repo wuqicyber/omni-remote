@@ -48,67 +48,6 @@ const savedToken = localStorage.getItem('herdr_relay_token') || '';
 document.getElementById('relayUrl').value = savedUrl;
 document.getElementById('relayToken').value = savedToken;
 
-// Appearance -- Auto / Light / Dark.
-//
-// The VISUAL switch is pure CSS and none of this code's business: every token is a `light-dark()`
-// pair and the root's `color-scheme` picks the half, so Auto is correct with JavaScript disabled
-// entirely. What is left here is the part CSS cannot do:
-//   1. the pin attribute, in BOTH directions -- a stale `data-theme` has to come off, or Dark → Auto
-//      leaves the page pinned dark until a reload;
-//   2. the theme-color metas, which carry `media` attributes and so follow the OS rather than a pin.
-// The <head> script has already stamped the attribute for a pinned reader before first paint; this
-// is idempotent for that case and additionally fixes up the metas and the control.
-const THEME_KEY = 'herdr_theme';
-const THEME_META = {light: '#f5f5f5', dark: '#0a0a0a'};  // --bg's two halves, rasterized.
-
-function themePref() {
-  try {
-    const raw = localStorage.getItem(THEME_KEY);
-    return raw === 'light' || raw === 'dark' ? raw : 'auto';
-  } catch (e) { return 'auto'; }
-}
-
-function themeResolved(pref) {
-  if (pref !== 'auto') return pref;
-  return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-}
-
-function applyTheme() {
-  const pref = themePref(), resolved = themeResolved(pref);
-  if (pref === 'auto') delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = pref;
-  // Pinned: hand BOTH metas the pinned colour, so whichever one the browser's own media query
-  // selects is the right answer. On Auto: give each back its own half and let the query decide.
-  for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
-    const own = (meta.getAttribute('media') || '').includes('dark') ? 'dark' : 'light';
-    meta.content = THEME_META[pref === 'auto' ? own : resolved];
-  }
-  for (const btn of document.querySelectorAll('[data-theme-choice]'))
-    btn.setAttribute('aria-checked', btn.dataset.themeChoice === pref ? 'true' : 'false');
-  const note = document.getElementById('themeResolved');
-  if (note) note.textContent = pref === 'auto' ? 'Now ' + resolved + '.' : '';
-}
-
-function setTheme(pref) {
-  try {
-    // Absent means Auto, so un-pinning REMOVES the key rather than storing a sentinel: the
-    // pre-paint script's getItem then returns null and it does nothing, which is exactly right.
-    if (pref === 'auto') localStorage.removeItem(THEME_KEY);
-    else localStorage.setItem(THEME_KEY, pref);
-  } catch (e) {}  // Private mode: the choice still holds for this session.
-  applyTheme();
-  if (window.cue) cue('toggle');
-}
-
-// Follow the OS while on Auto, so an evening switch lands without a reload. The CSS half handles
-// itself; this keeps the metas and the control's readout honest.
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-  if (themePref() === 'auto') applyTheme();
-});
-applyTheme();
-
-
-
 // Back-button navigation — every view or overlay that covers the agent list
 // pushes a history entry when it opens, so the Android system back button (and
 // the browser's) dismisses the top layer instead of leaving the app.
@@ -199,7 +138,9 @@ function renderTimeline() {
   el.innerHTML = timeline.map(e => {
     const t = e.time.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
     const color = e.status==='blocked'?'var(--red)':e.status==='working'?'var(--green)':'var(--muted)';
-    return `<div style="display:flex;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">${t}</span><span style="flex:1">${e.project} (${e.agent})</span><span style="color:${color}">${e.status}</span></div>`;
+    // project and agent are the pane's, so they are agent-supplied: project is basename(cwd), and
+    // a directory can be named `<img src=x onerror=...>`. Unescaped here, that fired on render.
+    return `<div style="display:flex;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)"><span style="color:var(--muted)">${escapeHtml(t)}</span><span style="flex:1">${escapeHtml(e.project)} (${escapeHtml(e.agent)})</span><span style="color:${color}">${escapeHtml(e.status)}</span></div>`;
   }).join('');
 }
 
@@ -270,8 +211,8 @@ function renderSessions() {
   const currentUrl = localStorage.getItem('herdr_relay_url') || '';
   el.innerHTML = sessions.map((s, i) => `
     <div class="session-item${s.url === currentUrl ? ' active' : ''}" onclick="switchSession(${i})">
-      <span class="session-name">${s.name}</span>
-      <span class="session-url">${new URL(s.url).hostname}</span>
+      <span class="session-name">${escapeHtml(s.name)}</span>
+      <span class="session-url">${escapeHtml(new URL(s.url).hostname)}</span>
       <button onclick="deleteSession(${i}, event)" aria-label="Delete" style="background:none;border:none;color:var(--muted);cursor:pointer;padding:4px">×</button>
     </div>
   `).join('');
@@ -284,15 +225,20 @@ function renderSessions() {
 // then closed the healthy socket -- switching relays started a permanent offline/connecting/live
 // cycle. Hence: detach before closing, a per-socket guard, and one pending reconnect at a time.
 let reconnectTimer = null;
+let wsRelayUrl = null;  // the relay the socket belongs to, so a reconnect is told apart from a switch
 
 function connect() {
   let url = localStorage.getItem('herdr_relay_url') || (isSelfRelay ? autoRelayUrl : (isDemo ? DEMO_RELAY : ''));
   if (!url) { showSetup(); return; }
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (ws) {
+    // The old socket's onclose is detached below and never runs, so its uploads are settled here.
+    if (url === wsRelayUrl) pauseUploads();
+    else cancelUploads('Relay changed. The upload stopped.');
     ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
     ws.close();
   }
+  wsRelayUrl = url;
   setStatus('connecting');
   // Append token as query param if stored separately
   const token = localStorage.getItem('herdr_relay_token');
@@ -301,9 +247,11 @@ function connect() {
   const sock = new WebSocket(wsUrl);
   ws = sock;
   sock.onopen = () => { if (ws !== sock) return; setStatus('connected'); if(window.cue) cue('ready');
+    resumeUploads();
     // Push: the relay's copy of this device's subscription can be stale (see push.js).
     if (typeof resyncPushSubscription === 'function') resyncPushSubscription(); };
-  sock.onclose = () => { if (ws !== sock) return; setStatus('disconnected'); scheduleReconnect(); };
+  sock.onclose = () => { if (ws !== sock) return; setStatus('disconnected');
+    pauseUploads(); scheduleReconnect(); };
   sock.onerror = () => { if (ws !== sock) return; setStatus('disconnected'); };
   sock.onmessage = (e) => { if (ws !== sock) return; handleMessage(JSON.parse(e.data)); };
 }

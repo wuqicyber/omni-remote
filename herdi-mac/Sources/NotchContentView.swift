@@ -13,6 +13,14 @@ private enum HoverTiming {
     static let prehoverScale: CGFloat = 1.003
 }
 
+/// The height the expanded content asks for before it is scaled.
+private struct ContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 // MARK: - NotchPanelView (root view inside the panel)
 
 struct NotchPanelView: View {
@@ -22,10 +30,16 @@ struct NotchPanelView: View {
     let notchHeight: CGFloat
     let notchW: CGFloat
     let screenWidth: CGFloat
+    /// How much larger than drawn the content below the notch is shown. 1 leaves everything as
+    /// laid out; the notch bar itself is never scaled, so it keeps lining up with the hardware.
+    let uiScale: CGFloat
 
     @State private var hoverPhase: HoverPhase = .collapsed
     @State private var hoverTimer: Timer?
     @State private var isHovered = false
+    /// Height the expanded content asks for at scale 1, so the scaled copy can be given the room
+    /// it actually takes. Nil until the first measurement, when the frame is left unconstrained.
+    @State private var contentHeight: CGFloat?
 
     private var blocked: [Agent] { relay.agents.filter { $0.status == .blocked } }
     private var working: [Agent] { relay.agents.filter { $0.status == .working } }
@@ -38,7 +52,7 @@ struct NotchPanelView: View {
 
     /// Panel width adapts to state
     private var panelWidth: CGFloat {
-        let maxWidth = min(580, screenWidth - 40)
+        let maxWidth = min(580 * uiScale, screenWidth - 40)
         if !isActive { return notchW + 60 }
         if shouldShowExpanded { return maxWidth }
         // Collapsed: notch width + wings for status indicators
@@ -66,9 +80,13 @@ struct NotchPanelView: View {
                         }
                     )
                     .frame(height: notchHeight)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: toggleFromBar)
                 } else {
                     IdleBar(relay: relay, notchHeight: notchHeight)
                         .frame(height: notchHeight)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: toggleFromBar)
                 }
 
                 // Expanded content below notch
@@ -78,6 +96,20 @@ struct NotchPanelView: View {
                         .padding(.horizontal, 12)
 
                     expandedContent
+                        // Lay the content out at the panel's own width, then magnify the finished
+                        // layout: text wraps where it would unscaled, and every size grows by the
+                        // same factor rather than only those the type system reaches.
+                        .frame(width: panelWidth / uiScale)
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: ContentHeightKey.self, value: proxy.size.height)
+                            }
+                        )
+                        .scaleEffect(uiScale, anchor: .top)
+                        .frame(width: panelWidth, height: contentHeight.map { $0 * uiScale })
+                        .onPreferenceChange(ContentHeightKey.self) { height in
+                            if height > 0 { contentHeight = height }
+                        }
                         .transition(.blurFade.combined(with: .move(edge: .top)))
                 }
             }
@@ -109,12 +141,16 @@ struct NotchPanelView: View {
         switch controller.surface {
         case .approval(let agentId):
             if let agent = relay.agents.first(where: { $0.id == agentId }) {
-                ApprovalCard(agent: agent, relay: relay) {
-                    controller.dismissedBlocked.insert(agent.id)
-                    withAnimation(NotchAnimation.close) {
-                        controller.surface = .collapsed
-                    }
+                ApprovalCard(agent: agent, relay: relay) { [shown = agent.prompt] in
+                    // Remember every close, answered or waved away, under the prompt the card
+                    // showed. Answering sets the agent working here while the pane still reads
+                    // blocked for a poll or two, and without the mark the card would pop straight
+                    // back up with the question it just answered. A different question from the
+                    // same agent is a different key, so it still opens.
+                    controller.collapse(dismissing: agent.id, prompt: shown)
                 }
+                // A new prompt is a new card, with its own input guard. So is each opening.
+                .id("\(controller.cardOpenings)|\(agent.id)|\(agent.prompt ?? "")")
                 .transition(.blurFade.combined(with: .scale(scale: 0.96, anchor: .top)))
             }
         case .sessionList:
@@ -133,6 +169,31 @@ struct NotchPanelView: View {
             .transition(.blurFade.combined(with: .move(edge: .top)))
         case .collapsed:
             EmptyView()
+        }
+    }
+
+    // MARK: - Click Logic
+
+    /// A click on the bar opens the panel at once, or closes it when it is open. The hover timer
+    /// is cancelled either way, so a pending hover does not reopen what the click just closed.
+    private func toggleFromBar() {
+        hoverTimer?.invalidate()
+        switch controller.surface {
+        case .collapsed:
+            hoverPhase = .expanded
+            withAnimation(NotchAnimation.open) { controller.surface = .sessionList }
+        case .sessionList:
+            hoverPhase = .collapsed
+            // A click on the bar is a deliberate close, so remember what is blocked right now.
+            // Otherwise the poll pops the panel back up as an approval card within a second and
+            // the click looks like it did nothing. A later question still opens: the mark is
+            // keyed on the prompt the agent is showing.
+            for agent in blocked { controller.dismissedBlocked[agent.id] = agent.prompt ?? "" }
+            withAnimation(NotchAnimation.close) { controller.surface = .collapsed }
+        case .approval(let agentId):
+            hoverPhase = .collapsed
+            controller.collapse(dismissing: agentId,
+                                prompt: relay.agents.first(where: { $0.id == agentId })?.prompt)
         }
     }
 
@@ -430,6 +491,11 @@ private struct AgentSessionRow: View {
     let style: RowStyle
     let relay: RelayConnection
     @State private var hovered = false
+    /// Off for the first second after a blocked row appears. A newly blocked agent moves to the
+    /// top of the list, which can put its Allow button under a pointer about to click.
+    @State private var allowArmed = false
+    /// The same guard for Interrupt, which a row that moves can also put under the pointer.
+    @State private var interruptArmed = false
 
     private var accentColor: Color {
         switch style {
@@ -485,6 +551,7 @@ private struct AgentSessionRow: View {
                 HStack(spacing: 4) {
                     if style == .blocked, let allow = allowOption(in: agent.options) {
                         Button {
+                            guard allowArmed else { return }
                             relay.send(response: ResponseMessage(
                                 pane_id: agent.id,
                                 prompt_id: agent.promptId,
@@ -497,6 +564,7 @@ private struct AgentSessionRow: View {
                         }
                         .buttonStyle(.plain)
                         .help("Allow")
+                        .modifier(ArmAfterShown(armed: $allowArmed))
                     }
 
                     Button { relay.focusPane(agent.id) } label: {
@@ -508,13 +576,17 @@ private struct AgentSessionRow: View {
                     .help("Jump to terminal")
 
                     if style == .working || style == .blocked {
-                        Button { relay.interruptPane(agent.id) } label: {
+                        Button {
+                            guard interruptArmed else { return }
+                            relay.interruptPane(agent.id)
+                        } label: {
                             Image(systemName: "stop.circle")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.red.opacity(0.6))
                         }
                         .buttonStyle(.plain)
                         .help("Interrupt (^C)")
+                        .modifier(ArmAfterShown(armed: $interruptArmed))
                     }
                 }
                 .transition(.opacity)
@@ -541,14 +613,22 @@ private struct AgentSessionRow: View {
 private struct ApprovalCard: View {
     let agent: Agent
     let relay: RelayConnection
-    let onDismiss: () -> Void
+    let onClose: () -> Void
     @State private var customResponse = ""
+    /// Off for the first second after the card is on screen. The card can open and take the
+    /// keyboard while you type in another app, or open under a pointer that is about to click
+    /// something else. Keys or clicks already on their way must not answer the prompt.
+    @State private var inputArmed = false
+    @FocusState private var replyFocused: Bool
+    /// The reply field stays off until a click on it. When the panel takes key, AppKit gives
+    /// focus to the first text field, so keys aimed at another app would land in it.
+    @State private var replyOpened = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
             HStack(spacing: 8) {
-                Button { onDismiss() } label: {
+                Button { onClose() } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white.opacity(0.6))
@@ -570,12 +650,16 @@ private struct ApprovalCard: View {
 
                 Spacer()
 
-                Button { relay.interruptPane(agent.id) } label: {
+                Button {
+                    guard inputArmed else { return }
+                    relay.interruptPane(agent.id)
+                } label: {
                     Image(systemName: "stop.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(.red.opacity(0.7))
                 }
                 .buttonStyle(.plain)
+                .disabled(!inputArmed)
                 .help("Interrupt (^C)")
             }
             .padding(.horizontal, 14)
@@ -613,6 +697,7 @@ private struct ApprovalCard: View {
                 VStack(spacing: 6) {
                     ForEach(agent.multiOptions, id: \.self) { option in
                         Button {
+                            guard inputArmed else { return }
                             toggle(option, promptId: promptId)
                         } label: {
                             HStack {
@@ -623,16 +708,37 @@ private struct ApprovalCard: View {
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.plain)
+                        .disabled(!inputArmed)
                     }
                     Button {
+                        guard inputArmed else { return }
                         submit(promptId: promptId)
                     } label: {
                         Label("Submit", systemImage: "checkmark.circle.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(!inputArmed)
                 }
                 .padding(.horizontal, 12)
+            } else if agent.options?.isEmpty ?? true {
+                if let menu = agent.choiceMenu {
+                    ChoiceButtons(menu: menu) { index in
+                        guard inputArmed else { return }
+                        relay.sendKeys(keys(toChoose: index, in: menu), to: agent.id, expecting: menu)
+                        agent.status = .working
+                        agent.prompt = nil
+                        agent.choiceMenu = nil
+                        onClose()
+                    }
+                    .padding(.horizontal, 12)
+                } else {
+                    MenuKeyPad { key in
+                        guard inputArmed else { return }
+                        relay.sendKeys([key], to: agent.id, shownPrompt: agent.prompt)
+                    }
+                    .padding(.horizontal, 12)
+                }
             } else {
                 ResponseButtonGrid(options: agent.options) { response in
                     respond(response)
@@ -656,7 +762,19 @@ private struct ApprovalCard: View {
                         RoundedRectangle(cornerRadius: 8)
                             .stroke(.white.opacity(0.1), lineWidth: 0.5)
                     )
-                    .onSubmit { if !customResponse.isEmpty { respond(customResponse) } }
+                    .disabled(!replyOpened)
+                    .focused($replyFocused)
+                    .overlay {
+                        if !replyOpened {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    replyOpened = true
+                                    DispatchQueue.main.async { replyFocused = true }
+                                }
+                        }
+                    }
+                    .onSubmit { if inputArmed, replyOpened, !customResponse.isEmpty { respond(customResponse) } }
 
                 Button { respond(customResponse) } label: {
                     Image(systemName: "arrow.up.circle.fill")
@@ -664,14 +782,16 @@ private struct ApprovalCard: View {
                         .foregroundStyle(customResponse.isEmpty ? .white.opacity(0.15) : .blue)
                 }
                 .buttonStyle(.plain)
-                .disabled(customResponse.isEmpty)
-                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(customResponse.isEmpty || !inputArmed)
+                .modifier(OptionalShortcut(key: inputArmed ? .return : nil, modifiers: .command))
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 12)
         }
         // Escape dismisses, the keyboard path to what the chevron and a click outside do.
-        .onExitCommand { onDismiss() }
+        .onExitCommand { onClose() }
+        .environment(\.inputArmed, inputArmed)
+        .modifier(ArmAfterShown(armed: $inputArmed))
     }
 
     private func respond(_ text: String) {
@@ -680,7 +800,8 @@ private struct ApprovalCard: View {
         agent.prompt = nil
         agent.promptId = nil
         agent.options = nil
-        onDismiss()
+        agent.choiceMenu = nil
+        onClose()
     }
 
     private func toggle(_ option: String, promptId: String) {
@@ -699,7 +820,7 @@ private struct ApprovalCard: View {
         agent.promptId = nil
         agent.multiOptions = []
         agent.selectedOptions = []
-        onDismiss()
+        onClose()
     }
 }
 
@@ -757,6 +878,62 @@ extension OptionKind {
     }
 }
 
+/// One button per choice of a menu with no numbers, in the agent's words. The selected choice is
+/// outlined and VoiceOver hears "selected". Shortcuts follow the option buttons, from
+/// `optionShortcuts`. The menu has no numbers, so a choice that is not a yes or a no takes ⌘ and
+/// its position. A button presses the arrow keys from the selected choice to its own, then Enter.
+private struct ChoiceButtons: View {
+    let menu: ChoiceMenu
+    let onChoose: (Int) -> Void
+
+    private var actions: [ResponseAction] {
+        let shortcuts = optionShortcuts(menu.choices.enumerated().map { index, choice in
+            (label: choice, number: optionKind(choice) == .other ? index + 1 : nil)
+        })
+        return menu.choices.enumerated().map { index, choice in
+            let kind = optionKind(choice)
+            let shortcut = shortcuts[index]
+            return ResponseAction(
+                label: optionTitle(choice), icon: kind.look.icon, tint: kind.look.tint,
+                shortcut: shortcut?.label, key: shortcut.map { KeyEquivalent($0.key) }, rawValue: String(index),
+                shifted: shortcut?.shift ?? false, selected: index == menu.selected, detail: choice
+            )
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(actions) { action in
+                ResponseButton(action: action) { onChoose(Int(action.rawValue) ?? menu.selected) }
+            }
+        }
+    }
+}
+
+/// Keys for a menu Herdi cannot read at all. Every agent's menu answers to arrows, Enter and
+/// Escape, so these still work on a prompt Herdi has never seen. Each key shows its name and its
+/// shortcut, so the keyboard reaches all of them.
+private struct MenuKeyPad: View {
+    let onKey: (String) -> Void
+
+    private static let keys: [ResponseAction] = [
+        ResponseAction(label: "Up", icon: "arrow.up", tint: .white.opacity(0.85), shortcut: "⌘↑", key: .upArrow, rawValue: "Up"),
+        ResponseAction(label: "Down", icon: "arrow.down", tint: .white.opacity(0.85), shortcut: "⌘↓", key: .downArrow, rawValue: "Down"),
+        ResponseAction(label: "Left", icon: "arrow.left", tint: .white.opacity(0.85), shortcut: "⌘←", key: .leftArrow, rawValue: "Left"),
+        ResponseAction(label: "Right", icon: "arrow.right", tint: .white.opacity(0.85), shortcut: "⌘→", key: .rightArrow, rawValue: "Right"),
+        ResponseAction(label: "Select", icon: "return", tint: .white.opacity(0.85), shortcut: "⌘⇧↩", key: .return, rawValue: "Enter", shifted: true),
+        ResponseAction(label: "Esc", icon: "escape", tint: .white.opacity(0.85), shortcut: "⌘.", key: ".", rawValue: "Escape"),
+    ]
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.keys) { action in
+                ResponseButton(action: action) { onKey(action.rawValue) }
+            }
+        }
+    }
+}
+
 /// A parsed option arrives as "2. No". The agent's menu is driven by the number alone, so that
 /// is what gets typed; anything the parser did not produce is sent through untouched.
 private func menuPayload(for option: String) -> String {
@@ -782,6 +959,10 @@ private struct ResponseAction: Identifiable {
     let key: KeyEquivalent?
     let rawValue: String
     var shifted = false
+    /// Outlined, and read as "selected": the choice the agent's own cursor is on.
+    var selected = false
+    /// What VoiceOver and the tooltip give, when the raw value is not words.
+    var detail: String?
 
     var id: String { rawValue }
 
@@ -791,11 +972,13 @@ private struct ResponseAction: Identifiable {
 private struct ResponseButton: View {
     let action: ResponseAction
     let onTap: () -> Void
+    @Environment(\.inputArmed) private var inputArmed
     @State private var hovered = false
     @State private var pressed = false
 
     var body: some View {
         Button {
+            guard inputArmed else { return }
             withAnimation(.easeOut(duration: 0.08)) { pressed = true }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 pressed = false
@@ -825,7 +1008,8 @@ private struct ResponseButton: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(action.tint.opacity(hovered ? 0.5 : 0.2), lineWidth: 0.5)
+                    .stroke(action.tint.opacity(action.selected ? 0.9 : hovered ? 0.5 : 0.2),
+                            lineWidth: action.selected ? 1.5 : 0.5)
             )
             .scaleEffect(pressed ? 0.95 : 1)
         }
@@ -833,12 +1017,52 @@ private struct ResponseButton: View {
         // The visible label can be cut to 16 characters. VoiceOver and the tooltip get the whole
         // option, so two options that start the same way do not sound or read the same.
         .accessibilityLabel(action.label)
-        .accessibilityValue(action.rawValue)
-        .help(action.rawValue)
-        .modifier(OptionalShortcut(key: action.key, modifiers: action.modifiers))
+        .accessibilityValue(action.selected ? "selected" : action.detail ?? action.rawValue)
+        .help(action.detail ?? action.rawValue)
+        .modifier(OptionalShortcut(key: inputArmed ? action.key : nil, modifiers: action.modifiers))
         .onHover { hovered = $0 }
         .animation(NotchAnimation.micro, value: hovered)
         .animation(.easeOut(duration: 0.08), value: pressed)
+    }
+}
+
+/// Whether the card's buttons and shortcuts answer yet. The approval card sets it, and every
+/// response button reads it, so no button type can skip the guard.
+private struct InputArmedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private extension EnvironmentValues {
+    var inputArmed: Bool {
+        get { self[InputArmedKey.self] }
+        set { self[InputArmedKey.self] = newValue }
+    }
+}
+
+/// Turns `armed` on one second after the view is on screen, and off again each time the panel
+/// comes back on screen. The panel can be hidden behind a full-screen app with a card already
+/// open, so the second must start when you can see the card, not when SwiftUI first draws it.
+/// Each restart gets a new generation, so a timer from an earlier start cannot arm this one.
+private struct ArmAfterShown: ViewModifier {
+    @Binding var armed: Bool
+    @State private var generation = 0
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear(perform: restart)
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+                guard let window = note.object as? NSWindow, window is NSPanel else { return }
+                if window.occlusionState.contains(.visible) { restart() } else { armed = false }
+            }
+    }
+
+    private func restart() {
+        armed = false
+        generation += 1
+        let started = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            if generation == started { armed = true }
+        }
     }
 }
 

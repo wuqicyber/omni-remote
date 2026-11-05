@@ -11,7 +11,7 @@ Download [Herdi.app](https://github.com/dcolinmorgan/herdr-remote/releases/lates
 Monitors all your local herdr agents automatically -- no relay, no config, no account.
 
 ```bash
-curl -sL https://github.com/dcolinmorgan/herdr-remote/releases/download/v0.8.0/Herdi-0.8.0.dmg -o /tmp/Herdi.dmg && open /tmp/Herdi.dmg
+curl -sL https://github.com/dcolinmorgan/herdr-remote/releases/download/v0.8.1/Herdi-0.8.1.dmg -o /tmp/Herdi.dmg && open /tmp/Herdi.dmg
 ```
 
 ## What you get
@@ -47,6 +47,8 @@ cd herdr-remote/relay && ./start.sh
 ```
 
 Open [herdr-demo.pages.dev](https://herdr-demo.pages.dev) on your phone, paste the tunnel URL.
+
+For a fixed address on your own domain, with a login page in front of the relay, see [REMOTE_ACCESS.md](REMOTE_ACCESS.md).
 
 ### Windows
 
@@ -88,6 +90,53 @@ Access hostname), set `HERDR_TRUSTED_ORIGINS`:
 export HERDR_TRUSTED_ORIGINS="https://herdr.example.com"
 ```
 
+## Web appearance
+
+In **Settings → Appearance**, Auto follows the system; Light and Dark pin the existing palette.
+For a different palette, expand **Customize colors**, edit or paste the prefilled JSON, and choose
+**Apply custom colors**. The Custom option then becomes available alongside the original choices.
+Switching back to Auto, Light or Dark keeps the saved custom palette; **Reset custom colors**
+removes it and returns to Auto if Custom was selected.
+
+A palette contains a fixed native color scheme and exactly ten semantic colors, for example:
+
+```json
+{
+  "colorScheme": "light",
+  "colors": {
+    "bg": "#f5f5f5", "surface": "#ffffff", "border": "#e5e5e5",
+    "text": "#0a0a0a", "muted": "#5d5d5d",
+    "green": "#006a29", "red": "#ac0010", "blue": "#005bb5",
+    "orange": "#804a00", "on-accent": "#ffffff"
+  }
+}
+```
+
+Use `light` or `dark` for `colorScheme`, and `#RRGGBB` for every color. Text, muted text and
+status colors must have at least 4.5:1 contrast against both backgrounds; `on-accent` is the text
+on the four accent-colored buttons and must also meet that ratio. Invalid palettes leave the
+active appearance unchanged. CSS, remote theme URLs and terminal color tokens are not accepted.
+
+Custom colors apply to the web interface, including Conversation History, **not** the live terminal's
+ANSI/truecolor output. Preferences stay in this browser, not on the relay or in the agent's settings.
+If browser storage is unavailable, changes work for the current tab and a notice explains that they
+cannot be saved. Copy the palette JSON to reuse it in another browser.
+
+<details>
+<summary>Color-theme examples</summary>
+
+| Built-in Light (unchanged) | Custom warm light example | Custom cool dark example |
+|:--:|:--:|:--:|
+| <img src="public/web-theme-history-light.png" alt="Synthetic conversation history using the built-in Light palette" width="220"> | <img src="public/web-theme-history-custom.png" alt="The same synthetic history using a custom warm light palette" width="220"> | <img src="public/web-theme-history-custom-dark.png" alt="The same synthetic history using a custom cool dark palette" width="220"> |
+
+<img src="public/web-theme-settings-custom.png" alt="Mobile Settings showing the Custom palette editor with synthetic preview data" width="300">
+
+Browser-rendered previews using synthetic English data in a 390 × 844 viewport, not original
+phone screenshots. The history comparisons use identical content and layout. The palettes are
+configuration examples, not built-in presets; live terminal colors are unchanged.
+
+</details>
+
 ## Telegram Bot
 
 For an automatically restarting relay and Telegram bot:
@@ -128,6 +177,23 @@ uv run relay/herdr_telegram.py
 The `/start`, `/read`, `/reply`, `/send`, `/interrupt`, and `/trust` pickers keep every eligible agent reachable. Normal herds appear in one list; larger herds include Previous and Next buttons. Selecting an agent opens a reply prompt containing its recent output; reply to that prompt to send text safely to the pane.
 
 Finished and blocked notifications include **Open output & reply**. You can also reply directly to the notification to send a follow-up without returning to the agent list. Blocked notifications retain their one-tap approval controls.
+
+## Iris Chat
+
+Use [Iris Chat](https://irischat.org) for end-to-end encrypted agent notifications
+and remote commands without signup, a phone number or email.
+[Set up the optional Iris client](relay/IRIS.md).
+
+## Conversation history
+
+The web terminal's **History** panel reads Claude, Codex, Pi and Kimi transcripts.
+Codex history is located by session UUID under `$CODEX_HOME/sessions` (default
+`~/.codex/sessions`), including dated `YYYY/MM/DD/rollout-*.jsonl` files.
+Set `HERDR_CODEX_ROOTS` to override the local session roots (comma-separated).
+For Codex panes on an SSH host, set `HERDR_REMOTE_CODEX_ROOTS` when the remote
+sessions are not under `$HOME/.codex/sessions`; the relay's local `CODEX_HOME`
+is not used on the remote host. Only Claude and Codex currently support SSH
+transcript reads. `HERDR_TRANSCRIPT=0` disables history for every agent.
 
 ## Architecture
 
