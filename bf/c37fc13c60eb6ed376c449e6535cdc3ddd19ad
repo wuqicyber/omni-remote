@@ -1,0 +1,173 @@
+.dockerignore
+  s_c37599679cc52e::t_58a219a1aaf1eb 1-8
+.github/workflows/test.yml
+  s_c37599679cc52e::t_c2fe010b09d282 1-41
+CLAUDE.md
+  s_c37599679cc52e::t_6b2f5baeeb7dbc 49,107-108,113-115,122,138-139,141-142,162-163,183-190,628-629,631,641-642,792-793,803-877,1116-1128,1162-1169
+QUICKSTART.md
+  s_c37599679cc52e::t_dee7a2986c1b8f 47-48
+README.md
+  s_c37599679cc52e::t_d847a433ebb67b 14,51-52,93-139,181-197
+REMOTE_ACCESS.md
+  s_c37599679cc52e::t_47a3605329eeaa 1-227
+SECURITY.md
+  s_c37599679cc52e::t_16da4f68d25b24 40,62-66,83-138
+demo-worker/src/index.js
+  s_c37599679cc52e::t_b1e1f9412c545f 62-66,69,81,108-126,130
+herdi-mac/Sources/Agent.swift
+  s_c37599679cc52e::t_6fc6c8b8d77a79 18-19
+herdi-mac/Sources/ApprovalFocus.swift
+  s_c37599679cc52e::t_278c6c7f1f6b79 1-15
+herdi-mac/Sources/ConnectPhoneWindow.swift
+  s_c37599679cc52e::t_9dfeaa448fb1fc 1-405
+herdi-mac/Sources/GlobalShortcut.swift
+  s_c37599679cc52e::t_8b5cf3095ff36d 1-26
+herdi-mac/Sources/HerdiMacApp.swift
+  s_c37599679cc52e::t_b5d975ddeb3aff 4,11-19,21,28,31,46-51,56,60-101,132-136,158-207,245-320,335-340,361,371,384,386-390,394
+herdi-mac/Sources/NotchContentView.swift
+  s_c37599679cc52e::t_6b0a06cf286fb2 16-23,33-35,40-42,55,83-84,88-89,99-112,144-150,152-153,175-199,494-498,554,567,579-582,589,616,618-625,631,653-656,662,700,711,714,721,724-741,765-777,785-786,792-794,803-804,823,881-936,962-965,975,981,1011-1012,1020-1022,1029-1068
+herdi-mac/Sources/NotchPanel.swift
+  s_c37599679cc52e::t_f6c8593402aef5 10-14,121-140,143-199,260-263,269-270,272-274,278-279,282-286,288-291,306-316
+herdi-mac/Sources/PhoneLink.swift
+  s_c37599679cc52e::t_7300cc213b2638 1-146
+herdi-mac/Sources/PromptScan.swift
+  s_c37599679cc52e::t_e2228d8b60a58c 14,16,30-34,41-42,49,236-400
+herdi-mac/Sources/Quiet.swift
+  s_c37599679cc52e::t_16405479b94afa 1-46
+herdi-mac/Sources/RelayConnection.swift
+  s_c37599679cc52e::t_9c0d8decc51985 1,6-8,200-203,250,252,258,263-275,312-315,431-477,569-576,582-591
+herdi-mac/Sources/TextSize.swift
+  s_c37599679cc52e::t_d2f4238b927796 1-39
+herdi-mac/Tests/ConnectPhoneLayout/main.swift
+  s_c37599679cc52e::t_978e5b8c0b764d 1-66
+herdi-mac/Tests/PhoneLink/main.swift
+  s_c37599679cc52e::t_ac890c79ebf8dc 1-104
+herdi-mac/Tests/PromptScan/expected.json
+  s_c37599679cc52e::t_252d7d40602f44 8,20-37
+herdi-mac/Tests/PromptScan/fixtures/claude-trust.txt
+  s_c37599679cc52e::t_2de9ca2cb7a4b5 1-17
+herdi-mac/Tests/PromptScan/fixtures/gemini-approval.txt
+  s_c37599679cc52e::t_3ff33472934ceb 1-8
+herdi-mac/Tests/PromptScan/fixtures/gemini-boxed-approval.txt
+  s_c37599679cc52e::t_ac8bcb35b4d518 1-14
+herdi-mac/Tests/PromptScan/fixtures/gemini-sign-in.txt
+  s_c37599679cc52e::t_99345c99b2cf2c 1-11
+herdi-mac/Tests/PromptScan/fixtures/opencode-choices-inline-hints.ansi
+  s_c37599679cc52e::t_467da635d4364f 1-43
+herdi-mac/Tests/PromptScan/fixtures/opencode-choices-inline-hints.txt
+  s_c37599679cc52e::t_dd1d52b6dadabe 1-42
+herdi-mac/Tests/PromptScan/fixtures/opencode-choices.ansi
+  s_c37599679cc52e::t_74b76dc035f9a1 1-16
+herdi-mac/Tests/PromptScan/fixtures/opencode-choices.txt
+  s_c37599679cc52e::t_d7111cf5242d0c 1-16
+herdi-mac/Tests/PromptScan/main.swift
+  s_c37599679cc52e::t_fd0cebde805173 89-125,138-154
+herdi-mac/test.sh
+  s_c37599679cc52e::t_8152ec66f6757f 2-3,14-15,18-31
+relay/IRIS.md
+  s_c37599679cc52e::t_e7e0927688fa40 1-87
+relay/herdr_iris.py
+  s_c37599679cc52e::t_cd6d7614c1fb39 1-307
+relay/herdr_relay.py
+  s_c37599679cc52e::t_0f2b77aa61d107 7,43-54,187,190-220,302-335,461-530,980-1179,1300-1301,1328,1333-1341,1343-1346,1350-1355,1360-1363,1367,1393-1394,1413-1415,1780-1782,1796,1808,1812,2033-2049,2373,2880-2881,2953,2955-2958,2970-2971,3035-3047,3051-3055,3155,3204-3216,3221-3222,3248,3277-3282,3365-3623,3655,3872-3873,4211-4218,4238-4239,4244-4246,4248,4250-4253
+relay/install-service.sh
+  s_c37599679cc52e::t_760daf46894de7 756-757,1479-1480
+relay/iris_transport.LICENSE
+  s_c37599679cc52e::t_01165614b6d32b 1-21
+relay/iris_transport.py
+  s_c37599679cc52e::t_c5610f1a357904 1-354
+relay/transcript.py
+  s_c37599679cc52e::t_3fac5fbeafeb8f 11,19,78-79,88,444-544,816,829-833,972-974,1020-1022,1031,1071-1074,1076,1089
+relay/uploads.py
+  s_c37599679cc52e::t_9e07a2df4eaf46 1-215
+tests/install-service.sh
+  s_c37599679cc52e::t_59fcd01c234f3b 130-144,157-158,160,321-352
+tests/iris/Dockerfile
+  s_c37599679cc52e::t_9b0d85a9604c2d 1-39
+tests/iris/LICENSE
+  s_c37599679cc52e::t_90a0f3796e8e8f 1-21
+tests/iris/README.md
+  s_c37599679cc52e::t_8dcc4eee07b3ce 1-44
+tests/iris/e2e.py
+  s_c37599679cc52e::t_66e080c810e249 1-201
+tests/iris/inputs.lock.json
+  s_c37599679cc52e::t_d25ffadcafeab7 1-23
+tests/iris/local_relay.py
+  s_c37599679cc52e::t_5efd5891e01fec 1-134
+tests/iris/model_fixture.py
+  s_c37599679cc52e::t_e35ba37fb1c79a 1-57
+tests/iris/prepare.py
+  s_c37599679cc52e::t_d972e96fed0a8e 1-25
+tests/iris/question.mjs
+  s_c37599679cc52e::t_836895369a4b80 1-14
+tests/iris/requirements.in
+  s_c37599679cc52e::t_655f77756b2196 1-4
+tests/iris/requirements.lock
+  s_c37599679cc52e::t_6d2bf957fed136 1-151
+tests/run.sh
+  s_c37599679cc52e::t_ddc02fb181ef49 97
+tests/test_codex_transcript.py
+  s_c37599679cc52e::t_4c5cf4ddb28b50 1-299
+tests/test_herdr_relay.py
+  s_c37599679cc52e::t_70d62fe4c6ba5e 3,20,49-73,2448-2451,2476-3270,3441-3483,4216-4264,5155-5449
+tests/test_iris.py
+  s_c37599679cc52e::t_3bf1cd3e1e4b37 1-233
+tests/test_uploads.py
+  s_c37599679cc52e::t_3b06577e986a95 1-322
+tests/test_web_assets.py
+  s_c37599679cc52e::t_607a13461f899a 7,11-12,14-15,17,33,38-39,44-56,67,70,87-88,151-165,167-181
+tests/test_web_custom_theme.py
+  s_c37599679cc52e::t_effb0ffd0f49dc 1-346
+tests/test_web_injection.py
+  s_c37599679cc52e::t_7650154800acc5 1-214
+tests/test_web_install.py
+  s_c37599679cc52e::t_f34d5d53970727 1-108
+tests/test_web_push_link.py
+  s_c37599679cc52e::t_fa0b00cbc21a24 1-195
+tests/test_web_pwa.py
+  s_c37599679cc52e::t_fdfe97b5d18dd0 12,17-18,20,22,58-59,61,86-92,212-221
+tests/test_web_theme.py
+  s_c37599679cc52e::t_1a76cbe7e7a726 16,22-23,222-223,236-237
+tests/test_web_upload.py
+  s_c37599679cc52e::t_36556a1bc0259d 1-581
+tests/web_source.py
+  s_c37599679cc52e::t_4fb1c0f11c9af3 9,19
+web/app.css
+  s_c37599679cc52e::t_43d633fc2e1868 123-124,132-142,444-451
+web/index.html
+  s_c37599679cc52e::t_0d76edb1acbc6b 17-19,29,55,58-68,150-153,228,235
+web/js/cards.js
+  s_c37599679cc52e::t_e31c8f7a54439a 126-130,153,496-500
+web/js/diff.js
+  s_c37599679cc52e::t_4d880b9728f6c5 28,68-70,98
+web/js/mirror.js
+  s_c37599679cc52e::t_02a947aa64a9ab 853
+web/js/push.js
+  s_c37599679cc52e::t_47ffaa44470972 90-119
+web/js/spaces.js
+  s_c37599679cc52e::t_fa169c034228be 79,216,233,259-265,268-270,273-275,281,286-297
+web/js/state.js
+  s_c37599679cc52e::t_192695a2fda76d 141-143,214-215,228,235-237,241,250,253-254
+web/js/theme.js
+  s_c37599679cc52e::t_681c4619d3a232 1-185
+web/js/upload.js
+  s_c37599679cc52e::t_13757d1e7ab806 1-237
+web/manifest.webmanifest
+  s_c37599679cc52e::t_988352a8b7e740 1-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "bfc37fc13c60eb6ed376c449e6535cdc3ddd19ad",
+  "prompts": {},
+  "sessions": {
+    "s_c37599679cc52e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "39a55894-5a36-40ef-8e94-ec70ca1e2df5",
+        "model": "unknown"
+      },
+      "human_author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
