@@ -71,6 +71,7 @@ function render() {
   // name maps, not before, because the tabs row is named out of the same hierarchy they are.
   renderSiblings();
   clearDockIfAnswered();
+  renderChatActivity();
   renderPaneSearch();
   const occupied = new Set(visiblePanes.map(agentWorkspaceKey).filter(k => !k.endsWith('|')));
   const list = document.getElementById('agents');

@@ -16,6 +16,8 @@ It runs in the browser and can open from the home screen on iPhone, iPad, and An
 - **Chat and Terminal:** default to Chat only when the relay can identify the pane's transcript.
   Use Terminal for raw output and native prompts. The web app supports configurable keys,
   multi-line replies, and approvals where the current prompt supports them.
+  Chat shows **Working** when the live agent reports it; a send receipt only confirms a write
+  to the terminal.
 - **Weak connections:** unchanged Chat and Terminal updates send short confirmations instead of
   repeating the content. Background tabs stop requesting these reads. The last visible content
   stays on screen during a disconnect; the cache notice clears when that view syncs.

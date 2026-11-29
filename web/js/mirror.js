@@ -498,7 +498,16 @@ function setChatChrome(on) {
   renderUploadBusy();
   setPressed('historyBtn', on);
   setPressed('terminalModeBtn', !on);
+  renderChatActivity();
   updateScrollFab();
+}
+
+function renderChatActivity() {
+  const indicator = document.getElementById('historyWorking');
+  if (!indicator) return;
+  // A reply receipt confirms delivery to the terminal, not that the agent is working.
+  indicator.hidden = !(relayConnection === 'connected' && ws?.readyState === WebSocket.OPEN
+    && paneById(activePane)?.status === 'working');
 }
 
 function sameHistoryTurn(a, b) {

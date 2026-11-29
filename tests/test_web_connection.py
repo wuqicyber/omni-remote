@@ -289,6 +289,41 @@ class WebUndeliveredTextTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("__sock(1).sent.length"), 0)
         self.assertEqual(self.box(), "keep this")
 
+    def test_chat_distinguishes_sending_written_and_working(self):
+        self.page.evaluate("""() => {
+          __msg(0, {type:'agents', agents:[
+            {pane_id:'w1:p1', agent:'omp', status:'idle', has_session:true}]});
+          openTerminal('w1:p1');
+          clearInterval(refreshInterval);
+          const req = JSON.parse(__sock(0).sent.at(-1));
+          __msg(0,{type:'history', pane_id:'w1:p1', request_id:req.request_id, messages:[], total:0});
+        }""")
+        chat = self.page.locator("#termHistory")
+        working = chat.locator("#historyWorking")
+        receipt = self.page.locator("#replyStatus")
+        self.assertTrue(chat.is_visible())
+        self.assertFalse(working.is_visible())
+
+        self.page.fill("#termInput", "Review the draft")
+        self.page.locator("#termSendBtn").click()
+        self.assertEqual(receipt.inner_text(), "Sending…")
+        self.assertTrue(self.page.locator("#termSendBtn").is_disabled())
+        self.assertFalse(working.is_visible())
+        self.receipt()
+        self.assertEqual(receipt.inner_text(), "Written to terminal")
+        self.assertFalse(working.is_visible())
+
+        def agent_status(status):
+            self.page.evaluate("s => __msg(0, {type:'agent_update', agent:{pane_id:'w1:p1', status:s}})", status)
+        agent_status("working")
+        self.assertTrue(working.is_visible())
+        self.assertEqual(working.inner_text(), "Working")
+        agent_status("done")
+        self.assertFalse(working.is_visible())
+        agent_status("working")
+        self.page.evaluate("__drop(0)")
+        self.assertFalse(working.is_visible())
+
     def test_reconnected_terminal_waits_for_the_current_pane_and_keeps_the_draft(self):
         self.open_pane("idle")
         self.page.fill("#termInput", "unfinished draft")

@@ -461,6 +461,9 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .term-history { position: absolute; top: 39px; left: 0; right: 0; bottom: 0; background: var(--surface); display: flex; flex-direction: column; z-index: 10; }
 /* Conversation controls use one short row; the title already lives in the session header. */
 .term-history .hist-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 5px 12px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.hist-working { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; flex-shrink: 0; color: var(--green); font: 600 .72rem system-ui, sans-serif; }
+.hist-working[hidden] { display: none; }
+.hist-working::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .term-history .hist-toggle { height: 24px; background: none; border: 1px solid var(--border); border-radius: 6px; color: var(--muted); font-size: 0.65rem; padding: 0 8px; cursor: pointer; }
 .term-history .hist-toggle[aria-pressed="true"] { background: var(--blue); border-color: var(--blue); color: var(--on-accent); }
 .term-history .hist-find { flex: 1; min-width: 0; height: 24px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 16px; }
@@ -590,6 +593,7 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .session-connection { flex: 0 1 auto; max-width: 70%; overflow: hidden; text-overflow: ellipsis; color: var(--red); font: 600 .68rem system-ui, sans-serif; white-space: nowrap; }
 .session-connection[data-connection="connecting"], .session-connection[data-connection="syncing"], .session-connection[data-connection="pending"] { color: var(--orange); }
 .reply-status { flex: none; padding: 5px 10px; color: var(--muted); font: .74rem/1.35 system-ui, sans-serif; }
+.reply-status[data-state="sending"] { color: var(--orange); font-weight: 600; }
 .reply-status[data-state="sent"] { color: var(--green); }
 .reply-status[data-state="rejected"] { color: var(--red); }
 .reply-status[data-state="unconfirmed"] { color: var(--orange); }

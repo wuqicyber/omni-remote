@@ -311,6 +311,7 @@ function setStatus(status) {
     resetPaneReadWindow();
   }
   renderRelayStatus();
+  renderChatActivity();
 }
 
 function renderRelayStatus() {
