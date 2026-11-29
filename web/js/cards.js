@@ -211,6 +211,7 @@ function shellCard(p, scope) {
 let sibsAnchoredTo = null;
 
 function renderSiblings() {
+  renderTermPanePicker();
   const me = paneById(activePane);
   // No workspace id means this relay reports no hierarchy at all, and every pane would look like a
   // sibling of every other one. Nothing is better than a wrong neighbourhood.
@@ -424,6 +425,7 @@ function siblingChip(p, current) {
 // filled chip. That is the reported lag: the labels moved and the content did not, with nothing
 // saying it was stale. So a switch empties the mirror and says so, and the first read fills it.
 function clearPaneMirror() {
+  resetPaneReadWindow();
   const el = document.getElementById('termContent');
   if (!el) return;
   // A range left inside the old output would make the `pane_content` handler refuse to render the
@@ -434,7 +436,7 @@ function clearPaneMirror() {
   const sel = window.getSelection && window.getSelection();
   if (sel && sel.rangeCount && el.contains(sel.anchorNode)) sel.removeAllRanges();
   el.__mirror = null;   // mirrorPatch reconciles against this, and it now describes another pane
-  el.replaceChildren(document.createTextNode('Loading…'));
+  el.replaceChildren(document.createTextNode(tr('Loading…')));
   el.scrollTop = 0;
 }
 
@@ -504,19 +506,24 @@ function openTerminal(paneId) {
     resetHistoryDisclosures();
     hideSearch(); clearPaneMirror(); hideSendError();
     closeTermDisplay();
+    closeTermPanePicker();
     showDock(null);
     if (typeof hideComposeDrawer === 'function') hideComposeDrawer();
     // The path an upload returns belongs in THIS pane's reply, and the box serves every pane. Back
     // cancels nothing, so a file still going up for this pane goes on, and one that landed while
     // the reader was away goes into the box now -- after hideSendError, so its notice stays.
     cancelUploadsExcept(paneId);
-    releaseHeldUploads(paneId);
     paneLines = PANE_LINES_BASE; paneFollowing = true; userScrolledUp = false;
     // A real switch is one of the two moments the sibling row may place itself; dropping the anchor
     // here is what asks for it, and what keeps a re-entry from asking again.
     sibsAnchoredTo = null;
   }
   activePane = paneId;
+  if (entering) {
+    resetPaneSync();
+    activateReplyPane(paneId);
+    releaseHeldUploads(paneId);
+  }
   const a = agents.find(x => x.pane_id===paneId);
   const shell = shellPane(paneId);
   // A terminal is named by its id, because its directory usually is not unique on the host. The
@@ -573,7 +580,7 @@ function openTerminal(paneId) {
     if (textFieldFocusedFor !== paneId) {
       textFieldFocusedFor = paneId;
       const input = document.getElementById('termInput');
-      if (input) setTimeout(()=>input.focus(), 0);
+      if (input && !entering) setTimeout(() => { if (activePane === paneId) input.focus(); }, 0);
     }
     // What you had already ticked is still ticked on the pane, but choosing the free-text row
     // replaces the whole dock -- so without this the selection you spent four taps on is simply

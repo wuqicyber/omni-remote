@@ -14,7 +14,8 @@ pass the relay's strict ID allowlist without relaxing security invariants.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import glob
+from enum import Enum
+import hashlib
 import json
 import os
 import re
@@ -47,7 +48,7 @@ KNOWN_AGENTS = {
     "grok": "grok",
 }
 
-_SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_HC_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,115}")
 
 # Runtime mapping: public pane_id -> {"backend": "hc"|"rex", "raw_id": str, ...}
 _lock = threading.Lock()
@@ -57,110 +58,52 @@ _tab_meta: dict[str, dict] = {}
 _hc_last_send_at: dict[str, float] = {}
 
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-_SESSION_PATH_RE = re.compile(r"\.jsonl$")
 
 
-def _newest_file(patterns: list[str]) -> str | None:
-    best_path, best_mtime = None, -1.0
-    for pat in patterns:
-        for path in glob.glob(pat):
-            if not os.path.isfile(path):
-                continue
-            try:
-                mt = os.path.getmtime(path)
-            except OSError:
-                continue
-            if mt > best_mtime:
-                best_mtime = mt
-                best_path = path
-    return best_path
+def _opaque_id(*parts) -> str:
+    return hashlib.blake2s(json.dumps(parts).encode(), digest_size=16).hexdigest()
 
 
-def _session_from_resume(agent_kind: str, records: list | None) -> dict | None:
-    """Extract a transcript session ref from Rex OSC 7577 program_resume_records."""
-    if not records:
-        return None
-    ordered = sorted(
-        (r for r in records if isinstance(r, dict)),
-        key=lambda r: (0 if r.get("chosen") else 1),
-    )
-    for rec in ordered:
-        cmd = rec.get("command") or []
-        if not isinstance(cmd, list) or not cmd:
-            continue
-        prog = os.path.basename(str(rec.get("program") or cmd[0])).lower()
-        harness = KNOWN_AGENTS.get(prog) or agent_kind
-        for arg in cmd[1:]:
-            s = str(arg)
-            if harness in {"pi", "omp"} and _SESSION_PATH_RE.search(s) and os.path.isfile(s):
-                return {"agent": harness, "kind": "path", "value": s}
-            if harness in {"claude", "codex"}:
-                m = _UUID_RE.fullmatch(s)
-                if m:
-                    return {"agent": harness, "kind": "id", "value": m.group(0)}
-    return None
+def _agent_program(name) -> str | None:
+    return KNOWN_AGENTS.get(os.path.basename(name).lower()) if isinstance(name, str) else None
 
 
-def _resolve_local_session(agent_kind: str, cwd: str, resume_records: list | None = None) -> dict | None:
-    """Best-effort local transcript match for Rex / herdr-core agents."""
-    from_resume = _session_from_resume(agent_kind, resume_records)
-    if from_resume:
-        return from_resume
-    if not agent_kind or not cwd:
-        return None
-    norm_cwd = os.path.realpath(cwd) if os.path.exists(cwd) else cwd
-    encoded = re.sub(r"[/._]", "-", norm_cwd)
-    home = os.path.expanduser("~")
-    rel_home = norm_cwd[len(home):] if norm_cwd.startswith(home) else norm_cwd
-    encoded_rel = re.sub(r"[/._]", "-", rel_home)
-
-    if agent_kind == "claude":
-        root = os.path.expanduser("~/.claude/projects")
-        hit = _newest_file([os.path.join(root, encoded, "*.jsonl")])
-        if hit:
-            stem = os.path.splitext(os.path.basename(hit))[0]
-            if _UUID_RE.fullmatch(stem):
-                return {"agent": "claude", "kind": "id", "value": stem}
-    elif agent_kind == "omp":
-        root = os.path.expanduser("~/.omp/agent/sessions")
-        hit = _newest_file([
-            os.path.join(root, encoded_rel, "*.jsonl"),
-            os.path.join(root, encoded, "*.jsonl"),
-        ])
-        if hit:
-            return {"agent": "omp", "kind": "path", "value": hit}
-    elif agent_kind == "pi":
-        root = os.path.expanduser("~/.pi/agent/sessions")
-        hit = _newest_file([
-            os.path.join(root, encoded_rel, "*.jsonl"),
-            os.path.join(root, encoded, "*.jsonl"),
-        ])
-        if hit:
-            return {"agent": "pi", "kind": "path", "value": hit}
-    elif agent_kind == "codex":
-        codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
-        sess_root = os.path.join(codex_home, "sessions")
-        candidates = glob.glob(os.path.join(sess_root, "*", "*", "*", "rollout-*.jsonl"))
-        candidates.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0.0, reverse=True)
-        for path in candidates[:12]:
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    head = fh.readline(4096)
-                if norm_cwd in head or cwd in head:
-                    m = _UUID_RE.search(os.path.basename(path))
-                    if m:
-                        return {"agent": "codex", "kind": "id", "value": m.group(0)}
-            except OSError:
-                continue
-    return None
-
-
-def get_pane_session(pane_id: str) -> dict | None:
-    meta = get_pane_meta(pane_id)
-    if not meta:
-        return None
-    ref = meta.get("session_ref")
-    return dict(ref) if isinstance(ref, dict) else None
+def _rex_chat_binding(agent: str, session_id: str, block_id: str,
+                      processes: list, records: list) -> tuple[dict | None, str | None]:
+    """Accept only a chosen, explicit session reported by a matching live program, never cwd."""
+    chosen = [r for r in records if isinstance(r, dict) and r.get("chosen") is True]
+    if len(chosen) != 1 or chosen[0].get("trusted") is not True:
+        return None, None
+    record = chosen[0]
+    owner = record.get("owner")
+    pid = owner.get("pid") if isinstance(owner, dict) else None
+    cmd = record.get("command")
+    if (type(pid) is not int or pid <= 0 or not isinstance(cmd, list) or not cmd
+            or not agent or _agent_program(record.get("program")) != agent
+            or _agent_program(cmd[0]) != agent
+            or not any(isinstance(p, dict) and p.get("pid") == pid
+                       and agent in (_agent_program(p.get("name")), _agent_program(p.get("argv0")))
+                       for p in processes)):
+        return None, None
+    args = cmd[1:]
+    option, value = "", ""
+    if len(args) == 2 and all(isinstance(a, str) for a in args):
+        option, value = args
+    elif len(args) == 1 and isinstance(args[0], str):
+        option, _, value = args[0].partition("=")
+    if ((agent == "claude" and option in {"--resume", "-r"})
+            or (agent == "codex" and option == "resume" and len(args) == 2)):
+        kind = "id"
+        if not _UUID_RE.fullmatch(value):
+            return None, None
+    elif (agent == "omp" and option in {"--resume", "-r"}) or (agent == "pi" and option == "--session"):
+        kind = "path"
+        if not os.path.isabs(value) or not value.endswith(".jsonl"):
+            return None, None
+    else:
+        return None, None
+    ref = {"agent": agent, "kind": kind, "value": value}
+    return ref, _opaque_id(session_id, block_id, pid, agent, kind, value)
 
 
 def _env_enabled(name: str, default: bool = True) -> bool:
@@ -221,9 +164,8 @@ def find_rex_bin() -> str | None:
     return None
 
 
-def _slug(value: str, fallback: str = "default", max_len: int = 48) -> str:
-    cleaned = _SAFE_SLUG_RE.sub("_", (value or "").strip()).strip("._-")
-    return (cleaned or fallback)[:max_len]
+def _hc_id(prefix: str, raw: str) -> str:
+    return prefix + raw if _HC_ID_RE.fullmatch(raw) else prefix + ":" + _opaque_id(raw)
 
 
 def _run_cmd(argv: list[str], timeout: float = 8.0) -> subprocess.CompletedProcess | None:
@@ -238,6 +180,18 @@ def _run_cmd(argv: list[str], timeout: float = 8.0) -> subprocess.CompletedProce
         )
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _run_json(argv: list[str], timeout: float) -> dict:
+    proc = _run_cmd(argv, timeout=timeout)
+    if proc and not proc.returncode:
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return {}
+        if isinstance(data, dict):
+            return data
+    return {}
 
 
 def _detect_agent_kind(app_hint: str = "", process_name: str = "", argv: list[str] | None = None,
@@ -319,44 +273,45 @@ def get_tab_meta(tab_id: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 def _hc_app_layout() -> dict[str, dict]:
-    """Optional space/tab mapping from `herdr-app ls` keyed by terminal address."""
+    """Join App's active Space/Tab and focused pane with Core's terminal address."""
     app_bin = find_herdr_app_bin()
     if not app_bin:
         return {}
-    proc = _run_cmd([app_bin, "ls"], timeout=4.0)
-    if not proc or proc.returncode != 0:
+    spaces = _run_json([app_bin, "ls"], timeout=4.0).get("spaces") or []
+    if not spaces:
         return {}
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return {}
+    status = _run_json([app_bin, "status"], timeout=4.0)
     mapping: dict[str, dict] = {}
-    for s_idx, space in enumerate(data.get("spaces") or [], start=1):
-        if not isinstance(space, dict):
+    for s_idx, space in enumerate(spaces, start=1):
+        if not isinstance(space, dict) or not isinstance(space.get("id"), str) or not space["id"]:
             continue
         space_name = (space.get("name") or os.path.basename(space.get("folder") or "") or f"space-{s_idx}").strip()
-        ws_id = f"hc:ws:{_slug(space.get('id') or space_name, f's{s_idx}')}"
+        ws_id = _hc_id("hc:ws:", space["id"])
+        space_focused = status.get("space", space["id"] if space.get("active") else None) == space["id"]
         for t_idx, tab in enumerate(space.get("tabs") or [], start=1):
-            if not isinstance(tab, dict):
+            if not isinstance(tab, dict) or not isinstance(tab.get("id"), str) or not tab["id"]:
                 continue
-            tab_name = (tab.get("name") or tab.get("title") or str(t_idx)).strip()
-            tab_id = f"hc:tab:{_slug(tab.get('id') or f'{ws_id}_{t_idx}', f't{t_idx}')}"
-            terminals = tab.get("terminals") or tab.get("panes") or []
-            for entry in terminals:
-                addr = entry if isinstance(entry, str) else (
-                    entry.get("address") or entry.get("terminal") or entry.get("id")
-                    if isinstance(entry, dict) else None
-                )
-                if addr:
-                    mapping[str(addr)] = {
-                        "workspace_id": ws_id,
-                        "workspace_label": space_name,
-                        "workspace_number": s_idx,
-                        "tab_id": tab_id,
-                        "tab_label": tab_name,
-                        "tab_number": t_idx,
-                        "focused": bool(tab.get("focused") or space.get("focused")),
-                    }
+            tab_name = (tab.get("name") or str(t_idx)).strip()
+            tab_id = _hc_id("hc:tab:", tab["id"])
+            tab_active = (status["tab"] == tab["id"] if space_focused and "tab" in status
+                          else tab.get("active") is True)
+            tab_focused = space_focused and tab_active
+            for entry in tab.get("terminals") or tab.get("panes") or []:
+                if isinstance(entry, str):
+                    entry = {"terminal": entry}
+                if not isinstance(entry, dict):
+                    continue
+                addr = entry.get("terminal") or entry.get("address")
+                if not isinstance(addr, str) or not addr:
+                    continue
+                mapping[addr] = {
+                    "workspace_id": ws_id, "workspace_label": space_name, "workspace_number": s_idx,
+                    "tab_id": tab_id, "tab_label": tab_name, "tab_number": t_idx,
+                    "space_focused": space_focused, "tab_active": tab_active, "tab_focused": tab_focused,
+                    "pane_focused": bool(tab_focused and entry.get("pane")
+                                         and entry["pane"] == status.get("focused_pane")),
+                    "pane_label": entry.get("name") or "",
+                }
     return mapping
 
 
@@ -389,19 +344,24 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
         raw_addr = str(t.get("address") or "").strip()
         if not raw_addr:
             continue
-        pane_id = f"hc:{_slug(raw_addr, f't{order}')}"
+        pane_id = _hc_id("hc:", raw_addr)
+        host_label = raw_addr.split("/", 1)[0] if "/" in raw_addr else "local"
         fg = t.get("foreground") if isinstance(t.get("foreground"), dict) else {}
         cwd = (fg.get("cwd") or t.get("cwd") or "").strip()
         project = os.path.basename(cwd.rstrip("/")) if cwd else "herdr-app"
-        status_obj = t.get("status") if isinstance(t.get("status"), dict) else None
-        status_state = _map_osc7501_status(status_obj.get("state")) if status_obj else "idle"
-        app_hint = (status_obj.get("app") or "") if status_obj else ""
-        status_msg = (status_obj.get("msg") or status_obj.get("title") or "") if status_obj else ""
+        # Installed hc ls emits compact `agent` / string `status`; older payloads
+        # and the full Core API carry the OSC object instead.
+        status = t.get("status")
+        status_obj = status if isinstance(status, dict) else {}
+        raw_status = status if isinstance(status, str) else status_obj.get("state")
+        status_state = _map_osc7501_status(raw_status) if raw_status else "idle"
+        app_hint = status_obj.get("app") or t.get("agent") or ""
+        status_msg = status_obj.get("msg") or status_obj.get("title") or ""
         term_title = (t.get("title") or "").strip()
         fg_name = (fg.get("name") or "").strip()
         fg_argv = fg.get("argv") if isinstance(fg.get("argv"), list) else (t.get("argv") or [])
         agent_kind = _detect_agent_kind(app_hint, fg_name, fg_argv, term_title)
-        if not agent_kind and status_obj:
+        if not agent_kind and (app_hint or status_obj):
             agent_kind = (app_hint or fg_name or "agent").strip().lower()
 
         loc = layout.get(raw_addr)
@@ -412,37 +372,35 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             tab_id = loc["tab_id"]
             tab_label = loc["tab_label"]
             tab_num = loc["tab_number"]
-            focused = loc["focused"]
+            space_focused = loc["space_focused"]
+            tab_active, tab_focused = loc["tab_active"], loc["tab_focused"]
+            pane_focused = loc["pane_focused"]
         else:
-            ws_label = project or "Herdr App"
-            ws_id = f"hc:ws:{_slug(ws_label, 'default')}"
+            ws_label = project
+            group = _opaque_id(host_label, cwd)
+            ws_id, tab_id = f"hc:ws:dir:{group}", f"hc:tab:dir:{group}"
             ws_num = len(ws_map) + 1
-            tab_id = f"hc:tab:{_slug(ws_label, 'default')}_1"
-            tab_label = "1"
-            tab_num = 1
-            focused = False
+            tab_label, tab_num = "1", 1
+            space_focused = tab_active = tab_focused = pane_focused = False
 
-        label = (t.get("name") or "").strip()
-        if "/" in raw_addr:
-            host_label = raw_addr.split("/", 1)[0]
-        else:
-            host_label = "local"
+        label = (t.get("name") or (loc or {}).get("pane_label") or "").strip()
 
         ws_entry = ws_map.setdefault(ws_id, {
             "workspace_id": ws_id,
             "label": ws_label,
             "number": ws_num,
-            "focused": focused,
+            "focused": space_focused,
             "tab_count": 0,
             "pane_count": 0,
-            "active_tab_id": tab_id,
+            "active_tab_id": "",
             "repo": ws_label,
             "host": host_label,
             "remote": None,
             "source": "herdr-core",
         })
         ws_entry["pane_count"] += 1
-        ws_entry["focused"] = ws_entry["focused"] or focused
+        if tab_active:
+            ws_entry["active_tab_id"] = tab_id
 
         if tab_id not in tab_map:
             ws_entry["tab_count"] += 1
@@ -451,7 +409,7 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                 "workspace_id": ws_id,
                 "label": tab_label,
                 "number": tab_num,
-                "focused": focused,
+                "focused": tab_focused,
                 "pane_count": 0,
                 "host": host_label,
                 "remote": None,
@@ -459,18 +417,20 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             }
         tab_map[tab_id]["pane_count"] += 1
 
-        session_ref = _resolve_local_session(agent_kind, cwd) if (agent_kind and host_label == "local") else None
-
+        # Core has no current agent-session ref in this API. A terminal address identifies
+        # where input goes, not which of this directory's transcripts the agent is using.
         new_pane_meta[pane_id] = {
             "backend": "hc",
             "raw_id": raw_addr,
+            "pane_kind": "agent" if agent_kind else "shell",
+            "status": status_state,
             "cwd": cwd,
-            "session_ref": session_ref,
+            "session_ref": None,
             "process": {
                 "name": fg_name[:64],
                 "cmdline": " ".join(str(x) for x in fg_argv)[:200],
             } if fg_name else {},
-            "status_raw": status_obj.get("state") if status_obj else "",
+            "status_raw": raw_status or "",
         }
 
         if agent_kind:
@@ -479,7 +439,7 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                 "agent": agent_kind,
                 "label": label or raw_addr,
                 "workspace_label": ws_label,
-                "status": status_state if status_obj else "idle",
+                "status": status_state,
                 "cwd": cwd,
                 "project": project,
                 "host": host_label,
@@ -487,11 +447,11 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                 "workspace_id": ws_id,
                 "tab_id": tab_id,
                 "title": status_msg or term_title,
-                "focused": focused,
+                "focused": pane_focused,
                 "scrollback": 1000,
                 "viewport_rows": int(t.get("rows") or 0),
                 "order": order,
-                "has_session": session_ref is not None,
+                "has_session": False,
                 "source": "herdr-core",
                 "source_label": "Herdr App",
             })
@@ -506,7 +466,7 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                 "remote": None,
                 "workspace_id": ws_id,
                 "tab_id": tab_id,
-                "focused": focused,
+                "focused": pane_focused,
                 "scrollback": 1000,
                 "viewport_rows": int(t.get("rows") or 0),
                 "order": order,
@@ -534,26 +494,38 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
 # Superlogical Rex (`rex`)
 # ---------------------------------------------------------------------------
 
+def _rex_block_call(rex_bin: str, session_id: str, block_id: str, method: str) -> dict:
+    return _run_json([rex_bin, "--autostart=false", "block", "call", "-s", session_id,
+                      "-b", block_id, method], timeout=3.0)
+
+
 def _rex_block_details(rex_bin: str, session_id: str, block_id: str) -> dict:
-    """Query process, OSC 7501 program_status, resume records, and title for one Rex terminal block."""
-    details = {"process": {}, "status_records": [], "resume_records": [], "title": ""}
-    for method in ("process", "program_status", "program_resume_records", "title"):
-        proc = _run_cmd([rex_bin, "--autostart=false", "block", "call", "-s", session_id, "-b", block_id, method], timeout=3.0)
-        if not proc or proc.returncode != 0:
-            continue
-        try:
-            data = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            continue
-        if method == "process" and isinstance(data, dict):
-            details["process"] = data
-        elif method == "program_status" and isinstance(data, dict):
-            details["status_records"] = data.get("records") or []
-        elif method == "program_resume_records" and isinstance(data, dict):
-            details["resume_records"] = data.get("records") or []
-        elif method == "title" and isinstance(data, dict):
-            details["title"] = str(data.get("title") or "").strip()
-    return details
+    """Query process, OSC 7501 status, OSC 7577 resume records and title."""
+    def call(method):
+        return _rex_block_call(rex_bin, session_id, block_id, method)
+
+    return {
+        "process": call("process"),
+        "status_records": call("program_status").get("records") or [],
+        "resume_records": call("program_resume_records").get("records") or [],
+        "title": str(call("title").get("title") or "").strip(),
+    }
+
+
+def _rex_local_host(rex_bin: str) -> str:
+    identity = _run_json([rex_bin, "--autostart=false", "whoami", "--json"], timeout=3.0)
+    endpoint = identity.get("endpoint")
+    return (identity.get("host_id") or "") if isinstance(endpoint, str) and endpoint.startswith("unix:") else ""
+
+
+def _rex_chat_is_current(rex_bin: str, meta: dict, token: str) -> bool:
+    sid, bid = meta["session_id"], meta["raw_id"]
+    process = _rex_block_call(rex_bin, sid, bid, "process")
+    records = _rex_block_call(rex_bin, sid, bid, "program_resume_records").get("records") or []
+    _, current = _rex_chat_binding(meta["session_ref"]["agent"], sid, bid,
+                                   [process.get("foreground"), *(process.get("ancestors") or [])],
+                                   records)
+    return current == token
 
 
 def _rex_pick_status(records: list[dict]) -> dict | None:
@@ -655,6 +627,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                     block_info[bid] = {"process": {}, "status_records": [], "title": ""}
 
     global_order = 0
+    local_host = None
     for s_idx, sess, sdata in inspected:
         sid = str(sess.get("session_id") or "").strip()
         ws_id = f"rex:{sid}"
@@ -723,17 +696,25 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                     short_id = bid.split("-")[-1][:6]
                     display_label = "" if raw_label.lower() == "shell" else raw_label
 
-                    session_ref = _resolve_local_session(
-                        agent_kind, cwd, info.get("resume_records")
-                    ) if agent_kind else None
+                    session_ref, chat_target = _rex_chat_binding(
+                        agent_kind, sid, bid, [fg, *ancestors], info.get("resume_records") or []
+                    )
+                    if session_ref:
+                        if local_host is None:
+                            local_host = _rex_local_host(rex_bin)
+                        if not local_host or blk.get("host_id") != local_host:
+                            session_ref = chat_target = None
 
                     new_pane_meta[pane_id] = {
                         "backend": "rex",
                         "raw_id": bid,
                         "session_id": sid,
+                        "pane_kind": "agent" if agent_kind else "shell",
+                        "status": status_state,
                         "window_id": wid,
                         "cwd": cwd,
                         "session_ref": session_ref,
+                        "chat_target": chat_target,
                         "process": {
                             "name": fg_name[:64],
                             "cmdline": (fg.get("script") or fg.get("argv0") or fg_name)[:200],
@@ -759,6 +740,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                             "viewport_rows": 0,
                             "order": global_order,
                             "has_session": session_ref is not None,
+                            **({"chat_target": chat_target} if chat_target else {}),
                             "source": "rex",
                             "source_label": "Rex",
                         })
@@ -799,7 +781,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             "workspace_id": ws_id,
             "label": ws_label,
             "number": s_idx,
-            "focused": s_idx == 1,
+            "focused": False,  # Sessions have no single desktop client focus.
             "tab_count": len(win_list),
             "pane_count": ws_pane_count,
             "active_tab_id": f"rex:{active_win}" if active_win else "",
@@ -901,7 +883,8 @@ def normalize_key(key: str, backend: str) -> str:
     return key
 
 
-def read_pane_output(pane_id: str, lines: int = 200, read_format: str = "text") -> str:
+def read_pane_output(pane_id: str, lines: int = 200, read_format: str = "text",
+                     *, source: str = "recent-unwrapped") -> str:
     """Read terminal output from hc or rex, tailed to `lines`."""
     meta = get_pane_meta(pane_id)
     if not meta:
@@ -925,7 +908,9 @@ def read_pane_output(pane_id: str, lines: int = 200, read_format: str = "text") 
         if not rex_bin:
             return ""
         fmt = "vt" if read_format == "ansi" else "text"
-        args = [rex_bin, "--autostart=false", "capture", "-b", raw_id, "--trim", "--unwrap", f"--format={fmt}"]
+        args = [rex_bin, "--autostart=false", "capture", "-b", raw_id, "--trim", f"--format={fmt}"]
+        if source == "recent-unwrapped":
+            args.append("--unwrap")
         if meta.get("session_id"):
             args[3:3] = ["-s", meta["session_id"]]
         proc = _run_cmd(args, timeout=8.0)
@@ -944,108 +929,123 @@ def get_pane_process(pane_id: str) -> dict:
     return dict(meta.get("process") or {})
 
 
+class Delivery(Enum):
+    DELIVERED = "delivered"
+    BLOCKED = "blocked"
+    UNAVAILABLE = "unavailable"
+    UNCONFIRMED = "unconfirmed"
+
+
 def send_text(pane_id: str, text: str, submit: bool = False, force: bool = False) -> bool:
     """Deliver text (and optional Enter) to an hc or rex pane."""
+    return send_text_result(pane_id, text, submit, force) is Delivery.DELIVERED
+
+
+def send_text_result(pane_id: str, text: str, submit: bool = False, force: bool = False,
+                     *, pane_kind: str | None = None, chat_target: str | None = None) -> Delivery:
+    """Keep explicit refusals separate from uncertain terminal writes."""
     meta = get_pane_meta(pane_id)
-    if not meta:
-        return False
+    if not meta or (pane_kind is not None and (
+        meta.get("pane_kind") != pane_kind or meta.get("chat_target") != chat_target
+    )):
+        return Delivery.UNAVAILABLE
+    if pane_kind == "agent" and not force and meta.get("status") == "blocked":
+        return Delivery.BLOCKED
     backend = meta["backend"]
     raw_id = meta["raw_id"]
 
     if backend == "hc":
         hc_bin = find_hc_bin()
         if not hc_bin:
-            return False
-        if submit:
-            args = [hc_bin, "send"]
-            if force:
-                args.append("--force")
-            args += [raw_id, text]
-            proc = _run_cmd(args, timeout=10.0)
-            if proc and proc.returncode == 0:
-                return True
-            # Retry with --force if blocked and caller is submitting an explicit response.
-            if not force and proc and proc.returncode == 9:
-                proc2 = _run_cmd([hc_bin, "send", "--force", raw_id, text], timeout=10.0)
-                return bool(proc2 and proc2.returncode == 0)
-            return False
-        # Without submit, hc has no raw paste-without-enter CLI; `hc send` submits directly.
-        # Record the timestamp so an immediately-following `send_keys(["Enter"])` from legacy
-        # web/bot clients does not double-submit.
-        args = [hc_bin, "send", "--force", raw_id, text] if force else [hc_bin, "send", raw_id, text]
+            return Delivery.UNAVAILABLE
+        # `hc send` always submits. Only a caller that already guarded an explicit response
+        # may pass force; exit 9 is a refusal, not a reason to resend with fewer safeguards.
+        args = [hc_bin, "send", *(["--force"] if force else []), raw_id, text]
         proc = _run_cmd(args, timeout=10.0)
-        if proc and proc.returncode == 0:
+        if proc and proc.returncode == 9:
+            return Delivery.BLOCKED
+        if not proc or proc.returncode != 0:
+            return Delivery.UNCONFIRMED
+        # Suppress the following Enter from legacy clients that expect paste without submit.
+        if not submit:
             with _lock:
                 _hc_last_send_at[pane_id] = time.monotonic()
-            return True
-        return False
+        return Delivery.DELIVERED
 
     if backend == "rex":
         rex_bin = find_rex_bin()
         if not rex_bin:
-            return False
+            return Delivery.UNAVAILABLE
+        if chat_target and not _rex_chat_is_current(rex_bin, meta, chat_target):
+            return Delivery.UNAVAILABLE
         scope = ["-s", meta["session_id"]] if meta.get("session_id") else []
         proc = _run_cmd([rex_bin, "--autostart=false", "send", *scope, "-b", raw_id, text], timeout=8.0)
         if not proc or proc.returncode != 0:
-            return False
+            return Delivery.UNCONFIRMED
         if submit:
-            proc2 = _run_cmd([rex_bin, "--autostart=false", "send-key", *scope, "-b", raw_id, "enter"], timeout=8.0)
-            return bool(proc2 and proc2.returncode == 0)
-        return True
+            if chat_target and not _rex_chat_is_current(rex_bin, meta, chat_target):
+                return Delivery.UNCONFIRMED  # Paste succeeded; Enter was not sent.
+            proc = _run_cmd([rex_bin, "--autostart=false", "send-key", *scope, "-b", raw_id, "enter"], timeout=8.0)
+            if not proc or proc.returncode != 0:
+                return Delivery.UNCONFIRMED
+        return Delivery.DELIVERED
 
-    return False
+    return Delivery.UNAVAILABLE
 
 
 def send_keys(pane_id: str, keys: list[str]) -> bool:
     """Deliver a sequence of logical keys to an hc or rex pane."""
+    return send_keys_result(pane_id, keys) is Delivery.DELIVERED
+
+
+def send_keys_result(pane_id: str, keys: list[str], *, pane_kind: str | None = None,
+                     chat_target: str | None = None) -> Delivery:
     meta = get_pane_meta(pane_id)
-    if not meta or not keys:
-        return False
+    if not meta or not keys or (pane_kind is not None and (
+        meta.get("pane_kind") != pane_kind or meta.get("chat_target") != chat_target
+    )):
+        return Delivery.UNAVAILABLE
     backend = meta["backend"]
     raw_id = meta["raw_id"]
 
     if backend == "hc":
         hc_bin = find_hc_bin()
         if not hc_bin:
-            return False
+            return Delivery.UNAVAILABLE
         mapped = [normalize_key(k, "hc") for k in keys]
         if mapped == ["enter"]:
             with _lock:
                 last_at = _hc_last_send_at.get(pane_id, 0.0)
             if time.monotonic() - last_at < 0.8:
-                return True
+                return Delivery.DELIVERED
         proc = _run_cmd([hc_bin, "keys", raw_id, *mapped], timeout=8.0)
-        return bool(proc and proc.returncode == 0)
+        return Delivery.DELIVERED if proc and proc.returncode == 0 else Delivery.UNCONFIRMED
 
     if backend == "rex":
         rex_bin = find_rex_bin()
         if not rex_bin:
-            return False
+            return Delivery.UNAVAILABLE
+        if chat_target and not _rex_chat_is_current(rex_bin, meta, chat_target):
+            return Delivery.UNAVAILABLE
         scope = ["-s", meta["session_id"]] if meta.get("session_id") else []
         for k in keys:
             mapped = normalize_key(k, "rex")
             proc = _run_cmd([rex_bin, "--autostart=false", "send-key", *scope, "-b", raw_id, mapped], timeout=8.0)
             if not proc or proc.returncode != 0:
-                return False
-        return True
+                return Delivery.UNCONFIRMED
+        return Delivery.DELIVERED
 
-    return False
+    return Delivery.UNAVAILABLE
 
 
 def focus_target(kind: str, ident: str) -> bool:
-    """Focus a pane/tab/workspace on rex (hc has no focus command)."""
-    backend = backend_of(ident)
-    if backend != "rex":
+    """Focus a block/window; selecting a Rex session requires an explicit client."""
+    if backend_of(ident) != "rex" or kind not in {"pane", "tab"}:
         return False
     rex_bin = find_rex_bin()
     if not rex_bin:
         return False
-    if kind == "pane":
-        meta = get_pane_meta(ident)
-    elif kind == "tab":
-        meta = get_tab_meta(ident)
-    else:
-        meta = get_space_meta(ident)
+    meta = get_pane_meta(ident) if kind == "pane" else get_tab_meta(ident)
     if not meta:
         return False
     scope = ["-s", meta["session_id"]] if meta.get("session_id") else []

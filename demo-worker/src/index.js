@@ -124,6 +124,8 @@ export default {
           }));
         } else if (msg.type === 'upload_cancel') {
           uploads.delete(msg.upload_id);
+        } else if (msg.request_id?.startsWith('omni-reply-') && ['agent_prompt', 'respond'].includes(msg.type)) {
+          server.send(JSON.stringify({type: 'error', request_id: msg.request_id, message: 'The demo relay is read-only.'}));
         } else if (msg.type === 'respond') {
           const a = agents.find(x => x.pane_id === msg.pane_id);
           if (a) a.status = 'working';

@@ -231,6 +231,7 @@ function mirrorPatch(el, content) {
 // even sent while a selection is held: it would cost the relay a herdr call -- an SSH round trip
 // for a remote host -- to fetch content this tick has already decided it may not render.
 function mirrorTick() {
+  if (document.visibilityState === 'hidden' || relayConnection === 'syncing') return;
   // When Chat/History is visible, keep it live-synced silently instead of letting it go stale.
   const histPanel = document.getElementById('termHistory');
   if (histPanel && histPanel.style.display !== 'none') {
@@ -252,9 +253,12 @@ function closeTerminal() { navClose('terminal', hideTerminal); }
 
 function hideTerminal() {
   activePane = null; clearInterval(refreshInterval);
+  activateReplyPane(null);
   if (typeof hideComposeDrawer === 'function') hideComposeDrawer();
   closeTermDisplay();
+  closeTermPanePicker();
   hideHistory();
+  resetPaneSync();
   document.getElementById('terminalView').classList.remove('active');
   document.getElementById('agentListView').style.display = '';
 }
@@ -287,19 +291,44 @@ function canLoadMore() {
 // Following the live screen, as opposed to holding a page of scrollback the reader asked for.
 // Only this mode auto-refreshes -- see mirrorTick.
 let paneFollowing = true;
+// A read ID serves two purposes: older representations (Wrap, scrollback window,
+// pane or socket) can't repaint this one, and late replies after a newer frame
+// was accepted aren't applied. A newer request alone doesn't invalidate a slow read.
+let paneReadSequence = 0;
+let paneReadFloor = 1;
+let paneReadView = null;
+
+function resetPaneReadWindow() {
+  paneReadFloor = paneReadSequence + 1;
+  paneReadView = null;
+}
+
+function displayedPaneRevision(el) {
+  return el.__mirror != null && el.__paneTag?.view === paneReadView ? el.__paneTag.revision : undefined;
+}
+
 function refreshPane() {
-  if (!ws || ws.readyState !== WebSocket.OPEN || !activePane) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !activePane
+      || relayConnection === 'syncing' || switchingSession) return;
   // `visible` loses scrollback on every tick. Both recent modes keep it; Wrap uses logical lines
   // so the phone doesn't wrap Herdr's existing soft breaks a second time. Without Wrap, keep the
   // original terminal rows for column-aligned output.
   // A follow read stays at PANE_LINES_BASE: loadMore stops the tick before asking for more.
   const source = termWrapEnabled ? 'recent-unwrapped' : 'recent';
+  const view = `${activePane}|${source}|${paneLines}`;
+  if (view !== paneReadView) {
+    resetPaneReadWindow();
+    paneReadView = view;
+  }
+  const revision = displayedPaneRevision(document.getElementById('termContent'));
   const request = {
     type: 'read_pane',
     pane_id: activePane,
     lines: paneLines,
     format: 'ansi',
     source,
+    read_id: ++paneReadSequence,
+    if_revision: revision,
   };
   // One extra CLI call on the relay -- one SSH round trip for a remote host -- so it is asked
   // once per terminal, not on the 3s mirror tick. A directory does not identify a shell pane;
@@ -307,6 +336,43 @@ function refreshPane() {
   if (shellPane(activePane) && !paneProcess[activePane]) request.process = true;
   ws.send(JSON.stringify(request));
 }
+
+function receivePaneRead(msg) {
+  if (relayConnection === 'syncing' || switchingSession) return;
+  const id = msg.read_id;
+  if (id !== undefined) {
+    if (!Number.isSafeInteger(id) || !paneReadView || id < paneReadFloor || id > paneReadSequence) return;
+    paneReadFloor = id + 1;
+  }
+  if (msg.process?.name) {
+    paneProcess[msg.pane_id] = msg.process;
+    const shell = shellPane(msg.pane_id);
+    if (shell) {
+      document.getElementById('termTitle').textContent =
+        `${shell.label||shell.project||shell.pane_id} · ${msg.process.name}`;
+    }
+  }
+  const el = document.getElementById('termContent');
+  if (msg.not_modified === true) {
+    if (id !== undefined && typeof msg.revision === 'string' && msg.revision === displayedPaneRevision(el)) {
+      notePaneSynced('terminal');
+    }
+    return;
+  }
+  if (typeof msg.content !== 'string') return;
+  // Some backends return "" on capture failure as well as for empty output.
+  if (!msg.content && paneSyncPending && paneCached.terminal) return;
+  // A timer, manual read or response already in flight must not destroy a selection.
+  if (selectionInside(el)) return;
+  const prevHeight = el.scrollHeight;
+  const prevScroll = el.scrollTop;
+  const changed = mirrorPatch(el, msg.content || '(empty)');
+  el.__paneTag = id !== undefined && typeof msg.revision === 'string'
+    ? {view: paneReadView, revision: msg.revision} : null;
+  notePaneSynced('terminal');
+  if (changed) el.scrollTop = userScrolledUp ? prevScroll + el.scrollHeight - prevHeight : el.scrollHeight;
+}
+
 // Back to the live screen, and the only way back once the reader has paged into scrollback. The
 // refresh button is this rather than a bare re-read, because in held mode a re-read would fetch
 // the same page of history again -- a button that visibly does nothing.
@@ -399,7 +465,7 @@ let autoHistoryPending = false;
 
 function openHistory(automatic = false) {
   if (!activePane || ws?.readyState !== WebSocket.OPEN) {
-    if (!automatic) showOmniToast('Not connected. Chat is unavailable.');
+    if (!automatic) showOmniToast(tr('Not connected. Chat is unavailable.'));
     return;
   }
   closeTermDisplay();
@@ -408,6 +474,8 @@ function openHistory(automatic = false) {
   document.getElementById('historyTitle').textContent = document.getElementById('termTitle').textContent;
   document.getElementById('termHistory').style.display = 'flex';
   setChatChrome(true);
+  paneCached.chat = false;
+  waitForPaneSync();
   positionHistoryPanel();
   // Chat opened as the default is the pane itself, not another Back step.
   if (!automatic) navPush('history', hideHistory);
@@ -418,13 +486,16 @@ function openHistory(automatic = false) {
 
 function hideHistory() {
   autoHistoryPending = false;
+  history_.loading = false;
+  history_.requestId = null;
   document.getElementById('termHistory').style.display = 'none';
   setChatChrome(false);
+  waitForPaneSync();
 }
 
 function setChatChrome(on) {
   document.getElementById('terminalView').classList.toggle('chat-view', on);
-  document.getElementById('termInput').placeholder = on ? 'Reply…' : 'Type…';
+  renderUploadBusy();
   setPressed('historyBtn', on);
   setPressed('terminalModeBtn', !on);
   updateScrollFab();
@@ -445,6 +516,7 @@ function resetHistoryDisclosures() {
 // The conversation, read from the agent's own transcript rather than the terminal. The relay keeps
 // the session reference server-side; all we ever send is the pane and a cursor it gave us.
 const HISTORY_PAGE = 200;
+let historyRequestSequence = 0;
 // `tools: true` by default. A tool call is most of what an agent's turn actually consists of -- on
 // the largest session here 674 of 794 turns were tool calls -- so a history that hides them reads
 // as a conversation with holes in it. The cost is real and known: tool turns spend page slots and
@@ -454,13 +526,13 @@ let history_ = { turns: [], total: 0, hasMore: false, fileTruncated: false,
                  tools: true, loading: false, silent: false, unavailable: null };
 
 function loadHistory(before, silent = false) {
-  if (!ws || ws.readyState !== WebSocket.OPEN || !activePane) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !activePane || relayConnection === 'syncing') return;
   if (history_.loading) return;
   if (!before && !silent) {
     history_ = { turns: [], total: 0, hasMore: false, fileTruncated: false,
                  tools: history_.tools, loading: true, silent: false, unavailable: null };
     closeHistoryFind();
-    document.getElementById('historyContent').innerHTML = '<div class="hist-edge">Loading…</div>';
+    document.getElementById('historyContent').replaceChildren(histEdge(tr('Loading…')));
   } else if (silent) {
     history_.loading = true;
     history_.silent = true;
@@ -469,9 +541,12 @@ function loadHistory(before, silent = false) {
     history_.silent = false;
     renderHistory();
   }
+  const requestId = history_.requestId = ++historyRequestSequence;
   ws.send(JSON.stringify({
-    type: 'get_history', pane_id: activePane, limit: HISTORY_PAGE,
+    type: 'get_history', pane_id: activePane, limit: HISTORY_PAGE, request_id: requestId,
+    chat_target: paneById(activePane)?.chat_target,
     include_tools: history_.tools, ...(before ? { before } : {}),
+    ...(silent && history_.revision ? {if_revision: history_.revision} : {}),
   }));
 }
 
@@ -510,17 +585,35 @@ function toggleHistoryTools() {
 // go on the front; anything already held wins, in case a cursor was resolved loosely server-side.
 function receiveHistory(msg) {
   if (document.getElementById('termHistory').style.display === 'none') return;
+  if (msg.request_id != null && msg.request_id !== history_.requestId) return;
+  history_.requestId = null;
+  if (msg.not_modified === true) {
+    history_.loading = history_.silent = false;
+    notePaneSynced('chat');
+    return;
+  }
+  if (msg.unavailable === 'target-changed') {
+    showTerminalMode();
+    showSendError(tr('The destination changed. Reopen the pane before sending.'));
+    return;
+  }
   if (autoHistoryPending) {
     autoHistoryPending = false;
     if (msg.unavailable) {
       showTerminalMode();
-      showOmniToast('Chat unavailable. Showing Terminal.');
+      showOmniToast(tr('Chat unavailable. Showing Terminal.'));
       return;
     }
   }
   const silent = !!history_.silent;
+  if (silent && msg.unavailable === 'error' && paneCached.chat) {
+    history_.loading = history_.silent = false;
+    waitForPaneSync();
+    return;
+  }
   const older = !silent && history_.turns.length > 0;
   const previous = history_.turns;
+  if (!older) history_.revision = msg.revision;
   const samePage = !history_.unavailable && !msg.unavailable && history_.total === (msg.total || 0)
     && history_.hasMore === !!msg.has_more && history_.fileTruncated === !!msg.file_truncated;
   history_.loading = false;
@@ -530,6 +623,7 @@ function receiveHistory(msg) {
   history_.hasMore = !!msg.has_more;
   history_.fileTruncated = !!msg.file_truncated;
   const incoming = (msg.messages || []).filter(Boolean);
+  if (!msg.unavailable && Array.isArray(msg.messages) && !older) notePaneSynced('chat');
   const el = document.getElementById('historyContent');
   const nearBottom = el ? (el.scrollHeight - el.scrollTop - el.clientHeight < 96) : true;
   if (history_.unavailable) { history_.turns = []; }
@@ -633,7 +727,7 @@ function historyToolNode(turn, expanded = false) {
     if (turn.diff_clipped) {
       const edge = document.createElement('div');
       edge.className = 'diff-edge';
-      edge.textContent = `showing the first ${turn.diff.split('\n').length} lines`;
+      edge.textContent = tr('showing the first {count} lines', {count: turn.diff.split('\n').length});
       row.appendChild(edge);
     }
   }
@@ -651,7 +745,7 @@ function historyToolGroup(turns, start, end) {
   const group = document.createElement('details');
   group.className = 'history-tool-group';
   const heading = document.createElement('summary');
-  heading.textContent = `${end - start} tool actions`;
+  heading.textContent = tr('{count} tool actions', {count: end - start});
   group.appendChild(heading);
   const ids = turns.slice(start, end).map(t => t.uuid).filter(Boolean);
   const renderRows = () => {
@@ -733,7 +827,7 @@ function historyTurnNode(turn) {
   block.className = `msg ${role}`;
   const head = document.createElement('div');
   head.className = `msg-role ${HISTORY_ROLE_CLASS[role] || ''}`;
-  head.textContent = HISTORY_ROLE_LABEL[role] || role;
+  head.textContent = tr(HISTORY_ROLE_LABEL[role] || role);
   const stamp = turnStamp(turn.ts);
   if (stamp) head.appendChild(stamp);
   block.appendChild(head);
@@ -749,12 +843,12 @@ function historyTurnNode(turn) {
     const header = document.createElement('div');
     header.className = 'code-header';
     const language = document.createElement('span');
-    language.textContent = code.dataset.lang || 'Code';
+    language.textContent = code.dataset.lang || tr('Code');
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'code-copy';
-    btn.textContent = 'Copy';
-    btn.setAttribute('aria-label', 'Copy code');
+    btn.textContent = tr('Copy');
+    btn.setAttribute('aria-label', tr('Copy code'));
     btn.addEventListener('click', () => copyTextWithFeedback(code.textContent, btn));
     header.append(language, btn);
     pre.replaceWith(codeBlock);
@@ -763,7 +857,7 @@ function historyTurnNode(turn) {
   if (turn.truncated) {
     const clip = document.createElement('span');
     clip.className = 'msg-clip';
-    clip.textContent = ' …clipped';
+    clip.textContent = tr(' …clipped');
     body.appendChild(clip);
   }
   block.appendChild(body);
@@ -774,8 +868,8 @@ function renderHistory() {
   const el = document.getElementById('historyContent');
   const count = document.getElementById('historyCount');
   if (history_.unavailable) {
-    const copy = HISTORY_UNAVAILABLE[history_.unavailable] || 'Conversation history is unavailable.';
-    el.innerHTML = `<div class="hist-edge">${escapeHtml(copy)}</div>`;
+    const copy = tr(HISTORY_UNAVAILABLE[history_.unavailable] || 'Conversation history is unavailable.');
+    el.replaceChildren(histEdge(copy));
     count.textContent = '';
     return;
   }
@@ -786,25 +880,25 @@ function renderHistory() {
   // Say what the filter covers: turns not yet paged in are not searched, and pretending otherwise
   // would read as "no matches in this conversation".
   count.textContent = needle
-    ? `${shown.length} in ${history_.turns.length} loaded`
-    : (history_.total ? `${history_.turns.length} of ${history_.total}` : '');
+    ? tr('{shown} in {loaded} loaded', {shown: shown.length, loaded: history_.turns.length})
+    : (history_.total ? tr('{loaded} of {total}', {loaded: history_.turns.length, total: history_.total}) : '');
   if (!history_.turns.length) {
-    el.innerHTML = '<div class="hist-edge">This conversation has no turns yet.</div>';
+    el.replaceChildren(histEdge(tr('This conversation has no turns yet.')));
     return;
   }
   const out = document.createDocumentFragment();
-  if (history_.loading) out.appendChild(histEdge('Loading older…'));
+  if (history_.loading) out.appendChild(histEdge(tr('Loading older…')));
   else if (history_.hasMore) {
     const more = document.createElement('button');
     more.className = 'hist-more';
-    more.textContent = 'Load older turns';
+    more.textContent = tr('Load older turns');
     more.addEventListener('click', loadOlderHistory);
     out.appendChild(more);
   }
-  else if (history_.fileTruncated) out.appendChild(histEdge('Older turns were not fetched from this host.'));
-  else out.appendChild(histEdge('Start of the conversation.'));
+  else if (history_.fileTruncated) out.appendChild(histEdge(tr('Older turns were not fetched from this host.')));
+  else out.appendChild(histEdge(tr('Start of the conversation.')));
   if (shown.length) appendHistoryTurns(out, shown, !needle);
-  else out.appendChild(histEdge('No loaded turn matches that.'));
+  else out.appendChild(histEdge(tr('No loaded turn matches that.')));
   el.replaceChildren(out);
 }
 
@@ -934,39 +1028,41 @@ function showContextMenu(e, type, id, name) {
   e.preventDefault();
   const menu = document.getElementById('contextMenu');
   const items = document.getElementById('contextMenuItems');
+  const focus = allowsSpaceAction(type, id, 'focus');
+  const manage = type === 'tab' && allowsSpaceAction(type, id, 'manage');
+  if (!focus && !manage && type !== 'agent') {
+    hideContextMenu();
+    return;
+  }
   contextTarget = { type, id, name };
-  
-  // Focus first on every kind: it is the one action that answers "take me to it", and it is what
-  // the relay can do for a space that holds no agent at all.
-  const focusItemHtml = `
-      <div class="ctx-item" onclick="focusItem()">
+
+  const focusItemHtml = focus ? `
+      <button type="button" class="ctx-item" onclick="focusItem()">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
-        Focus in herdr
-      </div>`;
-  let html = '';
-  if (type === 'tab') {
+        ${tr(sourceOf({pane_id: splitKey(id).id}) === 'rex' ? 'Focus in Rex' : 'Focus in Herdr')}
+      </button>` : '';
+  let html = focusItemHtml;
+  if (manage) {
     html = `${focusItemHtml}
-      <div class="ctx-item" onclick="renameItem()">
+      <button type="button" class="ctx-item" onclick="renameItem()">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
-        Rename Tab
-      </div>
-      <div class="ctx-item danger" onclick="closeItem()">
+        ${tr('Rename Tab')}
+      </button>
+      <button type="button" class="ctx-item danger" onclick="closeItem()">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
-        Close Tab
-      </div>
+        ${tr('Close Tab')}
+      </button>
     `;
-  } else if (type === 'workspace') {
-    html = focusItemHtml;
   } else if (type === 'agent') {
     html = `${focusItemHtml}
-      <div class="ctx-item" onclick="renameItem()">
+      <button type="button" class="ctx-item" onclick="renameItem()">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
-        Rename Agent
-      </div>
-      <div class="ctx-item" onclick="interruptAgent()">
+        ${tr('Rename Agent')}
+      </button>
+      <button type="button" class="ctx-item" onclick="interruptAgent()">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
-        Interrupt (Esc)
-      </div>
+        ${tr('Interrupt (Esc)')}
+      </button>
     `;
   }
   items.innerHTML = html;
@@ -990,7 +1086,8 @@ function hideMenu() {
 }
 
 function renameItem() {
-  if (!contextTarget) return;
+  if (!contextTarget || ws?.readyState !== WebSocket.OPEN) return;
+  if (contextTarget.type === 'tab' && !allowsSpaceAction('tab', contextTarget.id, 'manage')) return;
   const newName = prompt(`Rename ${contextTarget.type}:`, contextTarget.name || '');
   if (newName && ws) {
     if (contextTarget.type === 'tab') {
@@ -1002,17 +1099,16 @@ function renameItem() {
       // composer as literal text for the operator to clear by hand.
       ws.send(JSON.stringify({ type: 'rename_agent', pane_id: contextTarget.id, label: newName }));
     }
-    if (window.cue) cue('success');
   }
   hideContextMenu();
 }
 
 function closeItem() {
-  if (!contextTarget || contextTarget.type !== 'tab') return;
+  if (contextTarget?.type !== 'tab' || ws?.readyState !== WebSocket.OPEN
+      || !allowsSpaceAction('tab', contextTarget.id, 'manage')) return;
   if (confirm(`Close tab "${contextTarget.name || contextTarget.id}"?`)) {
     const {host, id} = splitKey(contextTarget.id);
-    if (ws) ws.send(JSON.stringify({ type: 'close_tab', tab_id: id, host }));
-    if (window.cue) cue('droplet');
+    ws.send(JSON.stringify({ type: 'close_tab', tab_id: id, host }));
   }
   hideContextMenu();
 }
@@ -1040,60 +1136,17 @@ function setupLongPress(el, type, id, name) {
   el.addEventListener('contextmenu', (e) => showContextMenu(e, type, id, name));
 }
 
-// Text sent through respond, kept until the relay accepts or rejects it so a rejection can be
-// retried on the channel that can carry it. See the error branch of handleMessage.
-let pendingFreeText = null;
-
-function sendText() {
-  if(imeComposing)return;
-  const i=document.getElementById('termInput');
-  if(!i.value||!activePane)return;
-  // send() on a socket that is not OPEN is dropped without a word, and a phone's socket is
-  // closed every time the page sleeps -- so keep the text rather than clearing it into nothing.
-  if(!ws||ws.readyState!==WebSocket.OPEN){showSendError('Not connected. Your text is still here.');return;}
-  hideSendError();
-  lastSent={pane_id:activePane,text:i.value};
-  const agent=agents.find(a=>a.pane_id===activePane);
-  if (!agent && shellPane(activePane)) {
-    // One message rather than send_text + Enter: the relay runs both halves and audits it as
-    // respond_shell, which is the line that says a command was run rather than text typed.
-    ws.send(JSON.stringify({type:'respond',pane_id:activePane,text:i.value}));
-    i.value='';
-    setTimeout(refreshPane,400);
-    return;
-  }
-  if(agent&&agent.status==='blocked') {
-    pendingFreeText={pane_id:activePane,text:i.value};
-    ws.send(JSON.stringify({type:'respond',pane_id:activePane,prompt_id:agent.prompt_id,text:i.value}));
-  } else {
-    ws.send(JSON.stringify({type:'send_text',pane_id:activePane,text:i.value}));
-    ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:['Enter']}));
-  }
-  i.value=''; setTimeout(refreshPane,500);
-  const hist = document.getElementById('termHistory');
-  if (hist && hist.style.display !== 'none') setTimeout(() => loadHistory(), 900);
-}
 // A one-line notice above the input for text that did not reach the pane. Cleared by typing,
 // by the next send, and by switching panes.
 function showSendError(message){
   if(window.cue)cue('error');
   const el=document.getElementById('sendError');
   el.classList.add('qa-error');
-  el.textContent='\u26a0 '+message;
+  el.textContent='\u26a0 '+tr(message);
   el.hidden=false;
+  positionHistoryPanel();
 }
-function hideSendError(){document.getElementById('sendError').hidden=true;}
-// The relay refused or failed the text the box last sent: put it back, unless the reader has
-// already started typing something else, and say why.
-function restoreUnsentText(msg){
-  if(!lastSent||lastSent.pane_id!==msg.pane_id||activePane!==msg.pane_id)return;
-  const i=document.getElementById('termInput');
-  if(!i.value)i.value=lastSent.text;
-  lastSent=null;
-  showSendError(/detected question/.test(msg.message||'')
-    ? 'The agent is showing a menu this app cannot read. Answer it with the keys, then send again.'
-    : 'Not delivered: '+(msg.message||'unknown error')+'. Your text is back in the box.');
-}
+function hideSendError(){document.getElementById('sendError').hidden=true; positionHistoryPanel();}
 function sendKey(k){if(!ws||!activePane)return;ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:[k]}));setTimeout(refreshPane,300);}
 function sendKeys(k){if(!ws||!activePane)return;ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:k}));setTimeout(refreshPane,300);}
 

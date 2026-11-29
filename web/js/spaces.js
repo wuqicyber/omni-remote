@@ -71,6 +71,7 @@ function render() {
   // name maps, not before, because the tabs row is named out of the same hierarchy they are.
   renderSiblings();
   clearDockIfAnswered();
+  renderPaneSearch();
   const occupied = new Set(visiblePanes.map(agentWorkspaceKey).filter(k => !k.endsWith('|')));
   const list = document.getElementById('agents');
   // Checked here rather than at the top of render(), so the name maps and the sibling strips still
@@ -132,7 +133,7 @@ function renderHerd(rows, occupied) {
   const sections = triage(fAgents, recentDir);
   for (const s of sections) {
     if (!s.panes.length) continue;
-    html += `<section class="inbox-section" aria-label="${escapeAttr(s.label)}">${sectionHeader(s)}`;
+    html += `<section class="inbox-section" aria-label="${escapeAttr(tr(s.label))}">${sectionHeader(s)}`;
     if (s.key !== 'recent' || recentOpen) {
       html += `<div class="inbox-group">${inboxGroupRows(s.panes)}</div>`;
     }
@@ -140,11 +141,11 @@ function renderHerd(rows, occupied) {
   }
   if (!fAgents.length) {
     html += fShells.length
-      ? `<div class="empty">No agents running. ${fShells.length} terminal${fShells.length === 1 ? '' : 's'} — <button type="button" class="empty-cta" onclick="setNavMode('spaces')">open Spaces →</button></div>`
+      ? `<div class="empty">${tr('No agents running.')} ${tr(fShells.length === 1 ? '{count} terminal' : '{count} terminals', {count: fShells.length})} — <button type="button" class="empty-cta" onclick="setNavMode('spaces')">${tr('open Spaces →')}</button></div>`
       // Nothing at all is the case that has a REASON worth printing -- mid-switch, or pointed at
       // a session that is not running -- so it goes through emptyStateHtml rather than repeating
       // its default here.
-      : (spaces.workspaces.length ? '<div class="empty">No agents running.</div>'
+      : (spaces.workspaces.length ? `<div class="empty">${tr('No agents running.')}</div>`
                                   : emptyStateHtml());
   }
   return html;
@@ -157,13 +158,13 @@ function sectionHeader(s) {
     // Direction reaches Recent and nothing else: an attention section is ordered by urgency, and
     // urgency does not invert.
     controls =
-      `<button class="sec-btn" onclick="flipRecentDir()" aria-label="Sort ${recentDir === 'newest' ? 'oldest' : 'newest'} first">`
+      `<button class="sec-btn" onclick="flipRecentDir()" aria-label="${tr(recentDir === 'newest' ? 'Sort oldest first' : 'Sort newest first')}">`
       + `${recentDir === 'newest' ? '↓' : '↑'}</button>`
       + `<button class="sec-btn" onclick="toggleRecentOpen()" aria-expanded="${recentOpen}"`
-      + ` aria-label="${recentOpen ? 'Collapse' : 'Expand'} ${s.label}">${recentOpen ? '⌃' : '⌄'}</button>`;
+      + ` aria-label="${tr(recentOpen ? 'Collapse {section}' : 'Expand {section}', {section: tr(s.label)})}">${recentOpen ? '⌃' : '⌄'}</button>`;
   }
   return `<div class="section-header"${tint}><span class="dot" style="background:${TRIAGE_COLOR[s.key]}"></span>`
-    + `<span class="sec-label">${escapeHtml(s.label)}</span> <span class="sec-count">(${s.panes.length})</span>${controls}</div>`;
+    + `<span class="sec-label">${escapeHtml(tr(s.label))}</span> <span class="sec-count">(${s.panes.length})</span>${controls}</div>`;
 }
 
 // One space's panes, grouped by tab -- agents AND bare shells, which is the only view that shows
@@ -171,8 +172,8 @@ function sectionHeader(s) {
 function renderSpaceView() {
   const name = spaceNameByKey.get(activeWorkspace) || splitKey(activeWorkspace).id;
   const place = spaces.workspaces.find(w => spaceKey(w.host, w.workspace_id) === activeWorkspace);
-  let html = `<nav class="space-location" aria-label="Project location">`
-    + `<button type="button" onclick="setNavMode('spaces')"><span aria-hidden="true">‹</span> Spaces</button>`
+  let html = `<nav class="space-location" aria-label="${tr('Project location')}">`
+    + `<button type="button" onclick="setNavMode('spaces')"><span aria-hidden="true">‹</span> ${tr('Spaces')}</button>`
     + `<span class="space-location-title" aria-current="page">${sourceBadgeHtml(place)}${escapeHtml(name)}</span></nav>`
     + tabStrip();
   const groups = groupPanesByTab(activeWorkspace);
@@ -184,10 +185,10 @@ function renderSpaceView() {
       ? g.panes.map(p => p.agent ? agentCard(p, 'tab') : shellCard(p, 'tab')).join('')
       // A freshly created tab holds one shell the relay may not have listed yet, and an empty tab is
       // a real thing to see rather than an absence to hide.
-      : '<div class="empty-tab">(empty tab)</div>';
+      : `<div class="empty-tab">${tr('(empty tab)')}</div>`;
   }
   if (!shown.length) {
-    html += `<div class="empty">${activeTab ? 'This tab has no panes.' : 'This space has no panes.'}</div>`;
+    html += `<div class="empty">${tr(activeTab ? 'This tab has no panes.' : 'This space has no panes.')}</div>`;
   }
   return html;
 }
@@ -199,38 +200,51 @@ function tabHeading(g) {
     + `${escapeHtml(g.name)} <span class="sec-count">(${g.panes.length})</span></div>`;
 }
 
-// Rex includes its tiled geometry with the tab. TUI is queried only when a map is opened.
+// Rex includes its tiled geometry. TUI is queried only when a map is opened.
 let tabMapSelection = null;
+let termPaneSelection = null;
 let tabMapRequest = 0;
 
-function toggleTabMap(key) {
-  if (tabMapSelection?.key === key) {
-    tabMapSelection = null;
-    render();
-    return;
-  }
-  const tab = spaces.tabs.find(t => spaceKey(t.host, t.tab_id) === key);
-  const pane = panesInSpace(activeWorkspace).find(p => agentTabKey(p) === key);
-  if (!tab || !pane) return;
-  const selection = {key, request: ++tabMapRequest, rects: []};
-  tabMapSelection = selection;
-  if (tab.pane_map && ws?.readyState === WebSocket.OPEN) {
+function requestedTabMap(tab, pane) {
+  const selection = {key: agentTabKey(pane), request: ++tabMapRequest, rects: []};
+  if (tab?.pane_map && !tab.pane_rects?.length && ws?.readyState === WebSocket.OPEN
+      && relayConnection !== 'syncing') {
     selection.rects = null;
     ws.send(JSON.stringify({type: 'get_pane_layout', pane_id: pane.pane_id, host: pane.host || 'local',
       tab_id: tab.tab_id, request_id: selection.request}));
     setTimeout(() => {
-      if (tabMapSelection !== selection || selection.rects !== null) return;
-      selection.rects = [];
-      render();
+      if (selection.rects === null) finishTabMap(selection.request, []);
     }, 16_000);
+  }
+  return selection;
+}
+
+function toggleTabMap(key) {
+  if (tabMapSelection?.key === key) {
+    tabMapSelection = null;
+  } else {
+    const tab = spaces.tabs.find(t => spaceKey(t.host, t.tab_id) === key);
+    const pane = panesInSpace(activeWorkspace).find(p => agentTabKey(p) === key);
+    if (!tab || !pane) return;
+    tabMapSelection = requestedTabMap(tab, pane);
   }
   render();
 }
 
+function finishTabMap(request, rects) {
+  if (termPaneSelection?.request === request) {
+    termPaneSelection.rects = rects;
+    renderTermPanePicker();
+  } else if (tabMapSelection?.request === request) {
+    tabMapSelection.rects = rects;
+    render();
+  }
+}
+
 function receiveTabMap(msg) {
-  if (!tabMapSelection || msg.request_id !== tabMapSelection.request) return;
-  tabMapSelection.rects = Array.isArray(msg.pane_rects) ? msg.pane_rects : [];
-  render();
+  if (typeof msg.request_id === 'number') {
+    finishTabMap(msg.request_id, Array.isArray(msg.pane_rects) ? msg.pane_rects : []);
+  }
 }
 
 function renderTabMap(group) {
@@ -238,11 +252,20 @@ function renderTabMap(group) {
   const tab = spaces.tabs.find(t => spaceKey(t.host, t.tab_id) === group.key);
   if (!tab?.pane_map && !tab?.pane_rects?.length) return '';
   const open = tabMapSelection?.key === group.key;
-  const toggle = `<div class="tab-map-control"><button type="button" class="tab-map-toggle" data-tab-map="${escapeAttr(group.key)}" aria-expanded="${open}">${open ? 'Hide pane map' : 'Pane map'}</button></div>`;
+  const toggle = `<div class="tab-map-control"><button type="button" class="tab-map-toggle" data-tab-map="${escapeAttr(group.key)}" aria-expanded="${open}">${tr(open ? 'Hide pane map' : 'Pane map')}</button></div>`;
   if (!open) return toggle;
-  const rects = tab.pane_rects || tabMapSelection.rects;
-  if (rects === null) return toggle + '<div class="pane-map-status" role="status">Loading pane layout…</div>';
-  const panes = new Map(group.panes.map(p => [p.pane_id, p]));
+  const rects = tab.pane_rects?.length ? tab.pane_rects : tabMapSelection.rects;
+  if (rects === null) return toggle + paneMapStatus('Loading pane layout…');
+  return toggle + (renderPaneGeometry(group.panes, rects, group.name).html
+    || paneMapStatus('Layout unavailable. Use the pane list.'));
+}
+
+function paneMapStatus(message) {
+  return `<div class="pane-map-status" role="status">${tr(message)}</div>`;
+}
+
+function renderPaneGeometry(group, rects, name, current) {
+  const panes = new Map(group.map(p => [p.pane_id, p]));
   const buttons = [];
   for (const entry of rects) {
     const pane = panes.get(entry?.pane_id);
@@ -255,11 +278,85 @@ function renderTabMap(group) {
     const state = pane.agent ? bucketOf(pane) : null;
     const color = state ? `--pane-state:${TRIAGE_COLOR[state]};` : '';
     buttons.push(`<button type="button" class="pane-map-item"${state ? ` data-status="${state}"` : ''}`
+      + (pane.pane_id === current ? ' aria-current="true"' : '')
       + ` style="${color}left:${x * 100}%;top:${y * 100}%;width:${width * 100}%;height:${height * 100}%"`
-      + ` data-map-pane="${escapeAttr(pane.pane_id)}" aria-label="Open ${escapeAttr(paneName(pane))}" title="${escapeAttr(label)}">${escapeHtml(label)}</button>`);
+      + ` data-map-pane="${escapeAttr(pane.pane_id)}" aria-label="${escapeAttr(paneName(pane))}" title="${escapeAttr(label)}">${escapeHtml(label)}</button>`);
   }
-  if (buttons.length < 2) return toggle + '<div class="pane-map-status" role="status">Layout unavailable. Use the pane list.</div>';
-  return toggle + `<div class="pane-map" role="group" aria-label="${escapeAttr(group.name)} pane layout">${buttons.join('')}</div>`;
+  if (buttons.length < 2) return {html: '', unmapped: group};
+  return {html: `<div class="pane-map" role="group" aria-label="${escapeAttr(tr('Pane layout: {tab}', {tab: name}))}">${buttons.join('')}</div>`,
+          unmapped: [...panes.values()]};
+}
+
+function tabPanes(pane) {
+  if (!pane?.workspace_id || !pane.tab_id) return [];
+  return panesInSpace(agentWorkspaceKey(pane)).filter(p => p.tab_id === pane.tab_id);
+}
+
+function closeTermPanePicker() {
+  document.getElementById('termPanePicker').open = false;
+  termPaneSelection = null;
+  const box = document.getElementById('termPaneChoices');
+  if (box.paneMarkup) {
+    box.replaceChildren();
+    box.paneMarkup = '';
+  }
+}
+
+function renderTermPanePicker() {
+  const picker = document.getElementById('termPanePicker');
+  const me = paneById(activePane);
+  const panes = tabPanes(me);
+  picker.hidden = panes.length < 2;
+  if (!picker.open) return;
+  if (picker.hidden || termPaneSelection?.key !== agentTabKey(me)) { closeTermPanePicker(); return; }
+  const tab = spaces.tabs.find(t => spaceKey(t.host, t.tab_id) === termPaneSelection.key);
+  const rects = tab?.pane_rects?.length ? tab.pane_rects : termPaneSelection.rects;
+  const {html, unmapped} = renderPaneGeometry(panes, rects || [], tab?.label || tr('Tab panes'), activePane);
+  const content = (rects === null ? paneMapStatus('Loading pane layout…') : '') + html
+    + unmapped.map(p => `<button type="button" class="term-pane-choice" data-map-pane="${escapeAttr(p.pane_id)}"`
+      + (p.pane_id === activePane ? ' aria-current="true"' : '')
+      + `>${escapeHtml(paneChipName(p))} · ${escapeHtml(p.pane_id.split(':').pop().slice(-8))}</button>`).join('');
+  const box = document.getElementById('termPaneChoices');
+  if (box.paneMarkup === content) return;
+  const focused = box.contains(document.activeElement) ? document.activeElement.dataset.mapPane : null;
+  box.innerHTML = box.paneMarkup = content;
+  if (focused) box.querySelector(`[data-map-pane="${CSS.escape(focused)}"]`)?.focus({preventScroll: true});
+}
+
+function openTabPane(pane) {
+  if (!pane || pane.pane_id === activePane) return false;
+  if ([...agents, ...shellPanes].some(p => p.pane_id === pane.pane_id
+      && (p.host || 'local') !== (pane.host || 'local'))) {
+    showOmniToast(tr('Several hosts use this pane ID.'));
+    return false;
+  }
+  openTerminal(pane.pane_id);
+  return true;
+}
+
+function initTermPanePicker() {
+  const picker = document.getElementById('termPanePicker');
+  picker.querySelector('summary').addEventListener('click', e => {
+    e.preventDefault();
+    if (picker.open) { closeTermPanePicker(); return; }
+    const me = paneById(activePane);
+    if (tabPanes(me).length < 2) return;
+    closeTermDisplay();
+    const tab = spaces.tabs.find(t => spaceKey(t.host, t.tab_id) === agentTabKey(me));
+    termPaneSelection = requestedTabMap(tab, me);
+    picker.open = true;
+    renderTermPanePicker();
+  });
+  picker.addEventListener('toggle', () => {
+    if (!picker.open) closeTermPanePicker();
+  });
+  picker.addEventListener('click', e => {
+    const id = e.target.closest('[data-map-pane]')?.dataset.mapPane;
+    if (!id) return;
+    if (id === activePane) { closeTermPanePicker(); return; }
+    const pane = tabPanes(paneById(activePane)).find(p => p.pane_id === id);
+    if (openTabPane(pane)) picker.querySelector('summary').focus({preventScroll: true});
+  });
 }
 
 /** A workspace's panes by tab, in tab order, including empty tabs. Panes whose tab is not in the
@@ -299,8 +396,8 @@ function spaceStrip(rows) {
   }
   // Spaces with no listed panes are still reachable in the Spaces directory.
   const visibleRows = rows.filter(w => heldBySpace.has(w.key) || w.key === activeWorkspace);
-  let html = `<div class="chip-strip" data-strip="spaces"><span class="chip-label">Spaces</span>`;
-  html += `<button class="chip${activeWorkspace === null ? ' active' : ''}" onclick="backToWorkspaces()">All</button>`;
+  let html = `<div class="chip-strip" data-strip="spaces"><span class="chip-label">${tr('Spaces')}</span>`;
+  html += `<button class="chip${activeWorkspace === null ? ' active' : ''}" onclick="backToWorkspaces()">${tr('All')}</button>`;
   for (const w of visibleRows) {
     const held = heldBySpace.get(w.key) || [];
     const wsObj = spaces.workspaces.find(s => spaceKey(s.host, s.workspace_id) === w.key);
@@ -322,9 +419,9 @@ function spaceStrip(rows) {
 
 function tabStrip() {
   const wsTabs = tabRows(activeWorkspace);
-  let html = `<div class="chip-strip" data-strip="tabs"><span class="chip-label">Tabs</span>`;
+  let html = `<div class="chip-strip" data-strip="tabs"><span class="chip-label">${tr('Tabs')}</span>`;
   if (wsTabs.length > 1) {
-    html += `<button class="chip${!activeTab ? ' active' : ''}" onclick="selectTab(null)">All</button>`;
+    html += `<button class="chip${!activeTab ? ' active' : ''}" onclick="selectTab(null)">${tr('All')}</button>`;
   }
   for (const t of wsTabs) {
     const bucket = worstTriage(agents.filter(a => agentTabKey(a) === t.key));
@@ -334,7 +431,9 @@ function tabStrip() {
       + (bucket ? `<span class="dot chip-dot" style="background:${TRIAGE_COLOR[bucket]}"></span>` : '')
       + `${escapeHtml(t.name)}</button>`;
   }
-  html += `<button class="chip chip-add" onclick="createTab()" title="New tab here">+</button>`;
+  if (allowsSpaceAction('workspace', activeWorkspace, 'manage')) {
+    html += `<button type="button" class="chip chip-add" onclick="createTab()" aria-label="${tr('New tab here')}" title="${tr('New tab here')}">+</button>`;
+  }
   return html + `</div>`;
 }
 
@@ -349,10 +448,10 @@ function emptyStateHtml() {
     const entry = local.sessions.find(s => s.name === active);
     // Same wording herdr-remote-session prints, so CLI and UI agree.
     if (entry && !entry.running) {
-      return `<div class="empty">session '${active}' is not running</div>`;
+      return `<div class="empty">${escapeHtml(tr("session '{name}' is not running", {name: active}))}</div>`;
     }
   }
-  return '<div class="empty">Waiting for agents…</div>';
+  return `<div class="empty">${tr('Waiting for agents…')}</div>`;
 }
 
 // Everything a rendered row reacts to, wired from its dataset after the HTML is in the DOM.
@@ -385,7 +484,7 @@ function bindRowHandlers() {
     toggleTabMap(tabMap);
     document.querySelector(`[data-tab-map="${CSS.escape(tabMap)}"]`)?.focus({preventScroll: true});
   }));
-  document.querySelectorAll('[data-map-pane]').forEach(el => activateOn(el, () => openTerminal(el.dataset.mapPane)));
+  document.querySelectorAll('#agents [data-map-pane]').forEach(el => activateOn(el, () => openTerminal(el.dataset.mapPane)));
 }
 
 // Click, plus the Enter and Space a `role="button"` owes the keyboard. A `<button>` gets those from
@@ -424,7 +523,7 @@ function renderSessionSelector() {
     // The trigger used to show local's session unconditionally, so with
     // remotes configured switching a remote looked like it did nothing.
     // Stay neutral instead of naming one specific source's session.
-    btn.textContent = 'sessions ▾';
+    btn.textContent = tr('sessions ▾');
   } else {
     const local = sources[0];
     const active = local.active || 'default';
@@ -491,6 +590,7 @@ function switchHerdrSession(host, session) {
   // the send will happen, so a dead socket can't leave the UI stuck showing
   // "switching…" forever.
   switchingSession = true;
+  resetPaneReadWindow();
   agents = [];
   tabMapSelection = null;
   inboxOpenKey = null;
@@ -507,23 +607,28 @@ function splitKey(key) {
   return cut < 0 ? {host: 'local', id: key || ''} : {host: key.slice(0, cut), id: key.slice(cut + 1)};
 }
 
+function allowsSpaceAction(type, key, action) {
+  if (!key) return false;
+  const source = sourceOf({pane_id: splitKey(key).id});
+  if (source === 'herdr-core') return false;
+  return action !== 'focus' || type !== 'workspace' || source !== 'rex';
+}
+
 function createTab() {
-  if (!ws || !activeWorkspace) return;
+  if (ws?.readyState !== WebSocket.OPEN || !allowsSpaceAction('workspace', activeWorkspace, 'manage')) return;
   const {host, id} = splitKey(activeWorkspace);
-  if (window.cue) cue('sparkle');
   ws.send(JSON.stringify({type:'create_tab', workspace_id: id, host}));
-  setTimeout(() => { activeTab = null; }, 1500);
 }
 
 // Move herdr's own focus to whatever was long-pressed. Which id field is sent tells the relay what
 // to focus, so a pane, a tab and a space all go through the one message.
 function focusItem() {
-  if (!contextTarget || !ws) return;
+  if (!contextTarget || ws?.readyState !== WebSocket.OPEN
+      || !allowsSpaceAction(contextTarget.type, contextTarget.id, 'focus')) return;
   const {type, id} = contextTarget;
   const {host, id: bare} = type === 'agent' ? {host: '', id} : splitKey(id);
   const field = type === 'agent' ? 'pane_id' : type === 'tab' ? 'tab_id' : 'workspace_id';
   ws.send(JSON.stringify({type: 'focus', [field]: bare, ...(host ? {host} : {})}));
-  if (window.cue) cue('toggle');
   hideContextMenu();
 }
 

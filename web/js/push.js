@@ -3,7 +3,7 @@ let pushSubscription = null;
 
 async function initPush() {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-    document.getElementById('pushStatus').textContent = 'Push not supported in this browser';
+    document.getElementById('pushStatus').textContent = tr('Push not supported in this browser');
     document.getElementById('pushToggle').style.display = 'none';
     return;
   }
@@ -41,14 +41,18 @@ async function resyncPushSubscription() {
 function updatePushUI() {
   const btn = document.getElementById('pushToggle');
   const status = document.getElementById('pushStatus');
+  if (btn.style.display === 'none') {
+    status.textContent = tr('Push not supported in this browser');
+    return;
+  }
   if (pushSubscription) {
-    btn.textContent = 'Disable Push';
+    btn.textContent = tr('Disable Push');
     btn.style.background = 'var(--red)';
-    status.innerHTML = '<span style="color:var(--green)">● Enabled</span>';
+    status.innerHTML = `<span style="color:var(--green)">● ${tr('Enabled')}</span>`;
   } else {
-    btn.textContent = 'Enable Push';
+    btn.textContent = tr('Enable Push');
     btn.style.background = 'var(--green)';
-    status.innerHTML = '<span style="color:var(--muted)">○ Disabled</span>';
+    status.innerHTML = `<span style="color:var(--muted)">○ ${tr('Disabled')}</span>`;
   }
 }
 

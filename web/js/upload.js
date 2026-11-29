@@ -206,10 +206,10 @@ function renderUploadBusy() {
   const input = document.getElementById('termInput');
   if (uploadCurrent || uploadQueue.length) {
     btn.setAttribute('aria-busy', 'true');
-    input.placeholder = 'Uploading ' + uploadBatch.done + ' of ' + uploadBatch.total + '…';
+    input.placeholder = tr('Uploading {done} of {total}…', uploadBatch);
   } else {
     btn.removeAttribute('aria-busy');
-    input.placeholder = UPLOAD_IDLE_PLACEHOLDER;
+    input.placeholder = tr(document.getElementById('terminalView').classList.contains('chat-view') ? 'Reply…' : UPLOAD_IDLE_PLACEHOLDER);
   }
 }
 
@@ -227,6 +227,7 @@ function insertAtCaret(text) {
   input.value = before + lead + word + trail + after;
   const caret = (before + lead + word + trail).length;
   input.setSelectionRange(caret, caret);
+  rememberReplyDraft('inline');
 }
 
 // A paste of plain text is left to the browser; only one that actually queued files is taken.

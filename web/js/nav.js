@@ -87,12 +87,7 @@ function toggleQuickDock() {
 }
 
 function quickSend(text) {
-  if (!ws || !activePane) return;
-  if(window.cue) cue('success');
-  ws.send(JSON.stringify({type:'send_text', pane_id: activePane, text: text}));
-  ws.send(JSON.stringify({type:'send_keys', pane_id: activePane, keys:['Enter']}));
-  showDock(null);
-  setTimeout(refreshPane, 500);
+  if (sendReply(null, text)) showDock(null);
 }
 
 function switchKeyTab(tab) {
@@ -155,7 +150,6 @@ function hideArrows(){}
 function respond(t, promptId){
   if(!ws||!activePane)return;
   if(window.cue)cue('success');
-  pendingFreeText=null;   // an option button is not the typed text
   ws.send(JSON.stringify({type:'respond',pane_id:activePane,prompt_id:promptId||agents.find(a=>a.pane_id===activePane)?.prompt_id||'',text:t}));
   document.getElementById('quickActions').innerHTML='';
   setTimeout(refreshPane,500);
@@ -165,7 +159,10 @@ let imeComposing = false, imeEndedAt = 0;
   const ti = document.getElementById('termInput');
   ti.addEventListener('compositionstart',()=>{imeComposing=true;});
   ti.addEventListener('compositionend',()=>{imeComposing=false;imeEndedAt=Date.now();});
-  ti.addEventListener('input',()=>{if(!document.getElementById('sendError').hidden)hideSendError();});
+  ti.addEventListener('input',()=>{
+    rememberReplyDraft('inline');
+    if(!document.getElementById('sendError').hidden)hideSendError();
+  });
   ti.addEventListener('keydown',e=>{
     if(e.key!=='Enter')return;
     // Enter belongs to the IME while composing - intercepting it drops the preedit
@@ -192,7 +189,44 @@ document.getElementById('termContent').addEventListener('scroll', function() {
 document.getElementById('historyContent').addEventListener('scroll', function() {
   if (this.scrollTop <= 4) loadOlderHistory();
 });
-window.addEventListener('resize', positionHistoryPanel);
+{
+  // A keyboard can shrink and pan the visual viewport without resizing the
+  // layout viewport. Leave the usual layout alone when not editing or zoomed.
+  const viewport = window.visualViewport;
+  const view = document.getElementById('terminalView');
+  const body = document.body;
+  const names = ['--term-vp-top', '--term-vp-bottom-gap', '--term-vp-page-bottom', '--term-vp-height'];
+  let frame = 0;
+  function fitSessionEditor() {
+    frame = 0;
+    const editor = document.activeElement;
+    const editing = view.classList.contains('active') && view.contains(editor)
+      && editor.matches('textarea, input:not([type="file"]):not([type="hidden"])');
+    const layoutHeight = document.documentElement.clientHeight;
+    const fit = Boolean(editing && viewport && Math.abs(viewport.scale - 1) < 0.01
+      && viewport.height > 0 && viewport.height < layoutHeight - 1);
+    if (fit) {
+      const top = Math.max(0, viewport.offsetTop);
+      const values = [top, Math.max(0, layoutHeight - top - viewport.height),
+        viewport.pageTop + viewport.height, viewport.height];
+      for (let i = 0; i < names.length; i++) body.style.setProperty(names[i], `${Math.floor(values[i])}px`);
+    } else if (body.classList.contains('term-editor-fit')) {
+      for (const name of names) body.style.removeProperty(name);
+    }
+    body.classList.toggle('term-editor-fit', fit);
+    positionHistoryPanel();
+  }
+  function scheduleSessionFit() {
+    if (!frame) frame = requestAnimationFrame(fitSessionEditor);
+  }
+  window.addEventListener('resize', scheduleSessionFit);
+  if (viewport) {
+    viewport.addEventListener('resize', scheduleSessionFit);
+    viewport.addEventListener('scroll', scheduleSessionFit);
+    view.addEventListener('focusin', scheduleSessionFit);
+    view.addEventListener('focusout', scheduleSessionFit);
+  }
+}
 
 if (savedUrl) setTimeout(connect, 100); else showSetup();
 

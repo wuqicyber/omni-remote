@@ -1,33 +1,82 @@
-# omni-remote
+# Omni Remote
 
-Unified mobile & remote dashboard for **Herdr TUI (`herdr`)**, **Herdr.app (`herdr-core` / `hc`)**, and **Rex (`rex`)** — phone PWA, menu bar, Telegram, and Iris. Works over your own reverse proxy / intranet tunnel, Tailscale, or Cloudflare Tunnel on any mobile browser (no iOS 26 requirement).
+Omni Remote is a self-hosted dashboard for coding agents and terminals. Its mobile web app brings
+**Herdr TUI**, **Herdr.app / herdr-core**, and **Rex** into one Inbox without merging their sessions.
+It runs in the browser and can open from the home screen on iPhone, iPad, and Android.
 
-**[Try the live demo](https://herdr-demo.pages.dev)**
+[Try the demo](https://herdr-demo.pages.dev) · [Run the relay](#run-the-relay) · [Remote access](REMOTE_ACCESS.md)
 
-### Multi-Runtime Aggregation
-- **Rex (`REX`)**: polls local Rex sessions, windows, terminal blocks, OSC 7501 status, process info, capture, send/keys, focus, and tab/block management (`OMNI_ENABLE_REX=0` to disable, `OMNI_REX_BIN` to override).
-- **Herdr.app / herdr-core (`CORE`)**: polls `hc ls --json` and optional `herdr-app ls` space layout, OSC 7501 status, `hc read`, `hc send`, and `hc keys` (`OMNI_ENABLE_HC=0` to disable, `OMNI_HC_BIN` to override).
-- **Herdr TUI (`TUI`)**: full existing local + SSH remote polling, push events, conversation transcripts, and file uploads.
-## Install (10 seconds)
+## Mobile dashboard
 
-Download [Herdi.app](https://github.com/dcolinmorgan/herdr-remote/releases/latest) and drag to Applications.
+- **Inbox and search:** see which agents need you, pin important panes, mark completed work as read,
+  and search across agents, terminals, projects, hosts, and runtimes.
+- **Projects and panes:** open a project's tabs and panes, or switch within the current tab by
+  swiping the session title. **Tab panes** opens a map where the runtime supplies geometry and a
+  list otherwise. A left-edge swipe goes back.
+- **Chat and Terminal:** default to Chat only when the relay can identify the pane's transcript.
+  Use Terminal for raw output and native prompts. The web app supports configurable keys,
+  multi-line replies, and approvals where the current prompt supports them.
+- **Weak connections:** unchanged Chat and Terminal updates send short confirmations instead of
+  repeating the content. Background tabs stop requesting these reads. The last visible content
+  stays on screen during a disconnect; the cache notice clears when that view syncs.
+  Reply drafts are kept by destination, and Omni never automatically resends a reply.
+- **Phone and tablet layout:** hide the app bar by default inside sessions, including in the wide
+  two-column layout. The session header keeps a **Settings** button. The editor uses the visible
+  viewport to stay above a docked software keyboard when the browser reports its bounds.
+- **Language and appearance:** choose System, English, or 简体中文. Themes can follow the device or
+  use a custom palette. Messages, project names, and terminal output stay in their original form.
 
-Monitors all your local herdr agents automatically -- no relay, no config, no account.
+## Supported runtimes
+
+Enable one or more runtimes on the relay host. Omni labels them separately so a Herdr TUI pane is
+never mistaken for a Herdr.app terminal.
+
+| Runtime | What the relay can see and do |
+|---|---|
+| **Herdr TUI (`TUI`)** | Local and configured SSH workspaces, tabs, panes, agent events, terminal access, supported transcripts, and file uploads. [`herdr-push`](https://github.com/dcolinmorgan/herdr-push) is optional. |
+| **Herdr.app / herdr-core (`CORE`)** | Live `hc` terminals and reported agent state. When Herdr.app is running, the relay also reads its Spaces, tabs, and focus. Views without verified layout or transcript data fall back to a pane list or Terminal. |
+| **Rex (`REX`)** | Sessions, windows, and terminal blocks on the running local Rex server, including tiled pane maps, terminal input, and tab management. Chat requires an explicit, verified session binding. The relay does not start Rex for you. |
+
+The relay discovers `hc` and `rex` automatically. Use `OMNI_HC_BIN` or `OMNI_REX_BIN` to select a
+binary, or set `OMNI_ENABLE_HC=0` or `OMNI_ENABLE_REX=0` to disable an adapter.
+
+## Run the relay
+
+Install [uv](https://docs.astral.sh/uv/) and at least one supported runtime, then run:
 
 ```bash
-curl -sL https://github.com/dcolinmorgan/herdr-remote/releases/download/v0.8.1/Herdi-0.8.1.dmg -o /tmp/Herdi.dmg && open /tmp/Herdi.dmg
+git clone https://github.com/wuqicyber/omni-remote.git
+cd omni-remote
+uv run relay/herdr_relay.py
 ```
 
-## What you get
+1. Open `http://127.0.0.1:8375/` on the relay host to check that its agents and terminals appear.
+2. For a phone or tablet, use the relay address provided by your private tunnel or authenticated
+   reverse proxy. Surge Ponte, Tailscale, and Cloudflare Tunnel are connection options, not
+   requirements. Use [the remote access guide](REMOTE_ACCESS.md) for a stable URL and authentication.
+3. Open that address on the device. To use a separate app window, choose **Share → Add to Home Screen**
+   and launch from the new icon. On Apple devices, choose **Open as Web App** if offered.
 
-- **Live agent timeline** -- who worked when, who blocked, who finished
-- **One-tap approvals** from phone, menu bar, or Telegram
-- **Daily activity digest** -- `/digest` in Telegram shows working time + block count
-- **Terminal interaction** -- read output, send commands, interrupt agents remotely
-- **Notifications** -- know instantly when agents need you or finish
-- **Light, dark, or system** -- the web app is Claude Code's own palette, following your phone's appearance or pinned either way in Settings
+The relay binds to loopback by default. Set `HERDR_RELAY_TOKEN` **before** putting it behind a
+tunnel or exposing it on a network: an authorized client can read and type into terminals.
+Keep the token private. See [Token Auth](#token-auth) and [SECURITY.md](SECURITY.md).
 
-## Screenshots
+For a persistent macOS or Linux service, see [the service installer](#telegram-bot).
+On Windows, the relay can also be started with `.\relay\start.ps1`.
+
+## Other clients
+
+Omni builds on [upstream Herdr Remote](https://github.com/dcolinmorgan/herdr-remote).
+This repository also includes the native Herdi clients, a terminal dashboard, a Telegram bot,
+and an optional Iris client. Client capabilities differ; the runtime table above describes the
+relay with the mobile web app.
+
+- **macOS:** the [upstream Herdi releases](https://github.com/dcolinmorgan/herdr-remote/releases/latest)
+  provide the native menu-bar client. Use the Omni relay and web app for the dashboard described here.
+- **Windows:** [build and run the native tray client](herdi-win/README.md) with the .NET 8 SDK.
+- **Other interfaces:** [Terminal TUI](#terminal-tui), [Telegram](#telegram-bot), and [Iris Chat](#iris-chat).
+
+### Screenshots
 
 | Menu Bar App | Settings |
 |:--:|:--:|
@@ -37,73 +86,6 @@ curl -sL https://github.com/dcolinmorgan/herdr-remote/releases/download/v0.8.1/H
 |:--:|:--:|
 | ![Agent list](public/herdr-remote-menu.png) | ![Terminal](public/herdr-remote-quick-menu.png) |
 
-## Remote monitoring (phone/Telegram)
-
-The Python relay, web dashboard, TUI, and Telegram client run on macOS, Linux, and Windows.
-
-### macOS/Linux
-
-For monitoring agents across machines or from your phone:
-
-```bash
-herdr plugin install dcolinmorgan/herdr-push
-cd herdr-remote/relay && ./start.sh
-```
-
-Open [herdr-demo.pages.dev](https://herdr-demo.pages.dev) on your phone, paste the tunnel URL.
-
-For a fixed address on your own domain, with a login page in front of the relay, see [REMOTE_ACCESS.md](REMOTE_ACCESS.md).
-
-### Windows
-
-With Git, [uv](https://docs.astral.sh/uv/), and `herdr` installed:
-
-```powershell
-git clone https://github.com/dcolinmorgan/herdr-remote
-Set-Location herdr-remote
-
-herdr plugin link .
-herdr plugin list
-
-./relay/start.ps1
-```
-
-The launcher starts a local-only relay on `127.0.0.1:8375` by default. Set
-`HERDR_RELAY_TOKEN` before enabling a tunnel or binding beyond loopback. Use
-`HERDR_REMOTES` for a comma-separated list of SSH targets and `HERDR_BIN` only
-when `herdr` is not available on `PATH`.
-
-For the desktop client -- a tray icon plus a capsule at the top of the screen, with
-toast notifications you can approve or reply to inline -- build
-[`herdi-win`](herdi-win/README.md) with the .NET 8 SDK:
-
-```powershell
-Set-Location herdi-win
-./build.ps1
-./dist/win-x64/Herdi.exe
-```
-
-### Security
-
-The relay validates WebSocket origins to prevent drive-by attacks from malicious
-webpages. On a tokenless loopback relay, only connections from `localhost` or
-`127.0.0.1` origins are accepted. To allow additional origins (e.g., a Cloudflare
-Access hostname), set `HERDR_TRUSTED_ORIGINS`:
-
-```bash
-export HERDR_TRUSTED_ORIGINS="https://herdr.example.com"
-```
-
-## Mobile dashboard
-
-- **Inbox:** filter by runtime or search by name, project or terminal. Swipe a row or tap its
-  actions button to pin it, mark a completion read, or explicitly send Esc. Pins and manual
-  read markers are saved in this browser; a later completion is unread again.
-- **Spaces:** the count is for visible projects. Open a project for its tabs and panes, and use
-  the **Spaces** breadcrumb to go back. **Pane map** is available where real geometry is reported.
-- **Chat / Terminal:** agents with an available transcript open in Chat by default. Routine
-  tool actions are grouped; failures and file changes stay visible. Turn this default off in
-  **Settings → Reading & Display**. Terminal keeps display options and customizable quick keys.
 
 ## Web appearance
 
@@ -265,9 +247,9 @@ uv run relay/herdr_relay.py
 - macOS 14+ (menu bar app)
 - Windows 10 1809+ (tray app, relay/web/TUI/Telegram)
 - Python 3.10+ with [uv](https://docs.astral.sh/uv/) (relay/TUI/bot)
-- `cloudflared` (for remote access)
-- herdr 0.7+
-- Zero-dep plugin: [`herdr-push`](https://github.com/dcolinmorgan/herdr-push)
+- A runtime from [Supported runtimes](#supported-runtimes)
+- Optional `cloudflared` when using Cloudflare Tunnel
+- Optional [`herdr-push`](https://github.com/dcolinmorgan/herdr-push) for Herdr TUI events
 
 ## Changelog
 

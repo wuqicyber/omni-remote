@@ -319,6 +319,84 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.page.evaluate("window.__sent = []; mirrorTick()")
         self.assertEqual(self.sent()[0]["lines"], 200, "the tick did not resume")
 
+    def test_terminal_short_reply_keeps_nodes_and_scroll(self):
+        result = self.page.evaluate("""() => {
+          openTerminal('wE:p2');
+          clearInterval(refreshInterval);
+          const pane = 'wE:p2';
+          const first = __sent.at(-1);
+          const box = document.getElementById('termContent');
+          const content = Array.from({length:90}, (_, i) => 'row ' + i).join('\\n');
+          handleMessage({type:'pane_content', pane_id:pane, read_id:first.read_id,
+                         content, revision:'same-screen'});
+          const node = box.firstChild;
+          box.scrollTop = 25;
+          refreshPane();
+          const again = __sent.at(-1);
+          handleMessage({type:'pane_content', pane_id:pane, read_id:again.read_id,
+                         not_modified:true, revision:'same-screen'});
+          return {tag:again.if_revision, same:box.firstChild === node, scroll:box.scrollTop};
+        }""")
+        self.assertEqual(result, {"tag": "same-screen", "same": True, "scroll": 25})
+
+    def test_slow_terminal_read_can_land_but_late_older_response_cannot_repaint(self):
+        result = self.page.evaluate("""() => {
+          openTerminal('wE:p2');
+          clearInterval(refreshInterval);
+          const pane = 'wE:p2', box = document.getElementById('termContent');
+          const render = (request, content) => handleMessage({type:'pane_content', pane_id:pane,
+            read_id:request.read_id, content, revision:content});
+          refreshPane();
+          const slow = __sent.at(-1);
+          refreshPane();
+          const latest = __sent.at(-1);
+          render(slow, 'slow response');
+          const afterSlow = box.textContent;
+          render(latest, 'new response');
+          render(slow, 'outdated response');
+          const afterLate = box.textContent;
+          openTerminal('wE:p5');
+          openTerminal(pane);
+          render(latest, 'response from the previous visit');
+          return [afterSlow, afterLate, box.textContent];
+        }""")
+        self.assertEqual(result, ["slow response", "new response", "Loading…"])
+
+    def test_terminal_tags_do_not_cross_wrap_scrollback_or_a_rebuilt_search(self):
+        result = self.page.evaluate("""() => {
+          openTerminal('wE:p2');
+          clearInterval(refreshInterval);
+          const pane = 'wE:p2', box = document.getElementById('termContent');
+          const render = (request, content) => handleMessage({type:'pane_content', pane_id:pane,
+            read_id:request.read_id, content, revision:content});
+          followPane();
+          const first = __sent.at(-1);
+          render(first, 'logical lines');
+          toggleTermWrap();
+          const wrapped = __sent.at(-1);
+          render(first, 'late logical lines');
+          const beforeNew = box.textContent;
+          render(wrapped, 'physical lines');
+          loadMore();
+          const older = __sent.at(-1);
+          render(older, 'older physical lines');
+          followPane();
+          const live = __sent.at(-1);
+          render(live, 'new physical lines');
+          document.getElementById('searchInput').value = 'physical';
+          doSearch();
+          refreshPane();
+          const afterSearch = __sent.at(-1);
+          hideSearch();
+          toggleTermWrap();
+          return {beforeNew, wrapped:wrapped.source, first:first.source, older:older.lines,
+            live:live.lines, conditional:[wrapped, older, live, afterSearch].map(r => 'if_revision' in r)};
+        }""")
+        self.assertEqual(result["beforeNew"], "logical lines")
+        self.assertNotEqual(result["wrapped"], result["first"])
+        self.assertEqual((result["older"], result["live"]), (600, 200))
+        self.assertEqual(result["conditional"], [False] * 4)
+
     def test_the_process_is_asked_for_once_per_terminal_and_never_for_an_agent(self):
         """One extra CLI call on the relay, which is one SSH round trip for a remote host."""
         self.page.evaluate("openTerminal('wE:p2')")
@@ -358,16 +436,17 @@ class WebShellPaneSessionTests(unittest.TestCase):
                          ["respond"])
         self.assertEqual(self.sent()[0]["text"], "ls -la")
 
-    def test_typing_into_an_idle_agent_pane_is_unchanged(self):
-        """The terminal branch must not have swallowed the agent one."""
+    def test_typing_into_an_idle_agent_submits_one_correlated_prompt(self):
         self.page.evaluate("""() => {
           openTerminal('wE:pH');
           window.__sent = [];
           document.getElementById('termInput').value = 'hello';
           sendText();
         }""")
-        self.assertEqual([m["type"] for m in self.sent() if m["type"] != "read_pane"],
-                         ["send_text", "send_keys"])
+        prompt, = [m for m in self.sent() if m["type"] != "read_pane"]
+        self.assertEqual((prompt["type"], prompt["text"], prompt["pane_kind"]),
+                         ("agent_prompt", "hello", "agent"))
+        self.assertTrue(prompt["request_id"].startswith("omni-reply-"))
 
 
 if __name__ == "__main__":

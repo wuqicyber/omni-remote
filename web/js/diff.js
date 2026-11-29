@@ -26,6 +26,7 @@ function diffFragment(diff) {
 
 function handleMessage(msg) {
   if (handleUploadMessage(msg)) return;
+  if (settleReplyMessage(msg)) return;
   if (msg.type === 'sessions') {
     if (sessionState && JSON.stringify(sessionState.sources) !== JSON.stringify(msg.sources)) {
       inboxOpenKey = null;
@@ -40,24 +41,23 @@ function handleMessage(msg) {
     showOmniToast(msg.ok ? 'Esc sent' : `Esc not sent: ${msg.message || 'request failed'}`);
     return;
   }
-  if (msg.type === 'error') {
-    // respond delivers allowlisted answers, plus free text on a pane whose question the relay can
-    // drive itself. Where it can do neither, type into the pane instead: send_text has no
-    // allowlist of its own, so the only thing given up is the staleness check respond just
-    // performed. No Enter afterwards -- a blocked pane may be a multi-select, where Enter toggles
-    // the row under the cursor instead of submitting.
-    if (pendingFreeText && msg.message === 'free-text response requires a detected question') {
-      ws.send(JSON.stringify({type:'send_text', pane_id:pendingFreeText.pane_id, text:pendingFreeText.text}));
-      setTimeout(refreshPane, 500);
+  const spaceCommand = msg.type === 'tab_created' || (msg.type === 'command_result'
+    && ['focus', 'rename_tab', 'close_tab', 'rename_agent'].includes(msg.command));
+  if (spaceCommand) {
+    if (msg.ok === true) {
+      if (window.cue) cue('success');
+    } else {
+      showOmniToast(tr('The action was not confirmed.'));
     }
-    pendingFreeText = null;
-    // A rejected session_switch must not leave the UI stuck on
-    // "switching…" forever. Still no toast UI, but silence was its own bug: a refused respond
-    // cleared the buttons and looked exactly like an accepted one, so a rejection has to be
-    // perceptible at least as a cue. The buttons themselves come back on the next blocked
-    // broadcast, since the pane is still blocked.
-    if (msg.scope === 'send_text' || msg.scope === 'respond') {
-      restoreUnsentText(msg);  // cues on its own when it has something to say
+    return;
+  }
+  if (msg.type === 'error' && msg.request_id === history_.requestId && history_.loading) {
+    receiveHistory({request_id: msg.request_id, unavailable: 'error'});
+    return;
+  }
+  if (msg.type === 'error') {
+    if ((msg.scope === 'send_text' || msg.scope === 'respond') && (!msg.pane_id || msg.pane_id === activePane)) {
+      showSendError(msg.message || 'Not sent. Your draft is kept.');
     } else if (window.cue) cue('error');
     // A question refusal is attributable -- the relay names the scope, the pane and the option --
     // so it can be shown against the control that caused it instead of only being heard. The
@@ -71,6 +71,8 @@ function handleMessage(msg) {
     return;
   }
   if (msg.type === 'agents') {
+    const reconnectingPane = relayConnection === 'syncing' ? activePane : null;
+    const oldChatTarget = activePane && paneById(activePane)?.chat_target;
     switchingSession = false;
     if (msg.spaces) spaces = msg.spaces;
     if (Array.isArray(msg.panes)) shellPanes = msg.panes;
@@ -103,8 +105,21 @@ function handleMessage(msg) {
         selected_options: previous.selected_options,
       };
     });
+    const pane = activePane && paneById(activePane);
+    const chatTarget = pane?.chat_target;
+    if ((oldChatTarget || chatTarget) && chatTarget !== oldChatTarget) {
+      if (oldChatTarget) {
+        showTerminalMode();
+        showSendError(tr('The destination changed. Reopen the pane before sending.'));
+      }
+      const available = pane?.has_session === true;
+      document.getElementById('sessionModes').hidden = !available;
+      document.getElementById('historyBtn').style.display = available ? '' : 'none';
+    }
+    if (relayConnection === 'syncing') setStatus('connected');
     render();
     openPendingPane();
+    if (reconnectingPane && activePane === reconnectingPane && pane) mirrorTick();
   }
   else if (msg.type === 'agent_update') {
     const update = msg.agent;
@@ -147,34 +162,11 @@ function handleMessage(msg) {
     render();
     if (msg.pane_id===activePane) openTerminal(activePane);
   } else if (msg.type === 'pane_content' && msg.pane_id === activePane) {
-    if (msg.process && msg.process.name) {
-      paneProcess[msg.pane_id] = msg.process;
-      const shell = shellPane(msg.pane_id);
-      if (shell) {
-        document.getElementById('termTitle').textContent =
-          `${shell.label||shell.project||shell.pane_id} · ${msg.process.name}`;
-      }
-    }
-    const el = document.getElementById('termContent');
-    // A read that was already in flight when the drag started, or a manual refresh: the tick's own
-    // guard catches neither, and the line the reader is selecting inside can still be the line
-    // mirrorPatch has to rewrite.
-    if (selectionInside(el)) return;
-    const prevHeight = el.scrollHeight;
-    const prevScroll = el.scrollTop;
-    // Nothing moved, so nothing here may move either -- not the DOM, and not the scroll, which the
-    // fix-up below would otherwise yank to the bottom every 3s.
-    if (!mirrorPatch(el, msg.content || '(empty)')) return;
-    if (userScrolledUp) {
-      // Keep scroll position relative to bottom (content may have grown at top)
-      const growth = el.scrollHeight - prevHeight;
-      el.scrollTop = prevScroll + growth;
-    } else {
-      el.scrollTop = el.scrollHeight;
-    }
+    receivePaneRead(msg);
   } else if (msg.type === 'pane_layout') {
     receiveTabMap(msg);
   } else if (msg.type === 'history' && msg.pane_id === activePane) {
+    if (relayConnection === 'syncing') return;
     receiveHistory(msg);
   }
 }
@@ -224,7 +216,7 @@ function tabRows(workspaceKey) {
         // POSITION in its space while the number is a separate counter. Comparing the two called
         // that a rename and rendered a heading reading `2` beside one reading `Tab 1`. And the
         // position is the right thing to show: it is what the desk shows.
-        name: /^\d+$/.test((t.label || '').trim()) || !t.label ? `Tab ${t.label || t.number}` : t.label,
+        name: /^\d+$/.test((t.label || '').trim()) || !t.label ? tr('Tab {number}', {number: t.label || t.number}) : t.label,
         number: t.number || 0, focused: !!t.focused, paneCount: t.pane_count || 0,
       }))
       .sort((a, b) => a.number - b.number);
@@ -233,7 +225,7 @@ function tabRows(workspaceKey) {
   agents.filter(a => agentWorkspaceKey(a) === workspaceKey).forEach((a) => {
     if (!a.tab_id || seen.has(agentTabKey(a))) return;
     seen.set(agentTabKey(a), {key: agentTabKey(a), id: a.tab_id, host: a.host || 'local',
-                              name: a.label || `Tab ${seen.size + 1}`, number: seen.size + 1,
+                              name: a.label || tr('Tab {number}', {number: seen.size + 1}), number: seen.size + 1,
                               focused: false, paneCount: 0});
   });
   return [...seen.values()];

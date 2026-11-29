@@ -87,21 +87,21 @@ class WebRespondTests(unittest.TestCase):
         self.assertEqual(self.sent(), [
             {"type": "respond", "pane_id": "wE:pB", "prompt_id": "p-1", "text": "yes, single permission"}])
 
-    def test_typed_text_the_relay_refuses_is_typed_into_the_pane_instead(self):
+    def test_refused_typed_text_stays_a_draft_and_is_not_replayed_as_raw_keys(self):
         self.type_and_send("explain first")
-        self.assertEqual(self.sent(), [
-            {"type": "respond", "pane_id": "wE:pB", "prompt_id": "p-1", "text": "explain first"}])
-        self.page.evaluate("m => handleMessage(m)", {"type": "error", "message": REFUSED})
-        # send_text and nothing after it: Enter on a multi-select toggles a row, not submits.
-        self.assertEqual(self.sent()[1:], [
-            {"type": "send_text", "pane_id": "wE:pB", "text": "explain first"}])
+        first, = self.sent()
+        self.assertEqual((first["type"], first["prompt_id"], first["text"]),
+                         ("respond", "p-1", "explain first"))
+        self.page.evaluate("m => handleMessage(m)", {
+            "type": "error", "message": REFUSED, "request_id": first["request_id"],
+        })
+        self.assertEqual(self.sent(), [first])
+        self.assertEqual(self.page.input_value("#termInput"), "explain first")
 
-    def test_a_refusal_with_nothing_pending_types_nothing(self):
-        """A button press after typed text, or any other error, must not replay stale text."""
-        self.type_and_send("explain first")
+    def test_an_uncorrelated_error_does_not_replay_another_reply(self):
         self.page.eval_on_selector("#quickActions button", "b => b.click()")
         self.page.evaluate("m => handleMessage(m)", {"type": "error", "message": REFUSED})
-        self.assertEqual([m["type"] for m in self.sent()], ["respond", "respond"])
+        self.assertEqual([m["type"] for m in self.sent()], ["respond"])
 
 
 if __name__ == "__main__":

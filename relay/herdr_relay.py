@@ -314,6 +314,8 @@ known_panes = set()
 # match and no `agent focus` to call.
 shell_pane_map = {}
 agent_cache = {}
+# Browser reply targets are host-scoped. The bare-id maps above remain for native clients.
+reply_panes = {}
 # The tab/workspace hierarchy as herdr reports it, refreshed on its own slower cadence (see
 # SPACES_POLL_INTERVAL) and immediately after anything that changes it. `(host, id) -> remote`,
 # because ids are only unique within one herdr: every host numbers its own workspaces w1, w2, ...
@@ -799,7 +801,7 @@ def activity_note_active(host, pane_id):
     _activity_mark_dirty()
 
 
-def activity_note_seen(pane_id):
+def activity_note_seen(pane_id, *, host=None):
     """A client opened or drove this pane. Clears its unread state by construction.
 
     Unknown panes are ignored rather than seeded: a client naming a pane the relay has never listed
@@ -807,7 +809,7 @@ def activity_note_seen(pane_id):
     """
     if not pane_id or pane_id not in known_panes:
         return
-    key = (pane_host(pane_id), pane_id)
+    key = (host or pane_host(pane_id), pane_id)
     held = pane_activity.get(key)
     now = time.time()
     pane_activity[key] = {"active_at": held["active_at"] if held else now, "seen_at": now}
@@ -1209,16 +1211,16 @@ def run_herdr_result(*args, remote=None, **kwargs):
     return _invoke_herdr(*args, remote=remote, **kwargs)
 
 
-def run_herdr(*args, remote=None):
+def run_herdr(*args, remote=None, **routing):
     try:
-        return _invoke_herdr(*args, remote=remote).stdout.strip()
+        return _invoke_herdr(*args, remote=remote, **routing).stdout.strip()
     except Exception:
         return ""
 
 
-def _mutate_herdr(*args, remote=None):
+def _mutate_herdr(*args, remote=None, **routing):
     try:
-        return run_herdr_result(*args, remote=remote).returncode == 0
+        return run_herdr_result(*args, remote=remote, **routing).returncode == 0
     except Exception:
         return False
 
@@ -1635,28 +1637,36 @@ def get_sessions(remote=None):
     return sessions
 
 
-def update_pane_maps(agents, shells=()):
-    """Register what the poll just saw, and forget what it didn't.
-
-    `shells` defaults to empty so a caller that only has agents cannot accidentally evict every
-    shell pane through the stale sweep below -- passing nothing means "no opinion", not "there
-    are none". Callers that list both pass both.
-    """
-    current_pane_ids = {agent["pane_id"] for agent in agents}
-    if shells:
-        current_pane_ids |= {pane["pane_id"] for pane in shells}
+def update_pane_maps(agents, shells=None):
+    """Register the current snapshot. An omitted shell list leaves shell records alone."""
+    current_agent_ids = {agent["pane_id"] for agent in agents}
+    current_shell_ids = set(shell_pane_map) if shells is None else {
+        pane["pane_id"] for pane in shells
+    }
+    current_pane_ids = current_agent_ids | current_shell_ids
+    if shells is None:
+        for key, (kind, _) in list(reply_panes.items()):
+            if kind == "agent":
+                del reply_panes[key]
     else:
-        # No shell list means the caller has no opinion about shell panes, not that there are
-        # none -- keep the ones already known instead of sweeping every one of them as stale.
-        current_pane_ids |= set(shell_pane_map)
+        reply_panes.clear()
+    for agent in agents:
+        reply_panes[(agent.get("host", "local"), agent["pane_id"])] = ("agent", agent)
+    if shells is not None:
+        for pane in shells:
+            reply_panes[(pane.get("host", "local"), pane["pane_id"])] = ("shell", pane)
+        for pane_id in shell_pane_map.keys() - current_shell_ids:
+            shell_pane_map.pop(pane_id)
     for agent in agents:
         pane_id = agent["pane_id"]
         pane_remote_map[pane_id] = agent.get("remote")
         known_panes.add(pane_id)
         agent_cache[pane_id] = agent
         activity_ensure(agent.get("host", "local"), pane_id)
-    for pane in shells:
+    for pane in shells or ():
         pane_id = pane["pane_id"]
+        if pane_id not in current_agent_ids:
+            agent_cache.pop(pane_id, None)
         pane_remote_map[pane_id] = pane.get("remote")
         known_panes.add(pane_id)
         shell_pane_map[pane_id] = pane
@@ -1680,7 +1690,8 @@ def update_pane_maps(agents, shells=()):
             shell_pane_map.pop(pane_id, None)
     # Last, so the records carry whatever this call just seeded or bumped.
     stamp_activity(agents)
-    stamp_activity(shells)
+    if shells is not None:
+        stamp_activity(shells)
 
 
 POLL_GENERATION = 0
@@ -1706,6 +1717,8 @@ def reset_pane_state():
     known_panes.clear()
     agent_cache.clear()
     pane_remote_map.clear()
+    shell_pane_map.clear()
+    reply_panes.clear()
     last_statuses.clear()
     last_blocked_prompts.clear()
     _session_list_cache.clear()
@@ -2001,11 +2014,14 @@ READ_SOURCES = {"visible", "recent", "recent-unwrapped", "detection"}
 MAX_READ_LINES = 1000
 
 
-def read_pane(pane_id, remote=None):
+def read_pane(pane_id, remote=None, **routing):
     if backends.backend_of(pane_id):
         raw = backends.read_pane_output(pane_id, lines=100, read_format="text")
     else:
-        raw = run_herdr("pane", "read", pane_id, "--lines", "100", "--source", PROMPT_READ_SOURCE, remote=remote)
+        raw = run_herdr(
+            "pane", "read", pane_id, "--lines", "100", "--source", PROMPT_READ_SOURCE,
+            remote=remote, **routing,
+        )
     lines = [l for l in raw.splitlines() if l.strip() and not CHROME_RE.search(l)]
     display_lines = lines[-50:]
     question = detect_question("\n".join(lines))
@@ -2332,7 +2348,7 @@ def free_text_value(text):
     return "" if row["label"].casefold() in QUESTION_FREE_TEXT_LABELS else row["label"]
 
 
-def focus_menu_row(pane_id, content, number, remote=None):
+def focus_menu_row(pane_id, content, number, remote=None, **routing):
     """Walk the menu cursor onto one row, which is what OPENS that row if it is the input.
 
     Pressing a row's digit ticks its box and nothing else: measured, tapping "Type something"
@@ -2348,7 +2364,8 @@ def focus_menu_row(pane_id, content, number, remote=None):
         return True
     direction = "Down" if number > current else "Up"
     return _mutate_herdr(
-        "pane", "send-keys", pane_id, *([direction] * abs(number - current)), remote=remote
+        "pane", "send-keys", pane_id, *([direction] * abs(number - current)),
+        remote=remote, **routing,
     )
 
 
@@ -2826,7 +2843,7 @@ def submit_multi_question(pane_id, remote=None):
     return False
 
 
-def deliver_checkbox_free_text(pane_id, text, remote=None):
+def deliver_checkbox_free_text(pane_id, text, remote=None, *, content=None, **routing):
     """Type an answer into a checkbox menu's free-text row, focusing it first if need be.
 
     Text only lands in that row while the cursor is ON it (focus_menu_row says why), so a client
@@ -2834,16 +2851,17 @@ def deliver_checkbox_free_text(pane_id, text, remote=None):
     Focusing here rather than making the client orchestrate it means "type your answer and press
     Send" works from any state the menu happens to be in.
     """
-    content = question_screen(pane_id, remote=remote)
+    if content is None:
+        content = question_screen(pane_id, remote=remote)
     row = free_text_row(content)
     if row is None:
         return False
     if not row["cursor"]:
         if not row["checked"] and not _mutate_herdr(
-            "pane", "send-keys", pane_id, str(row["number"]), remote=remote
+            "pane", "send-keys", pane_id, str(row["number"]), remote=remote, **routing
         ):
             return False
-        if not focus_menu_row(pane_id, content, row["number"], remote=remote):
+        if not focus_menu_row(pane_id, content, row["number"], remote=remote, **routing):
             return False
         time.sleep(0.2)
     # Replace what is there, do not add to it. `pane send-text` appends, so a second Send
@@ -2853,16 +2871,16 @@ def deliver_checkbox_free_text(pane_id, text, remote=None):
     # is emptied first and Send means "this is my answer" rather than "append this".
     current = free_text_value(content)
     if current and not _mutate_herdr(
-        "pane", "send-keys", pane_id, *(["Backspace"] * len(current)), remote=remote
+        "pane", "send-keys", pane_id, *(["Backspace"] * len(current)), remote=remote, **routing
     ):
         return False
     # No trailing Enter. Enter on this row TOGGLES its checkbox: measured, the answer went in as
     # `❯ 5. [✔] Type something` -> type -> Enter -> `❯ 5. [ ] and dark mode please`, which is the
     # text present and the option unselected. The text stays in the row until Submit takes it.
-    return _mutate_herdr("pane", "send-text", pane_id, text, remote=remote)
+    return _mutate_herdr("pane", "send-text", pane_id, text, remote=remote, **routing)
 
 
-def respond_to_question(pane_id, text, question, remote=None):
+def question_response_index(text, question):
     options = question["options"]
     target_index = next(
         (index for index, option in enumerate(options) if option["label"].casefold() == text.casefold()),
@@ -2874,19 +2892,24 @@ def respond_to_question(pane_id, text, question, remote=None):
             (index for index, option in enumerate(options) if option["label"] == QUESTION_OTHER),
             None,
         )
+    return target_index, custom_response
+
+
+def respond_to_question(pane_id, text, question, remote=None, **routing):
+    target_index, custom_response = question_response_index(text, question)
     if target_index is None:
         return False
 
     selected_index = question["selected_index"]
     direction = "Down" if target_index >= selected_index else "Up"
     keys = [direction] * abs(target_index - selected_index) + ["Enter"]
-    if not _mutate_herdr("pane", "send-keys", pane_id, *keys, remote=remote):
+    if not _mutate_herdr("pane", "send-keys", pane_id, *keys, remote=remote, **routing):
         return False
     if not custom_response:
         return True
     deadline = time.monotonic() + 1.5
     while time.monotonic() < deadline:
-        editor_content = read_pane(pane_id, remote=remote)
+        editor_content = read_pane(pane_id, remote=remote, **routing)
         if "Enter your response:" in editor_content or (
             "Custom answer:" in editor_content and "submit" in editor_content.lower()
         ):
@@ -2894,8 +2917,13 @@ def respond_to_question(pane_id, text, question, remote=None):
         time.sleep(0.05)
     else:
         return False
-    return _mutate_herdr("pane", "send-text", pane_id, text, remote=remote) and _mutate_herdr(
-        "pane", "send-keys", pane_id, "Enter", remote=remote
+    return submit_reply_text(pane_id, text, remote=remote, **routing)
+
+
+def submit_reply_text(pane_id, text, **routing):
+    """Enter is only attempted after a successful write, on the same captured route."""
+    return _mutate_herdr("pane", "send-text", pane_id, text, **routing) and _mutate_herdr(
+        "pane", "send-keys", pane_id, "Enter", **routing
     )
 
 
@@ -2943,8 +2971,14 @@ async def rebroadcast_blocked(pane_id, remote=None):
 
 
 async def send_current_snapshot(ws):
-    await ws.send(json.dumps(await asyncio.to_thread(sessions_message)))
+    generation = POLL_GENERATION
+    sessions = await asyncio.to_thread(sessions_message)
+    if generation != POLL_GENERATION:
+        return
+    await ws.send(json.dumps(sessions))
     agents, shells = await asyncio.to_thread(get_all_panes)
+    if generation != POLL_GENERATION:
+        return  # a newer session snapshot is already being broadcast by session_switch
     # A pane the poll has already found to be sitting on a question (see probe_idle_questions)
     # is promoted here too, from the flag rather than by reading again. Without this a client
     # gets the raw herdr status on connect -- `done` for the very pane that is waiting on it --
@@ -2956,6 +2990,8 @@ async def send_current_snapshot(ws):
     # Force the hierarchy read: a client that just connected has no chip strip at all, and
     # waiting out the slow cadence would show it agents filed under ids for a few seconds.
     spaces = await asyncio.to_thread(refresh_spaces, force=True)
+    if generation != POLL_GENERATION:
+        return
     await ws.send(json.dumps(
         {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells,
          **upload_advert()}))
@@ -3040,12 +3076,16 @@ async def _poll_once():
         # Before update_pane_maps and before the snapshot, so the activity ledger, the clients and
         # the blocked branch below all see one status for the pane rather than three.
         probed = await asyncio.to_thread(probe_idle_questions, agents)
+        if gen != POLL_GENERATION:
+            return
         for a in agents:
             if (a.get("host", "local"), a["pane_id"]) in probed:
                 a["status"] = "blocked"
         update_pane_maps(agents, shells)
         # Always broadcast (even empty list) so clients stay in sync
         spaces = await asyncio.to_thread(refresh_spaces)
+        if gen != POLL_GENERATION:
+            return
         await broadcast(
             {"type": "agents", "agents": agents, "spaces": spaces, "panes": shells,
              **upload_advert()})
@@ -3151,6 +3191,8 @@ async def event_push():
 
         if pane_id and event.get("type") == "agent_event":
             agents, shells = await asyncio.to_thread(get_all_panes)
+            if gen != POLL_GENERATION:
+                continue
             if status == "blocked" and not any(
                 agent["pane_id"] == pane_id for agent in agents
             ):
@@ -3168,6 +3210,9 @@ async def event_push():
             if gen != POLL_GENERATION:
                 continue        # a switch landed; this event is stale
             agent_cache[pane_id] = {**agent_cache.get(pane_id, {}), **agent_data}
+            record = reply_panes.get((host, pane_id))
+            if record and record[0] == "agent":
+                reply_panes[(host, pane_id)] = ("agent", {**record[1], "status": status})
             if status != "blocked":
                 await broadcast(update)
 
@@ -3701,6 +3746,223 @@ async def cancel_upload(slot, msg):
         await drop_upload(slot)
 
 
+REPLY_TARGET_FIELDS = {"host", "session", "pane_kind", "chat_target"}
+REPLY_TARGET_CHANGED = "pane target changed; reopen its actions"
+REPLY_AGENT_BLOCKED = "agent is blocked; answer the current question instead"
+
+
+def reply_target(msg, pane_id):
+    """Resolve a browser's assertion against the last published pane records."""
+    host, expected = msg.get("host"), msg.get("pane_kind")
+    if not isinstance(host, str) or not host or expected not in ("agent", "shell"):
+        return None
+    target = reply_panes.get((host, pane_id))
+    if target is None or target[0] != expected:
+        return None
+    if msg["type"] == "agent_prompt" and expected != "agent":
+        return None
+    pane = target[1]
+    remote = pane.get("remote")
+    if backends.backend_of(pane_id):
+        session = None  # The TUI session switch does not select hc or Rex panes.
+        if pane.get("chat_target") != msg.get("chat_target"):
+            return None
+    else:
+        if host != (remote or "local"):
+            return None
+        session = active_session_for(remote)
+    if "session" in msg and msg["session"] != session:
+        return None
+    return remote, session, expected, pane
+
+
+def prompt_delivery(pane_id, text, **routing):
+    """`agent prompt` submits text and Enter as one command, not an agent-read receipt."""
+    try:
+        result = run_herdr_result("agent", "prompt", pane_id, text, **routing)
+    except FileNotFoundError:
+        return backends.Delivery.UNAVAILABLE
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return backends.Delivery.UNCONFIRMED
+    if result.returncode == 0:
+        return backends.Delivery.DELIVERED
+    # Newer CLIs write this structured refusal to stderr; older versions used stdout.
+    for raw in (result.stderr, result.stdout):
+        try:
+            body = json.loads(raw or "")
+        except (ValueError, TypeError):
+            continue
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict) and error.get("code") == "agent_blocked":
+            return backends.Delivery.BLOCKED
+    return backends.Delivery.UNCONFIRMED
+
+
+async def handle_pane_reply(msg, ip, device):
+    command, pane_id = msg["type"], msg.get("pane_id")
+    targeted = not REPLY_TARGET_FIELDS.isdisjoint(msg)
+    request_id = msg.get("request_id")
+    correlation = {"request_id": request_id} if request_id or (targeted and "request_id" in msg) else {}
+
+    def error(message, **fields):
+        scope = {"scope": command, "pane_id": pane_id} if targeted or command == "respond" else {}
+        return {"type": "error", "message": message, **scope, **correlation, **fields}
+
+    def result(ok):
+        response = {"type": "command_result", "command": command, "ok": ok, **correlation}
+        if targeted:
+            # A legacy relay can echo the ID with a false success. A targeted client needs
+            # positive evidence of this delivery contract before it clears its draft.
+            response["delivery"] = "written" if ok else "unconfirmed"
+        return response
+
+    def delivery_reply(delivery):
+        if not targeted:
+            return result(delivery is backends.Delivery.DELIVERED)
+        if delivery is backends.Delivery.BLOCKED:
+            return error(REPLY_AGENT_BLOCKED)
+        if delivery is backends.Delivery.UNAVAILABLE:
+            return error("pane target is unavailable; reopen its actions")
+        if command == "respond" and delivery is not backends.Delivery.DELIVERED:
+            return error("response delivery failed", delivery="unconfirmed")
+        return result(delivery is backends.Delivery.DELIVERED)
+
+    if not isinstance(pane_id, str) or pane_id not in known_panes:
+        return error("unknown pane_id")
+    text = msg.get("text", "")
+    if isinstance(text, str) and command == "respond":
+        text = text.strip()
+    if not isinstance(text, str) or not text or "\0" in text or len(text) > (
+        1000 if command == "respond" else 10000
+    ):
+        return error("response empty or too long" if command == "respond" else "text empty or too long")
+
+    backend = backends.backend_of(pane_id)
+    routing = {"remote": pane_remote_map.get(pane_id)}
+    kind = "shell" if pane_id in shell_pane_map else "agent"
+    pane = {}
+    generation = POLL_GENERATION
+    if targeted:
+        target = reply_target(msg, pane_id)
+        if not target:
+            return error(REPLY_TARGET_CHANGED)
+        remote, session, kind, pane = target
+        routing = {"remote": remote, **({"session": session} if not backend else {})}
+        activity_note_seen(pane_id, host=msg["host"])
+
+    if command == "agent_prompt":
+        if targeted and pane.get("status") == "blocked":
+            return error(REPLY_AGENT_BLOCKED)
+        log.info("Agent prompt from %s (%s): pane=%s text=%r", ip, device, pane_id, text[:100])
+        audit("agent_prompt", ip, device, pane_id, f"text={text[:100]!r}")
+        if not backend:
+            return delivery_reply(await asyncio.to_thread(prompt_delivery, pane_id, text, **routing))
+        if targeted:
+            return delivery_reply(await asyncio.to_thread(
+                backends.send_text_result, pane_id, text, True, pane_kind=kind,
+                chat_target=pane.get("chat_target"),
+            ))
+        return result(await asyncio.to_thread(backends.send_text, pane_id, text, True))
+
+    if kind == "shell":
+        # Plain shell commands deliberately skip the question guard, but a browser reply with
+        # a prompt ID is never a shell command.
+        if targeted and msg.get("prompt_id") is not None:
+            return error("prompt changed; refresh and try again")
+        log.info("Shell command from %s (%s): pane=%s text=%r", ip, device, pane_id, text)
+        audit("respond_shell", ip, device, pane_id, f"text={text!r}")
+        if backend and targeted:
+            return delivery_reply(await asyncio.to_thread(
+                backends.send_text_result, pane_id, text, True, pane_kind=kind,
+                chat_target=pane.get("chat_target"),
+            ))
+        delivered = await (
+            asyncio.to_thread(backends.send_text, pane_id, text, True) if backend else
+            asyncio.to_thread(submit_reply_text, pane_id, text, **routing)
+        )
+        if targeted and not delivered:
+            return error("response delivery failed", delivery="unconfirmed")
+        return result(bool(delivered))
+
+    prompt_id = msg.get("prompt_id", "")
+    if targeted and (not prompt_id or pane.get("status") != "blocked"):
+        return error("prompt changed; refresh and try again")
+    content = await asyncio.to_thread(read_pane, pane_id, **routing)
+    if targeted:
+        # The screen read yielded to session switches and polls. Recheck the current record
+        # before acting on it, then carry the original session through every TUI write.
+        current = reply_target(msg, pane_id)
+        if (generation != POLL_GENERATION or current is None or current[:3] != target[:3]
+                or current[3].get("agent") != pane.get("agent")):
+            return error(REPLY_TARGET_CHANGED)
+        if current[3].get("status") != "blocked" or not content:
+            return error("prompt changed; refresh and try again")
+    if question_prompt_id(pane_id, content) != prompt_id:
+        log.warning("Response refused (stale prompt_id) from %s: pane=%s", ip, pane_id)
+        return error("prompt changed; refresh and try again")
+    is_omp = pane.get("agent") == "omp" if targeted else await asyncio.to_thread(
+        pane_is_omp, pane_id, **routing
+    )
+    question = detect_question(content) if is_omp else None
+    numbered = detect_numbered_options(content) if not question else []
+    menu_key = numbered_option_key(text, numbered)
+    editor = custom_editor_active(content)
+    if question:
+        route = "question"
+    elif menu_key and not editor:
+        route = "menu"
+    elif not menu_key and detect_checkbox_options(content) and free_text_row_number(content) is not None:
+        route = "checkbox-text"
+    elif editor or (text.lower() in SAFE_RESPONSES and (not targeted or not numbered)):
+        route = "text"
+    else:
+        route = "refused"
+    log.info("Response from %s (%s): pane=%s text=%r route=%s", ip, device, pane_id,
+             text, f"menu:{menu_key}" if route == "menu" else route)
+    audit("respond", ip, device, pane_id, f"text={text!r}")
+    if route == "refused":
+        return error("free-text response requires a detected question")
+    if targeted and backend and route in ("question", "checkbox-text"):
+        return error("this question requires direct interaction with the pane")
+    if route == "question":
+        if targeted and question_response_index(text, question)[0] is None:
+            return error("response does not match an option on the current question")
+        delivered = await asyncio.to_thread(respond_to_question, pane_id, text, question, **routing)
+    elif route == "menu":
+        # Pasting a numbered answer followed by Enter could select the highlighted default.
+        if backend and targeted:
+            return delivery_reply(await asyncio.to_thread(
+                backends.send_keys_result, pane_id, [menu_key], pane_kind=kind,
+                chat_target=pane.get("chat_target"),
+            ))
+        if backend:
+            delivered = await asyncio.to_thread(backends.send_keys, pane_id, [menu_key])
+        else:
+            delivered = await asyncio.to_thread(
+                _mutate_herdr, "pane", "send-keys", pane_id, menu_key, **routing
+            )
+    elif route == "checkbox-text":
+        screen = {"content": content} if targeted else {}
+        delivered = await asyncio.to_thread(
+            deliver_checkbox_free_text, pane_id, text, **routing, **screen
+        )
+    elif backend and targeted:
+        # Only a validated explicit reply may bypass hc's blocked-send guard.
+        return delivery_reply(await asyncio.to_thread(
+            backends.send_text_result, pane_id, text, True, force=True, pane_kind=kind,
+            chat_target=pane.get("chat_target"),
+        ))
+    elif backend:
+        delivered = await asyncio.to_thread(backends.send_text, pane_id, text, True, True)
+    else:
+        delivered = await asyncio.to_thread(submit_reply_text, pane_id, text, **routing)
+    if not delivered:
+        log.warning("Response delivery failed from %s: pane=%s", ip, pane_id)
+        return error("response delivery failed", **({"delivery": "unconfirmed"} if targeted else {}))
+    return result(True)
+
+
+
 async def handle_client(ws):
     remote_addr = ws.remote_address
     ip = remote_addr[0] if remote_addr else "unknown"
@@ -3745,7 +4007,11 @@ async def handle_client(ws):
             # One place, ahead of every handler, so a new one cannot forget to clear a pane's unread
             # state (see SEEN_ON). Ahead of validation too: a client that named a known pane did
             # look at it, whatever the rest of the message turns out to be.
-            if msg_type in SEEN_ON and not (msg_type == "send_keys" and "host" in msg):
+            targeted_input = (
+                (msg_type == "send_keys" and "host" in msg)
+                or (msg_type in ("respond", "agent_prompt") and not REPLY_TARGET_FIELDS.isdisjoint(msg))
+            )
+            if msg_type in SEEN_ON and not targeted_input:
                 activity_note_seen(msg.get("pane_id", ""))
             if msg_type == "question_toggle":
                 pane_id = msg["pane_id"]
@@ -3796,141 +4062,8 @@ async def handle_client(ws):
                 if not await asyncio.to_thread(submit_multi_question, pane_id, remote=remote):
                     await ws.send(submit_error("question submission failed"))
                     await rebroadcast_blocked(pane_id, remote=remote)
-            elif msg_type == "respond":
-                pane_id = msg["pane_id"]
-                request_id = msg.get("request_id")
-
-                def command_error(message):
-                    # scope + pane_id let a client put the reader's text back in the box it
-                    # cleared, instead of a refusal being a sound and nothing else.
-                    response = {"type": "error", "message": message, "scope": "respond",
-                                "pane_id": pane_id}
-                    if request_id:
-                        response["request_id"] = request_id
-                    return response
-
-                if pane_id not in known_panes:
-                    await ws.send(json.dumps(command_error("unknown pane_id")))
-                    continue
-                text = msg.get("text", "").strip()
-                if not text or len(text) > 1000:
-                    await ws.send(json.dumps(command_error("response empty or too long")))
-                    continue
-                remote = pane_remote_map.get(pane_id)
-                if pane_id in shell_pane_map:
-                    # A shell pane has no question to detect, no approval options to match and no
-                    # harness to refuse a bad answer: the text IS a command and Enter runs it.
-                    # That is what HERDR_SHELL_PANES buys and why it is off by default. The
-                    # question guard below would refuse every one of these, so it is skipped
-                    # rather than tricked -- and the audit line says which kind of pane it was.
-                    log.info("Shell command from %s (%s): pane=%s text=%r", ip, device, pane_id, text)
-                    audit("respond_shell", ip, device, pane_id, f"text={text!r}")
-                    if backends.backend_of(pane_id):
-                        delivered = await asyncio.to_thread(
-                            backends.send_text, pane_id, text, True
-                        )
-                    else:
-                        delivered = await asyncio.to_thread(
-                            _mutate_herdr, "pane", "send-text", pane_id, text, remote=remote
-                        ) and await asyncio.to_thread(
-                            _mutate_herdr, "pane", "send-keys", pane_id, "Enter", remote=remote
-                        )
-                    await ws.send(json.dumps(
-                        {"type": "command_result", "command": "respond", "ok": bool(delivered),
-                         **({"request_id": request_id} if request_id else {})}))
-                    continue
-                content = await asyncio.to_thread(read_pane, pane_id, remote=remote)
-                if question_prompt_id(pane_id, content) != msg.get("prompt_id", ""):
-                    log.warning("Response refused (stale prompt_id) from %s: pane=%s text=%r",
-                                ip, pane_id, text)
-                    await ws.send(json.dumps(command_error("prompt changed; refresh and try again")))
-                    continue
-                question = (
-                    detect_question(content)
-                    if await asyncio.to_thread(pane_is_omp, pane_id, remote=remote)
-                    else None
-                )
-                menu_key = None if question else numbered_option_key(
-                    text, detect_numbered_options(content)
-                )
-                # Typing into a checkbox menu is always the free-text row; see
-                # deliver_checkbox_free_text. Checked after the numbered menu so a plain "1" on an
-                # ordinary approval still goes out as a key press.
-                checkbox_text = (
-                    not question
-                    and not menu_key
-                    and bool(detect_checkbox_options(content))
-                    and free_text_row_number(content) is not None
-                )
-                # Decided ONCE. The log line and the dispatch below used to evaluate this same
-                # chain separately, so a change to one of them silently made the other lie about
-                # where a reader's text had gone -- and it cost two extra screen scans.
-                if question:
-                    route = "question"
-                elif menu_key and not custom_editor_active(content):
-                    route = "menu"
-                elif checkbox_text:
-                    route = "checkbox-text"
-                elif custom_editor_active(content) or text.lower() in SAFE_RESPONSES:
-                    route = "text"
-                else:
-                    route = "refused"
-                log.info("Response from %s (%s): pane=%s text=%r route=%s", ip, device, pane_id,
-                         text, f"menu:{menu_key}" if route == "menu" else route)
-                audit("respond", ip, device, pane_id, f"text={text!r}")
-                if route == "question":
-                    delivered = await asyncio.to_thread(
-                        respond_to_question, pane_id, text, question, remote=remote
-                    )
-                elif route == "menu":
-                    # A numbered menu takes a real key press. Pasting "1" (or "no") through the
-                    # send-text branch below would not select anything -- the trailing Enter
-                    # lands on whichever option is highlighted, which is "Yes".
-                    if backends.backend_of(pane_id):
-                        delivered = await asyncio.to_thread(
-                            backends.send_keys, pane_id, [menu_key]
-                        )
-                    else:
-                        delivered = await asyncio.to_thread(
-                            _mutate_herdr, "pane", "send-keys", pane_id, menu_key, remote=remote
-                        )
-                elif route == "checkbox-text":
-                    delivered = await asyncio.to_thread(
-                        deliver_checkbox_free_text, pane_id, text, remote=remote
-                    )
-                elif route == "text":
-                    if backends.backend_of(pane_id):
-                        delivered = await asyncio.to_thread(
-                            backends.send_text, pane_id, text, True, True
-                        )
-                    else:
-                        delivered = await asyncio.to_thread(
-                            _mutate_herdr, "pane", "send-text", pane_id, text, remote=remote
-                        ) and await asyncio.to_thread(
-                            _mutate_herdr, "pane", "send-keys", pane_id, "Enter", remote=remote
-                        )
-                else:
-                    # The one branch that silently drops a reader's typed text. Saying so out
-                    # loud is the difference between "the relay refused this" and "my message
-                    # vanished": the client shows a toast the reader has usually scrolled past.
-                    log.warning(
-                        "Response refused (no question detected) from %s: pane=%s text=%r "
-                        "numbered=%d editor=%s",
-                        ip, pane_id, text, len(detect_numbered_options(content)),
-                        custom_editor_active(content),
-                    )
-                    await ws.send(json.dumps({
-                        **command_error("free-text response requires a detected question"),
-                    }))
-                    continue
-                if not delivered:
-                    log.warning("Response delivery failed from %s: pane=%s text=%r", ip, pane_id, text)
-                    await ws.send(json.dumps(command_error("response delivery failed")))
-                    continue
-                response = {"type": "command_result", "command": "respond", "ok": True}
-                if request_id:
-                    response["request_id"] = request_id
-                await ws.send(json.dumps(response))
+            elif msg_type in ("respond", "agent_prompt"):
+                await ws.send(json.dumps(await handle_pane_reply(msg, ip, device)))
             elif msg_type == "session_switch":
                 request_id = msg.get("request_id")
                 # The allowlist read is one `herdr session list` per call -- an ssh round trip
@@ -4011,7 +4144,7 @@ async def handle_client(ws):
                 remote = pane_remote_map.get(pane_id)
                 if backends.backend_of(pane_id):
                     content = await asyncio.to_thread(
-                        backends.read_pane_output, pane_id, lines, read_format
+                        backends.read_pane_output, pane_id, lines, read_format, source=read_source
                     )
                 else:
                     content = await asyncio.to_thread(
@@ -4019,7 +4152,21 @@ async def handle_client(ws):
                         "pane", "read", pane_id, "--lines", str(lines), "--source", read_source,
                         "--format", read_format, remote=remote
                     )
-                reply = {"type": "pane_content", "pane_id": pane_id, "content": content}
+                reply = {"type": "pane_content", "pane_id": pane_id}
+                read_id = msg.get("read_id")
+                if type(read_id) is int and 0 < read_id < 2**53:
+                    reply["read_id"] = read_id
+                    # An empty capture can also mean a CLI failure. Never confirm
+                    # a cached screen against an ambiguous empty response.
+                    if content:
+                        revision = hashlib.blake2s(
+                            content.encode("utf-8", errors="surrogatepass"), digest_size=16,
+                        ).hexdigest()
+                        reply["revision"] = revision
+                        if msg.get("if_revision") == revision:
+                            reply["not_modified"] = True
+                if "not_modified" not in reply:
+                    reply["content"] = content
                 if msg.get("process"):
                     # One extra CLI call, so it is asked for rather than always sent: a client
                     # wants it when it OPENS a pane, not on every mirror refresh.
@@ -4029,8 +4176,10 @@ async def handle_client(ws):
                 await ws.send(json.dumps(reply))
             elif msg_type == "get_history":
                 pane_id = msg["pane_id"]
+                request_id = msg.get("request_id")
+                correlated = {"request_id": request_id} if type(request_id) is int else {}
                 if pane_id not in known_panes:
-                    await ws.send(json.dumps({"type": "error", "message": "unknown pane_id"}))
+                    await ws.send(json.dumps({"type": "error", "message": "unknown pane_id", **correlated}))
                     continue
                 # History comes from the agent's own transcript, not from the terminal: an agent
                 # TUI runs on the alternate screen, so herdr kept no scrollback for it, and the
@@ -4044,23 +4193,25 @@ async def handle_client(ws):
                 try:
                     limit = int(msg.get("limit", transcript.DEFAULT_LIMIT))
                 except (TypeError, ValueError):
-                    await ws.send(json.dumps({"type": "error", "message": "invalid history limit"}))
+                    await ws.send(json.dumps({"type": "error", "message": "invalid history limit", **correlated}))
                     continue
                 before = msg.get("before")
                 if before is not None and not isinstance(before, str):
-                    await ws.send(json.dumps({"type": "error", "message": "invalid history cursor"}))
+                    await ws.send(json.dumps({"type": "error", "message": "invalid history cursor", **correlated}))
                     continue
                 remote = pane_remote_map.get(pane_id)
                 pane = agent_cache.get(pane_id) or {}
-                # Off the event loop: a cold read of the biggest transcript on this machine (33MB)
-                # measured 0.29s, and a remote one is an SSH round trip. Neighbouring handlers
-                # block the loop on their subprocess; this one is too slow to join them.
-                session_ref = pane_session_map.get(pane_id) or (
-                    backends.get_pane_session(pane_id) if backends.backend_of(pane_id) else None
-                )
+                extra = backends.backend_of(pane_id)
+                meta = (backends.get_pane_meta(pane_id) or {}) if extra else {}
+                target = meta.get("chat_target")
+                reply = {"type": "history", "pane_id": pane_id, **correlated}
+                if extra and correlated and msg.get("chat_target") != target:
+                    await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
+                    continue
+                # Off the event loop: local parsing and remote SSH reads must not hold up input.
                 body = await asyncio.to_thread(
                     transcript.history,
-                    session_ref,
+                    meta.get("session_ref") if extra else pane_session_map.get(pane_id),
                     remote=remote,
                     limit=limit,
                     before=before or None,
@@ -4070,7 +4221,20 @@ async def handle_client(ws):
                     remote_runner=transcript_ssh,
                     log=log,
                 )
-                await ws.send(json.dumps({"type": "history", "pane_id": pane_id, **body}))
+                if target and (pane_id not in known_panes
+                               or (backends.get_pane_meta(pane_id) or {}).get("chat_target") != target):
+                    await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
+                    continue
+                if correlated and not before and not body.get("unavailable"):
+                    # Compare the whole latest page, not just its last UUID: earlier turns and
+                    # tool results can be edited without appending to the transcript.
+                    revision = hashlib.blake2s(json.dumps(body, sort_keys=True).encode(),
+                                              digest_size=16).hexdigest()
+                    if msg.get("if_revision") == revision:
+                        await ws.send(json.dumps({**reply, "not_modified": True}))
+                        continue
+                    reply["revision"] = revision
+                await ws.send(json.dumps({**reply, **body}))
             elif msg_type == "send_keys":
                 pane_id = msg["pane_id"]
                 request_id = msg.get("request_id")
@@ -4208,35 +4372,6 @@ async def handle_client(ws):
                     await ws.send(text_error("text was not delivered"))
                     continue
                 await ws.send(text_reply({"type": "command_result", "command": "send_text", "ok": True}))
-            elif msg_type == "agent_prompt":
-                # Use 'herdr agent prompt' for proper submission (works with Codex, Claude, etc.)
-                request_id = msg.get("request_id")
-                pane_id = msg["pane_id"]
-                if pane_id not in known_panes:
-                    response = {"type": "error", "message": "unknown pane_id"}
-                    if request_id:
-                        response["request_id"] = request_id
-                    await ws.send(json.dumps(response))
-                    continue
-                text = msg.get("text", "")
-                if not text or len(text) > 10000:
-                    response = {"type": "error", "message": "text empty or too long"}
-                    if request_id:
-                        response["request_id"] = request_id
-                    await ws.send(json.dumps(response))
-                    continue
-                remote = pane_remote_map.get(pane_id)
-                log.info("Agent prompt from %s (%s): pane=%s text=%r", ip, device, pane_id, text[:100])
-                audit("agent_prompt", ip, device, pane_id, f"text={text[:100]!r}")
-                if backends.backend_of(pane_id):
-                    ok = await asyncio.to_thread(backends.send_text, pane_id, text, True)
-                else:
-                    await asyncio.to_thread(run_herdr, "agent", "prompt", pane_id, text, remote=remote)
-                    ok = True
-                response = {"type": "command_result", "command": "agent_prompt", "ok": bool(ok)}
-                if request_id:
-                    response["request_id"] = request_id
-                await ws.send(json.dumps(response))
             elif msg_type == "focus":
                 # Move herdr's own focus. Which id the client sent says what to focus, so there is
                 # no separate kind field: `agent focus` takes a pane, and herdr walks up to the

@@ -6,10 +6,6 @@ let ws = null, agents = [], activePane = null, refreshInterval = null, userScrol
 // QUESTION_ERROR_MS, then it ages out on its own -- no clearing to forget.
 let questionError = null;
 const QUESTION_ERROR_MS = 8000;
-// The text the input box last handed to the relay, as {pane_id, text}. The box is cleared on send,
-// so a refusal (a blocked pane whose menu the relay cannot read, a send herdr never delivered)
-// used to take the reader's words with it; the error handler puts them back from here.
-let lastSent = null;
 // The pane whose free-text row we have already pulled the keyboard up for. The dock is rebuilt
 // from every blocked broadcast, so focusing on each rebuild would re-open the keyboard under the
 // reader's thumb; focusing on the TRANSITION into typing gives them the one they asked for.
@@ -106,9 +102,7 @@ function openPanel(id) {
 function toggleSettings() {
   if (document.getElementById('settingsView').style.display === 'block') { closePanel(); return; }
   openPanel('settingsView');
-  document.getElementById('settingsStatus').innerHTML = ws && ws.readyState === 1
-    ? `<span style="color:var(--green)">● Connected</span> · ${agents.length} agents`
-    : `<span style="color:var(--red)">● Disconnected</span>`;
+  renderRelayStatus();
   renderSessions();
 }
 
@@ -129,12 +123,15 @@ function hidePanel() {
   // Restoring the agent list unconditionally used to leave it rendered under the still-active
   // session view; the session keeps polling while the panel is up, so it comes back current.
   document.getElementById('agentListView').style.display = toSession ? 'none' : '';
-  if (toSession) document.getElementById('terminalView').classList.add('active');
+  if (toSession) {
+    document.getElementById('terminalView').classList.add('active');
+    positionHistoryPanel();  // The app bar preference may have changed while the session was hidden.
+  }
 }
 
 function renderTimeline() {
   const el = document.getElementById('timelineList');
-  if (!timeline.length) { el.innerHTML = '<p style="color:var(--muted);text-align:center;padding:40px">No activity yet. Status changes appear here.</p>'; return; }
+  if (!timeline.length) { el.innerHTML = '<p style="color:var(--muted);text-align:center;padding:40px">' + tr('No activity yet. Status changes appear here.') + '</p>'; return; }
   el.innerHTML = timeline.map(e => {
     const t = e.time.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
     const color = e.status==='blocked'?'var(--red)':e.status==='working'?'var(--green)':'var(--muted)';
@@ -205,7 +202,7 @@ function renderSessions() {
   const sessions = getSessions();
   const el = document.getElementById('sessionList');
   if (!sessions.length) {
-    el.innerHTML = '<div style="font-size:0.75rem;color:var(--muted)">No saved sessions</div>';
+    el.innerHTML = '<div style="font-size:0.75rem;color:var(--muted)">' + tr('No saved sessions') + '</div>';
     return;
   }
   const currentUrl = localStorage.getItem('herdr_relay_url') || '';
@@ -226,15 +223,46 @@ function renderSessions() {
 // cycle. Hence: detach before closing, a per-socket guard, and one pending reconnect at a time.
 let reconnectTimer = null;
 let wsRelayUrl = null;  // the relay the socket belongs to, so a reconnect is told apart from a switch
+let relayConnection = '';
+let paneSyncPending = false;
+const paneCached = {terminal: false, chat: false};
+
+function paneContentMode() {
+  return document.getElementById('termHistory').style.display === 'none' ? 'terminal' : 'chat';
+}
+
+function resetPaneSync() {
+  paneCached.terminal = paneCached.chat = false;
+  waitForPaneSync();
+}
+
+function waitForPaneSync() {
+  paneSyncPending = Boolean(activePane);
+  renderSessionSync();
+}
+
+function notePaneSynced(mode) {
+  if (!activePane) return;
+  paneCached[mode] = true;
+  if (paneSyncPending && paneContentMode() === mode) {
+    paneSyncPending = false;
+    renderSessionSync();
+  }
+}
 
 function connect() {
   let url = localStorage.getItem('herdr_relay_url') || (isSelfRelay ? autoRelayUrl : (isDemo ? DEMO_RELAY : ''));
   if (!url) { showSetup(); return; }
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (ws) {
+    disconnectReplies(ws);
+    history_.loading = false;
     // The old socket's onclose is detached below and never runs, so its uploads are settled here.
     if (url === wsRelayUrl) pauseUploads();
-    else cancelUploads('Relay changed. The upload stopped.');
+    else {
+      cancelUploads('Relay changed. The upload stopped.');
+      if (wsRelayUrl && activePane) closeTerminal();  // Pane IDs can repeat on different relays.
+    }
     ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
     ws.close();
   }
@@ -246,11 +274,11 @@ function connect() {
   if (token) wsUrl += (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
   const sock = new WebSocket(wsUrl);
   ws = sock;
-  sock.onopen = () => { if (ws !== sock) return; setStatus('connected'); if(window.cue) cue('ready');
+  sock.onopen = () => { if (ws !== sock) return; setStatus('syncing'); if(window.cue) cue('ready');
     resumeUploads();
     // Push: the relay's copy of this device's subscription can be stale (see push.js).
     if (typeof resyncPushSubscription === 'function') resyncPushSubscription(); };
-  sock.onclose = () => { if (ws !== sock) return; setStatus('disconnected');
+  sock.onclose = () => { if (ws !== sock) return; disconnectReplies(sock); history_.loading = false; setStatus('disconnected');
     pauseUploads(); scheduleReconnect(); };
   sock.onerror = () => { if (ws !== sock) return; setStatus('disconnected'); };
   sock.onmessage = (e) => { if (ws !== sock) return; handleMessage(JSON.parse(e.data)); };
@@ -265,27 +293,67 @@ function scheduleReconnect() {
 // comes back reading offline until something pokes it. Poke it on the way in, but only when the
 // socket is actually gone -- CONNECTING and OPEN are left alone so this cannot cut a live one.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && (!ws || ws.readyState > WebSocket.OPEN)) connect();
+  if (document.visibilityState !== 'visible') return;
+  if (!ws || ws.readyState > WebSocket.OPEN) connect();
+  else if (ws.readyState === WebSocket.OPEN && activePane) mirrorTick();
 });
 
-function setStatus(s) {
-  const dot = document.getElementById('statusDot');
+function setStatus(status) {
+  relayConnection = status;
+  if (status !== 'connected') {
+    paneSyncPending = Boolean(activePane);
+    resetPaneReadWindow();
+  }
+  renderRelayStatus();
+}
+
+function renderRelayStatus() {
+  const connected = relayConnection === 'connected';
+  const connecting = relayConnection === 'connecting', syncing = relayConnection === 'syncing';
+  const color = connected ? 'var(--green)' : connecting || syncing ? 'var(--orange)' : 'var(--red)';
   const label = document.getElementById('connLabel');
-  dot.style.background = s==='connected'?'var(--green)':s==='connecting'?'var(--orange)':'var(--red)';
-  label.textContent = s==='connected'?'live':s==='connecting'?'connecting…':'offline';
-  label.style.color = s==='connected'?'var(--green)':s==='connecting'?'var(--orange)':'var(--red)';
+  document.getElementById('statusDot').style.background = color;
+  label.textContent = relayConnection ? tr(connected ? 'live' : syncing ? 'syncing…' : connecting ? 'connecting…' : 'offline') : '';
+  label.style.color = color;
+  renderSessionSync();
+  const settings = document.getElementById('settingsStatus');
+  settings.textContent = connected || (!relayConnection && ws?.readyState === WebSocket.OPEN)
+    ? `● ${tr('Connected')} · ${tr('{count} agents', {count: agents.length})}`
+    : tr(syncing ? 'Syncing…' : connecting ? 'Reconnecting…' : 'Not connected');
+  settings.style.color = connected ? 'var(--green)' : 'var(--muted)';
+}
+
+function renderSessionSync() {
+  const session = document.getElementById('sessionConnection');
+  let state = relayConnection, text = '';
+  const mode = paneContentMode(), cached = paneCached[mode];
+  if (activePane && state) {
+    if (state === 'disconnected') text = cached ? 'Offline · cached' : 'Offline';
+    else if (state === 'connecting') text = cached ? 'Reconnecting · cached' : 'Reconnecting…';
+    else if (state === 'syncing') text = cached ? 'Syncing · cached' : 'Syncing…';
+    else if (paneSyncPending) {
+      state = 'pending';
+      if (!paneById(activePane)) text = 'Pane unavailable';
+      else if (mode === 'terminal' && !paneFollowing) text = 'Scrollback · paused';
+      else text = cached ? 'Syncing · cached' : 'Syncing…';
+    }
+  }
+  session.dataset.connection = state;
+  session.hidden = !text;
+  const label = text ? tr(text) : '';
+  if (label !== session.textContent) session.textContent = label;
 }
 
 function showSetup() {
-  document.getElementById('agents').innerHTML = `<div class="empty">
+  document.getElementById('agents').innerHTML = `<div class="empty" data-setup>
     <p style="font-size:1.5rem;margin-bottom:12px">🐑</p>
-    <p><strong>herdr-remote</strong></p>
-    <p style="margin-top:8px">Monitor & approve agents from your phone</p>
-    <p style="margin-top:16px"><button onclick="tryDemo()" style="padding:10px 20px;border-radius:8px;border:none;background:var(--blue);color:var(--on-accent);font-weight:600;font-size:0.85rem;cursor:pointer">Try Demo</button></p>
+    <p><strong>omni-remote</strong></p>
+    <p style="margin-top:8px">${tr('Monitor & approve agents from your phone')}</p>
+    <p style="margin-top:16px"><button onclick="tryDemo()" style="padding:10px 20px;border-radius:8px;border:none;background:var(--blue);color:var(--on-accent);font-weight:600;font-size:0.85rem;cursor:pointer">${tr('Try Demo')}</button></p>
     <p style="margin-top:16px;font-size:0.75rem;color:var(--muted);text-align:left;max-width:280px;margin-left:auto;margin-right:auto">
-      <strong>Connect your own:</strong><br>
-      1. Run: <code style="font-size:0.7rem">cd relay && ./start.sh</code><br>
-      2. Tap ⚙ → paste the wss:// URL<br>
+      <strong>${tr('Connect your own:')}</strong><br>
+      ${tr('1. Run:')} <code style="font-size:0.7rem">cd relay && ./start.sh</code><br>
+      ${tr('2. Tap ⚙ → paste the wss:// URL')}<br>
     </p>
   </div>`;
 }

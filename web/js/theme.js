@@ -91,8 +91,8 @@ function applyTheme() {
     if (btn.dataset.themeChoice === 'custom') btn.disabled = !customTheme;
   }
   const note = document.getElementById('themeResolved');
-  if (note) note.textContent = pref === 'auto' ? 'Now ' + resolved + '.'
-    : pref === 'custom' ? 'Custom ' + resolved + ' palette.' : '';
+  if (note) note.textContent = pref === 'auto' ? tr('Now {mode}.', {mode: tr(resolved)})
+    : pref === 'custom' ? tr('Custom {mode} palette.', {mode: tr(resolved)}) : '';
 }
 
 function themeStatus(message, invalid = false) {

@@ -418,15 +418,35 @@ class WebSpaceViewTests(unittest.TestCase, _Page):
         self.assertEqual(shell.locator(".meta").inner_text(), "zsh · #0233f8e9")
 
         self.page.select_option("#sourceFilter", "all")
-        self.page.locator("#omniSearch").fill("Rex project")
-        self.assertEqual(count.inner_text(), "1")
-        self.page.locator("#omniSearch").fill("a project that does not exist")
-        self.assertEqual(count.inner_text(), "")
-        self.page.locator("#omniSearch").fill("")
         tabs.click()
+        self.assertEqual(count.inner_text(), "6")
         self.page.locator('.space-group-head[data-ws-key="local|wA"]').click()
         self.assertTrue(self.page.locator('#agents [data-strip="tabs"]').is_visible())
         self.assertEqual(self.page.locator('[data-pane-id="wA:pH"] .pane-project').inner_text(), "API migration")
+
+    def test_core_hides_unsupported_actions_while_rex_keeps_tab_management(self):
+        self.page.evaluate("""() => {
+          window.sent = [];
+          ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+          for (const [id, source] of [['hc:ws:a', 'herdr-core'], ['rex:session:b', 'rex']]) {
+            spaces.workspaces.push({workspace_id: id, label: id, host: 'local', source});
+            spaces.tabs.push({tab_id: id + 'tab', workspace_id: id, label: 'Task', host: 'local', source});
+          }
+          selectWorkspace('local|hc:ws:a');
+        }""")
+        self.assertEqual(self.page.get_by_role("button", name="New tab here").count(), 0)
+        self.page.locator('[data-tab-key="local|hc:ws:atab"]').click(button="right")
+        self.assertFalse(self.page.locator("#contextMenu").is_visible())
+
+        self.page.evaluate("selectWorkspace('local|rex:session:b')")
+        self.page.get_by_role("button", name="New tab here").click()
+        self.assertEqual(self.page.evaluate("sent[0].workspace_id"), "rex:session:b")
+        self.page.evaluate("handleMessage({type: 'tab_created', ok: false})")
+        self.assertIn("not confirmed", self.page.locator("#omniToast").inner_text())
+        self.page.locator('[data-tab-key="local|rex:session:btab"]').click(button="right")
+        self.assertTrue(self.page.get_by_role("button", name="Focus in Rex").is_visible())
+        self.assertTrue(self.page.get_by_role("button", name="Rename Tab").is_visible())
+        self.page.evaluate("hideContextMenu()")
 
     def test_tab_map_waits_for_real_geometry_and_keeps_its_pane_list(self):
         self.page.evaluate("""() => {
@@ -720,6 +740,94 @@ class WebSessionNavTests(unittest.TestCase):
             ["chip", "wA:pH", "claude", "pH", True],
             ["chip", "wA:p3", "api", "p3", False],
         ])
+
+    def test_header_swipe_stays_in_tab_and_left_edge_only_goes_back(self):
+        result = self.page.evaluate("""() => {
+          openTerminal('wA:pH');
+          clearInterval(refreshInterval);
+          const title = document.querySelector('.term-title-wrap');
+          const fire = (type, x) => {
+            const finger = new Touch({identifier: 4, target: title, clientX: x, clientY: 58});
+            title.dispatchEvent(new TouchEvent(type, {bubbles: true, cancelable: true,
+              touches: type === 'touchstart' ? [finger] : [], changedTouches: [finger]}));
+          };
+          fire('touchstart', 180); fire('touchend', 90);
+          const afterNext = activePane;
+          fire('touchstart', 180); fire('touchcancel', 110); fire('touchend', 90);
+          const afterCancel = activePane;
+          openTerminal('wA:p3');
+          fire('touchstart', 180); fire('touchend', 90);
+          const onlyPane = activePane;
+          openTerminal('wA:pH');
+          window.__sent = [];
+          fire('touchstart', 15); fire('touchend', 112);
+          return {afterNext, afterCancel, onlyPane, afterEdge: activePane, sent: __sent};
+        }""")
+        self.assertEqual((result["afterNext"], result["afterCancel"]), ("wA:p2", "wA:p2"))
+        self.assertEqual(result["onlyPane"], "wA:p3")
+        self.assertIsNone(result["afterEdge"])
+        self.assertEqual(result["sent"], [])
+
+    def test_in_session_picker_uses_rex_geometry_and_core_fallback(self):
+        for width, source, prefix in ((320, "herdr-core", "hc"), (390, "rex", "rex")):
+            with self.subTest(source=source):
+                self.page.set_viewport_size({"width": width, "height": 844})
+                first, next_pane, other = [f"{prefix}:{id}" for id in ("first", "next", "other")]
+                self.page.evaluate("""({source, first, next, other, mapped}) => {
+                  const tab = {tab_id: 'tab', workspace_id: 'test', label: 'Test tab', host: 'local',
+                    pane_rects: mapped ? [{pane_id:first, rect:[0,0,0.65,1]}, {pane_id:next, rect:[0.65,0,0.35,1]}] : []};
+                  handleMessage({type: 'agents', agents: [
+                    {pane_id: first, source, workspace_id: 'test', tab_id: 'tab',
+                      agent: 'omp', status: 'working', label: 'Reader', has_session: false},
+                    {pane_id: next, source, workspace_id: 'test', tab_id: 'tab',
+                      agent: 'omp', status: 'blocked', text_field: true, label: 'Question', has_session: false},
+                    {pane_id: other, source, workspace_id: 'test', tab_id: 'away',
+                      agent: 'omp', status: 'idle', label: 'Other tab', has_session: false}],
+                    panes: [], spaces: {workspaces: [], tabs: [tab]}});
+                  openTerminal(first);
+                  clearInterval(refreshInterval);
+                  window.__sent = [];
+                }""", {"source": source, "first": first, "next": next_pane, "other": other,
+                       "mapped": source == "rex"})
+                picker = self.page.locator("#termPanePicker")
+                picker.locator("summary").click()
+                choices = picker.locator("[data-map-pane]")
+                choices.first.wait_for()
+                self.assertEqual(choices.evaluate_all("els => els.map(e => e.dataset.mapPane)"),
+                                 [first, next_pane])
+                self.assertEqual(picker.locator(".pane-map").count(), int(source == "rex"))
+                self.assertEqual(picker.locator('[aria-current="true"]').get_attribute("data-map-pane"), first)
+                rect = picker.locator("#termPaneChoices").bounding_box()
+                self.assertGreater(rect["x"], 0)
+                self.assertLessEqual(rect["x"] + rect["width"], width)
+                self.assertEqual(self.page.evaluate("__sent"), [])
+                picker.locator(f'[data-map-pane="{next_pane}"]').click()
+                self.assertEqual(self.page.evaluate("activePane"), next_pane)
+                self.assertFalse(self.page.locator("#termPaneChoices").is_visible())
+                self.assertEqual(self.page.evaluate("__sent.map(m => [m.type, m.pane_id])"),
+                                 [["read_pane", next_pane]])
+                self.page.wait_for_function("document.activeElement.id !== 'termInput'")
+
+    def test_terminal_tui_map_requests_only_layout_and_ignores_a_late_reply(self):
+        self.page.evaluate("""() => {
+          spaces.tabs.find(t => t.tab_id === 'wA:t1').pane_map = true;
+          openTerminal('wA:pH');
+          clearInterval(refreshInterval);
+          window.__sent = [];
+        }""")
+        self.page.locator("#termPanePicker summary").click()
+        self.page.wait_for_function("__sent.length === 1")
+        request = self.page.evaluate("__sent[0]")
+        self.assertEqual((request["type"], request["tab_id"], request["pane_id"]),
+                         ("get_pane_layout", "wA:t1", "wA:pH"))
+        self.assertTrue(self.page.locator("#termPaneChoices").get_by_text("Loading pane layout…").is_visible())
+        self.page.evaluate("""token => {
+          openTerminal('wA:p3');
+          receiveTabMap({request_id: token, pane_rects: [
+            {pane_id: 'wA:pH', rect:[0,0,0.5,1]}, {pane_id:'wA:p2', rect:[0.5,0,0.5,1]}]});
+        }""", request["request_id"])
+        self.assertFalse(self.page.locator("#termPanePicker").is_visible())
+        self.assertFalse(self.page.locator("#termPaneChoices .pane-map").is_visible())
 
     def test_the_strip_is_in_herdrs_own_order_not_the_ids(self):
         """The shape this was measured on, live: `w6:t1` holds pH and p15 with a terminal p12 between

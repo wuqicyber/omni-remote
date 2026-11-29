@@ -121,6 +121,8 @@ class WebConnectionTests(unittest.TestCase):
         self.page.goto(PAGE)  # nav.js boots the first connect on a 100ms timer
         self.page.wait_for_function("() => window.__sockets.length === 1")
         self.page.evaluate("() => __open(0)")
+        self.assertEqual(self.page.evaluate("() => __conn()"), "syncing…")
+        self.page.evaluate("__msg(0, {type: 'agents', agents: []})")
         self.assertEqual(self.page.evaluate("() => __conn()"), "live")
 
     def tearDown(self):
@@ -137,6 +139,7 @@ class WebConnectionTests(unittest.TestCase):
     def test_a_relay_switch_leaves_one_live_socket(self):
         """The old socket's late close must not take the new socket down with it."""
         self.switch_to_b()
+        self.page.evaluate("__msg(1, {type: 'agents', agents: []})")
         self.assertEqual(self.page.evaluate("() => __conn()"), "live")
         self.page.wait_for_timeout(PAST_RECONNECT)
         state = self.page.evaluate("() => __state()")
@@ -153,6 +156,8 @@ class WebConnectionTests(unittest.TestCase):
         self.page.wait_for_timeout(50)
         self.assertEqual(self.page.evaluate("() => __conn()"), "connecting…")
         self.page.evaluate("() => __open(1)")
+        self.assertEqual(self.page.evaluate("() => __conn()"), "syncing…")
+        self.page.evaluate("__msg(1, {type: 'agents', agents: []})")
         self.assertEqual(self.page.evaluate("() => __conn()"), "live")
 
     def test_a_message_from_the_relay_left_behind_is_ignored(self):
@@ -175,6 +180,7 @@ class WebConnectionTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("() => __conn()"), "offline")
         self.page.wait_for_function("() => window.__sockets.length === 2", timeout=6000)
         self.page.evaluate("() => __open(1)")
+        self.page.evaluate("__msg(1, {type: 'agents', agents: []})")
         self.assertEqual(self.page.evaluate("() => __conn()"), "live")
         self.page.wait_for_timeout(PAST_RECONNECT)
         self.assertEqual(len(self.page.evaluate("() => __state()")), 2)
@@ -185,6 +191,7 @@ class WebConnectionTests(unittest.TestCase):
         self.page.evaluate("() => connect()")   # the reader, not waiting for it
         self.page.wait_for_function("() => window.__sockets.length === 2")
         self.page.evaluate("() => __open(1)")
+        self.page.evaluate("__msg(1, {type: 'agents', agents: []})")
         self.page.wait_for_timeout(PAST_RECONNECT)
         state = self.page.evaluate("() => __state()")
         self.assertEqual(len(state), 2, "the scheduled reconnect survived the manual one: %s" % state)
@@ -196,7 +203,7 @@ class WebConnectionTests(unittest.TestCase):
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 @unittest.skipIf(_chrome() is None, "no chromium build available")
 class WebUndeliveredTextTests(unittest.TestCase):
-    """The input box is cleared on send, so text the relay did not deliver must come back."""
+    """Replies stay in the editor until a correlated relay receipt confirms the write."""
 
     def setUp(self):
         self.page = _shared["browser"].new_page(viewport=PHONE)
@@ -227,43 +234,181 @@ class WebUndeliveredTextTests(unittest.TestCase):
         return self.page.evaluate(
             "() => { const e = document.getElementById('sendError'); return e.hidden ? null : e.textContent; }")
 
-    def test_a_delivered_text_clears_the_box(self):
-        self.open_pane("idle")
-        self.type_and_send("hello?")
-        self.assertEqual([m["type"] for m in self.sent() if m["type"].startswith("send_")],
-                         ["send_text", "send_keys"])
-        self.page.evaluate("() => __msg(0, {type: 'command_result', command: 'send_text', ok: true})")
-        self.assertEqual(self.box(), "")
-        self.assertIsNone(self.notice())
+    def receipt(self, **fields):
+        request = next(m for m in reversed(self.sent()) if m["type"] in ("agent_prompt", "respond"))
+        result = {"type": "command_result", "command": request["type"], "request_id": request["request_id"],
+                  "ok": True, "delivery": "written", **fields}
+        self.page.evaluate("message => __msg(0, message)", result)
 
-    def test_a_text_herdr_did_not_deliver_comes_back(self):
+    def test_a_correlated_delivery_clears_the_exact_draft(self):
         self.open_pane("idle")
-        self.type_and_send("Como essa trava vai se resolver?")
+        self.type_and_send("你好，请检查一下")
+        self.assertEqual([m["type"] for m in self.sent() if m["type"] != "read_pane"], ["agent_prompt"])
+        self.assertEqual(self.sent()[-1]["text"], "你好，请检查一下")
+        self.assertEqual(self.box(), "你好，请检查一下")
+        self.assertTrue(self.page.locator("#termSendBtn").is_disabled())
+        self.receipt(request_id="omni-reply-unknown")
+        self.assertEqual(self.box(), "你好，请检查一下")
+        self.receipt()
         self.assertEqual(self.box(), "")
-        self.page.evaluate("() => __msg(0, {type: 'error', message: 'text was not delivered',"
-                           " scope: 'send_text', pane_id: 'w1:p1'})")
-        self.assertEqual(self.box(), "Como essa trava vai se resolver?")
-        self.assertIn("text was not delivered", self.notice())
+        self.assertEqual(self.page.inner_text("#replyStatus"), "Written to terminal")
 
-    def test_a_refused_answer_to_an_unreadable_menu_comes_back_with_a_reason(self):
+    def test_old_relay_success_without_delivery_evidence_does_not_clear_the_box(self):
+        self.open_pane("idle")
+        self.type_and_send("keep until confirmed")
+        self.receipt(delivery=None)
+        self.assertEqual(self.box(), "keep until confirmed")
+        self.assertIn("not confirmed", self.page.inner_text("#replyStatus"))
+
+    def test_a_refused_answer_explains_why_without_typing_or_retrying(self):
         self.open_pane("blocked")
         self.type_and_send("pode derrubar")
-        self.assertEqual([m["type"] for m in self.sent() if m["type"] == "respond"], ["respond"])
-        self.page.evaluate("() => __msg(0, {type: 'error', scope: 'respond', pane_id: 'w1:p1',"
-                           " message: 'free-text response requires a detected question'})")
+        before = len(self.sent())
+        self.receipt(type="error", message="free-text response requires a detected question")
         self.assertEqual(self.box(), "pode derrubar")
-        self.assertIn("menu", self.notice())
-        # Typing again is the reader taking it from here.
+        self.assertEqual(len(self.sent()), before)
+        self.assertIn("detected question", self.notice())
         self.page.fill("#termInput", "outra coisa")
         self.assertIsNone(self.notice())
 
-    def test_a_refusal_does_not_overwrite_what_the_reader_is_typing_now(self):
+    def test_an_ack_does_not_overwrite_a_newer_draft(self):
         self.open_pane("idle")
         self.type_and_send("first")
-        self.page.evaluate("() => { document.getElementById('termInput').value = 'second'; }")
-        self.page.evaluate("() => __msg(0, {type: 'error', message: 'text was not delivered',"
-                           " scope: 'send_text', pane_id: 'w1:p1'})")
+        self.page.fill("#termInput", "second")
+        self.receipt()
         self.assertEqual(self.box(), "second")
+
+    def test_link_loss_keeps_the_draft_and_does_not_resend_on_reconnect(self):
+        self.open_pane("idle")
+        self.type_and_send("keep this")
+        self.page.evaluate("__drop(0)")
+        self.assertEqual(self.box(), "keep this")
+        self.assertEqual(self.page.inner_text("#sessionConnection"), "Offline")
+        self.assertIn("not confirmed", self.page.inner_text("#replyStatus"))
+        self.page.evaluate("connect(); __open(1)")
+        self.assertEqual(self.page.evaluate("__sock(1).sent.length"), 0)
+        self.assertEqual(self.box(), "keep this")
+
+    def test_reconnected_terminal_waits_for_the_current_pane_and_keeps_the_draft(self):
+        self.open_pane("idle")
+        self.page.fill("#termInput", "unfinished draft")
+        self.page.evaluate("__msg(0, {type: 'pane_content', pane_id: 'w1:p1', content: 'cached output'})")
+        self.page.evaluate("__drop(0)")
+        status = self.page.locator("#sessionConnection")
+        self.assertEqual(status.inner_text(), "Offline · cached")
+        self.page.evaluate("connect(); __open(1)")
+        self.assertEqual(status.inner_text(), "Syncing · cached")
+        self.page.evaluate("sendText()")
+        self.assertEqual(self.page.evaluate("__sock(1).sent.length"), 0)
+        self.assertEqual(self.box(), "unfinished draft")
+
+        self.page.evaluate("""() => {
+          __msg(1, {type: 'agents', agents: [{pane_id: 'w1:p1', agent: 'opencode', status: 'idle'}]});
+          __msg(1, {type: 'pane_content', pane_id: 'w1:p2', content: 'other pane'});
+          __msg(1, {type: 'pane_content', pane_id: 'w1:p1', content: ''});
+        }""")
+        self.assertEqual(self.page.evaluate("__conn()"), "live")
+        self.assertEqual(status.inner_text(), "Syncing · cached")
+        self.assertEqual(self.page.inner_text("#termContent"), "cached output")
+        self.assertEqual(self.page.evaluate("__sock(1).sent.map(m => JSON.parse(m).type)"), ["read_pane"])
+        self.page.evaluate("__msg(1, {type: 'pane_content', pane_id: 'w1:p1', content: 'fresh output'})")
+        self.assertFalse(status.is_visible())
+        self.assertEqual(self.page.inner_text("#termContent"), "fresh output")
+        self.assertEqual(self.box(), "unfinished draft")
+
+    def test_terminal_cache_waits_for_a_matching_confirmation_on_the_new_socket(self):
+        self.open_pane("idle")
+        self.page.evaluate("""() => {
+          const first = JSON.parse(__sock(0).sent.at(-1));
+          __msg(0, {type:'pane_content', pane_id:'w1:p1', read_id:first.read_id,
+            content:'cached terminal', revision:'visible-screen'});
+          __drop(0);
+          connect();
+          __open(1);
+          __msg(1, {type:'agents', agents:[{pane_id:'w1:p1',agent:'opencode',status:'idle'}]});
+        }""")
+        req = self.page.evaluate("JSON.parse(__sock(1).sent.at(-1))")
+        self.assertEqual((req["type"], req["if_revision"]), ("read_pane", "visible-screen"))
+        status = self.page.locator("#sessionConnection")
+        self.page.evaluate("""id => __msg(1,{type:'pane_content',pane_id:'w1:p1',read_id:id-1,
+          revision:'visible-screen',not_modified:true})""", req["read_id"])
+        self.assertEqual(status.inner_text(), "Syncing · cached")
+        self.page.evaluate("""id => __msg(1,{type:'pane_content',pane_id:'w1:p1',read_id:id,
+          revision:'visible-screen',not_modified:true})""", req["read_id"])
+        self.assertFalse(status.is_visible())
+        self.assertEqual(self.page.inner_text("#termContent"), "cached terminal")
+
+    def test_reconnected_chat_can_confirm_cached_content_without_rendering_it_again(self):
+        self.page.evaluate("""() => {
+          const pane = {pane_id: 'w1:p1', agent: 'omp', status: 'idle', has_session: true};
+          window.chatSnapshot = {type: 'agents', agents: [pane]};
+          __msg(0, chatSnapshot);
+          openTerminal(pane.pane_id);
+          const req = JSON.parse(__sock(0).sent.at(-1));
+          __msg(0, {type: 'history', pane_id: pane.pane_id, request_id: req.request_id,
+            revision: 'same-revision', total: 1, messages: [{uuid: 'u1', role: 'user', text: 'cached turn'}]});
+          window.cachedTurn = document.querySelector('#historyContent .msg');
+          __drop(0);
+          connect();
+          __open(1);
+          __msg(1, chatSnapshot);
+        }""")
+        status = self.page.locator("#sessionConnection")
+        self.assertEqual(status.inner_text(), "Syncing · cached")
+        self.assertTrue(self.page.get_by_text("cached turn", exact=True).is_visible())
+        request = self.page.evaluate("JSON.parse(__sock(1).sent.at(-1))")
+        self.assertEqual((request["type"], request["if_revision"]), ("get_history", "same-revision"))
+        self.page.evaluate("""request => {
+          __msg(1, {type: 'pane_content', pane_id: 'w1:p1', content: 'terminal only'});
+          __msg(1, {type: 'history', pane_id: 'w1:p1', request_id: request - 1, not_modified: true});
+        }""", request["request_id"])
+        self.assertEqual(status.inner_text(), "Syncing · cached")
+        self.page.evaluate("""request => __msg(1, {type: 'history', pane_id: 'w1:p1',
+          request_id: request, not_modified: true})""", request["request_id"])
+        self.assertFalse(status.is_visible())
+        self.assertTrue(self.page.evaluate("cachedTurn === document.querySelector('#historyContent .msg')"))
+
+    def test_drafts_stay_with_their_pane_after_switching_and_reload(self):
+        self.open_pane("idle")
+        self.page.fill("#termInput", "first pane")
+        self.page.evaluate("""() => {
+          agents.push({pane_id: 'w1:p2', agent: 'omp', status: 'idle'});
+          openTerminal('w1:p2');
+        }""")
+        self.assertEqual(self.box(), "")
+        self.page.fill("#termInput", "second pane")
+        self.page.reload()
+        self.page.wait_for_function("window.__sockets.length === 1")
+        self.page.evaluate("__open(0)")
+        self.open_pane("idle")
+        self.assertEqual(self.box(), "first pane")
+
+    def test_compose_keeps_multiline_text_on_unconfirmed_delivery(self):
+        self.open_pane("idle")
+        self.page.locator("#composeToggleBtn").click()
+        self.page.fill("#composeInput", "line 1\n第二行")
+        self.page.locator("#composeSendBtn").click()
+        self.assertEqual(self.sent()[-1]["text"], "line 1\n第二行")
+        self.receipt(ok=False, delivery="unconfirmed")
+        self.assertEqual(self.page.input_value("#composeInput"), "line 1\n第二行")
+        self.assertIn("not confirmed", self.page.inner_text("#replyStatus"))
+
+    def test_chinese_interface_does_not_translate_the_pane_name_or_draft(self):
+        self.open_pane("working")
+        self.page.fill("#termInput", "保留这段原文")
+        self.page.evaluate("toggleSettings()")
+        self.page.select_option("#appLanguage", "zh-CN")
+        self.assertEqual(self.page.get_attribute("html", "lang"), "zh-CN")
+        self.assertEqual(self.page.inner_text("#settingsView h2"), "设置")
+        self.assertEqual(self.page.get_attribute("#paneSearchButton", "aria-label"), "跳到会话")
+        self.page.evaluate("closePanel()")
+        self.assertEqual(self.page.input_value("#termInput"), "保留这段原文")
+        self.assertIn("opencode", self.page.inner_text("#termTitle"))
+        self.page.reload()
+        self.assertEqual(self.page.get_attribute("html", "lang"), "zh-CN")
+        self.page.evaluate("toggleSettings()")
+        self.page.select_option("#appLanguage", "en")
+        self.assertEqual(self.page.inner_text("#settingsView h2"), "Settings")
 
     def test_a_closed_socket_keeps_the_text_and_sends_nothing(self):
         self.open_pane("idle")

@@ -471,6 +471,8 @@ class WebUploadTests(_UploadPage, unittest.TestCase):
         self.assertIn("Not connected", self.notice())
         self.assertFalse(self.notice_is_error())
         self.page.evaluate("() => __open(1)")
+        self.assertEqual(self.status(), "syncing…")
+        self.advertise()
         self.assertEqual(self.status(), "live")
         self.assertEqual(self.wait_uploads(1)[0]["type"], "upload_start")
         self.assertIsNone(self.notice())

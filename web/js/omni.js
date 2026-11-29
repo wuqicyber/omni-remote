@@ -14,7 +14,6 @@ const SOURCE_ORDER = ['rex', 'herdr-core', 'herdr'];
 
 let activeSource = 'all';   // 'all' | 'rex' | 'herdr-core' | 'herdr'
 let activeNavMode = 'inbox'; // 'inbox' | 'spaces'
-let omniSearchQuery = '';
 
 const INBOX_PREFS_KEY = 'omni_inbox';
 let inboxOpenKey = null;
@@ -60,11 +59,11 @@ function inboxGroupRows(panes) {
     const key = inboxKey(pane), pin = inboxPins.has(key), open = inboxOpenKey === key;
     const row = `<div class="inbox-row" data-inbox-row="${escapeAttr(key)}">`
       + agentCard(pane, 'herd')
-      + `<button type="button" class="inbox-more" aria-expanded="${open}" aria-label="${pin ? 'Agent actions (pinned)' : 'Agent actions'}" data-inbox-action="toggle">${pin ? '★' : '⋯'}</button>`
-      + (open ? `<div class="inbox-actions" role="group" aria-label="Agent actions">`
-        + `<button type="button" data-inbox-action="pin">${pin ? 'Unpin' : 'Pin'}</button>`
-        + (isUnseen(pane) ? `<button type="button" data-inbox-action="read">Mark read</button>` : '')
-        + `<button type="button" class="inbox-esc" data-inbox-action="escape">Send Esc</button></div>` : '')
+      + `<button type="button" class="inbox-more" aria-expanded="${open}" aria-label="${tr(pin ? 'Agent actions (pinned)' : 'Agent actions')}" data-inbox-action="toggle">${pin ? '★' : '⋯'}</button>`
+      + (open ? `<div class="inbox-actions" role="group" aria-label="${tr('Agent actions')}">`
+        + `<button type="button" data-inbox-action="pin">${tr(pin ? 'Unpin' : 'Pin')}</button>`
+        + (isUnseen(pane) ? `<button type="button" data-inbox-action="read">${tr('Mark read')}</button>` : '')
+        + `<button type="button" class="inbox-esc" data-inbox-action="escape">${tr('Send Esc')}</button></div>` : '')
       + `</div>`;
     (pin ? pinned : other).push(row);
   }
@@ -122,12 +121,12 @@ function sourceBadgeHtml(item, compact) {
 function formatAge(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return '';
   const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diff < 60) return 'now';
+  if (diff < 60) return tr('now');
   const mins = Math.floor(diff / 60);
-  if (mins < 60) return `${mins}m`;
+  if (mins < 60) return tr('{count}m', {count: mins});
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  return `${Math.floor(hrs / 24)}d`;
+  if (hrs < 24) return tr('{count}h', {count: hrs});
+  return tr('{count}d', {count: Math.floor(hrs / 24)});
 }
 
 function cardAgeText(p) {
@@ -135,21 +134,7 @@ function cardAgeText(p) {
 }
 
 function matchesOmniFilter(item) {
-  if (activeSource !== 'all' && sourceOf(item) !== activeSource) return false;
-  if (!omniSearchQuery) return true;
-  const q = omniSearchQuery;
-  const haystack = [
-    item.label,
-    item.workspace_label,
-    item.project,
-    item.agent,
-    item.title,
-    item.cwd,
-    item.pane_id,
-    SOURCE_META[sourceOf(item)]?.label,
-    SOURCE_META[sourceOf(item)]?.short,
-  ].filter(Boolean).join(' ').toLowerCase();
-  return haystack.includes(q);
+  return activeSource === 'all' || sourceOf(item) === activeSource;
 }
 
 function filteredAgents() {
@@ -184,18 +169,6 @@ function setNavMode(mode) {
   render();
 }
 
-function onOmniSearch(value) {
-  omniSearchQuery = (value || '').trim().toLowerCase();
-  const clearBtn = document.getElementById('omniSearchClear');
-  if (clearBtn) clearBtn.style.display = omniSearchQuery ? '' : 'none';
-  render();
-}
-
-function clearOmniSearch() {
-  const input = document.getElementById('omniSearch');
-  if (input) input.value = '';
-  onOmniSearch('');
-}
 
 function renderOmniBar(projectCount, visibleAgents) {
   const bar = document.getElementById('omniBar');
@@ -240,14 +213,13 @@ function spaceDirectoryRows(rows, visiblePanes) {
     const panes = bySpace.get(row.key) || [];
     const space = records.get(row.key) || panes[0];
     if (activeSource !== 'all' && sourceOf(space) !== activeSource) continue;
-    if (omniSearchQuery && !row.name.toLowerCase().includes(omniSearchQuery) && !panes.length) continue;
     results.push({row, space, members: panes.filter(p => p.agent)});
   }
   return results;
 }
 
 function renderSpacesDirectory(projects) {
-  if (!projects.length) return '<div class="empty">No matching spaces or terminals.</div>';
+  if (!projects.length) return `<div class="empty">${tr('No matching spaces or terminals.')}</div>`;
   return `<div class="spaces-directory">${projects.map(({row, space, members}) => {
     const worst = worstTriage(members);
     const needs = members.filter(a => a.status === 'blocked').length;
@@ -258,17 +230,13 @@ function renderSpacesDirectory(projects) {
       + `<span class="space-group-name">${escapeHtml(row.name)}</span>`
       + (row.host !== 'local' ? `<span class="pane-host">@${escapeHtml(row.host)}</span>` : '')
       + `<span class="space-group-stats">`
-      + (needs ? `<span class="stat-pill stat-needs">${needs} needs</span>` : '')
-      + (live ? `<span class="stat-pill stat-working">${live} live</span>` : '')
+      + (needs ? `<span class="stat-pill stat-needs">${tr('{count} needs', {count: needs})}</span>` : '')
+      + (live ? `<span class="stat-pill stat-working">${tr('{count} live', {count: live})}</span>` : '')
       + `</span><span class="space-chevron" aria-hidden="true">›</span></button>`;
   }).join('')}</div>`;
 }
 
 // ---- Multi-line Compose Drawer (Herdr Mobile inspired) ---------------------
-
-function composeDraftKey(paneId) {
-  return 'omni_draft_' + (paneId || '');
-}
 
 function toggleComposeDrawer(forceOpen) {
   const drawer = document.getElementById('composeDrawer');
@@ -278,16 +246,18 @@ function toggleComposeDrawer(forceOpen) {
   drawer.style.display = open ? 'flex' : 'none';
   if (btn) btn.setAttribute('aria-pressed', String(open));
   if (typeof positionHistoryPanel === 'function') positionHistoryPanel();
+  if (!open && voiceActive) voiceRec?.abort();
   if (open) {
     showDock(null);
-    const area = document.getElementById('composeInput');
-    const inline = document.getElementById('termInput');
-    if (area) {
-      let draft = '';
-      try { draft = localStorage.getItem(composeDraftKey(activePane)) || ''; } catch (e) {}
-      area.value = draft || inline.value;
-      area.focus();
+    const area = replyEditor('compose');
+    const inline = replyEditor('inline');
+    if (!area.value && inline.value && replyReceipts.get(replyTarget?.key)?.phase !== 'sending') {
+      area.value = inline.value;
+      inline.value = '';
+      rememberReplyDraft('inline');
+      rememberReplyDraft('compose');
     }
+    area.focus();
   }
 }
 
@@ -295,45 +265,9 @@ function hideComposeDrawer() {
   toggleComposeDrawer(false);
 }
 
-function saveComposeDraft() {
-  const area = document.getElementById('composeInput');
-  if (!area || !activePane) return;
-  try {
-    if (area.value) localStorage.setItem(composeDraftKey(activePane), area.value);
-    else localStorage.removeItem(composeDraftKey(activePane));
-  } catch (e) {}
-}
-
 function clearComposeDraft() {
-  const area = document.getElementById('composeInput');
-  if (area) area.value = '';
-  saveComposeDraft();
-}
-
-function sendComposedText() {
-  const area = document.getElementById('composeInput');
-  if (!area || !activePane) return;
-  const text = area.value.trim();
-  if (!text) return;
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    showSendError('Not connected. Your draft is saved.');
-    return;
-  }
-  hideSendError();
-  const agent = agents.find(a => a.pane_id === activePane);
-  if (!agent && shellPane(activePane)) {
-    ws.send(JSON.stringify({ type: 'respond', pane_id: activePane, text }));
-  } else if (agent && agent.status === 'blocked') {
-    ws.send(JSON.stringify({ type: 'respond', pane_id: activePane, prompt_id: agent.prompt_id, text }));
-  } else {
-    ws.send(JSON.stringify({ type: 'agent_prompt', pane_id: activePane, text }));
-  }
-  area.value = '';
-  saveComposeDraft();
-  hideComposeDrawer();
-  setTimeout(refreshPane, 450);
-  const hist = document.getElementById('termHistory');
-  if (hist && hist.style.display !== 'none') setTimeout(() => loadHistory(), 900);
+  replyEditor('compose').value = '';
+  rememberReplyDraft('compose');
 }
 
 function updateTermSourceBadge(pane) {
@@ -380,7 +314,7 @@ function renderQuickKeys() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = key === 'ctrl+c' ? 'qk-btn qk-danger' : 'qk-btn';
-    btn.setAttribute('aria-label', accessible);
+    btn.setAttribute('aria-label', tr(accessible));
     btn.textContent = label;
     btn.addEventListener('click', () => sendKey(key));
     keys.push(btn);
@@ -415,7 +349,10 @@ function initQuickKeys() {
       else chosenQuickKeys.delete(key);
       saveQuickKeys();
     });
-    option.append(input, accessible);
+    const caption = document.createElement('span');
+    caption.dataset.i18n = accessible;
+    caption.textContent = tr(accessible);
+    option.append(input, caption);
     choices.appendChild(option);
   }
   renderQuickKeys();
@@ -492,11 +429,11 @@ function copyTextWithFeedback(text, btn) {
   const done = () => {
     if (btn) {
       const orig = btn.textContent;
-      btn.textContent = 'Copied ✓';
+      btn.textContent = tr('Copied ✓');
       btn.classList.add('copied');
       setTimeout(() => { btn.textContent = orig; btn.classList.remove('copied'); }, 1400);
     }
-    showOmniToast('Copied to clipboard');
+    showOmniToast(tr('Copied to clipboard'));
   };
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
@@ -520,12 +457,12 @@ function applyNativePrefs() {
   const chatBtn = document.getElementById('prefChatToggle');
   if (chatBtn) {
     chatBtn.setAttribute('aria-checked', String(preferChatView));
-    chatBtn.textContent = preferChatView ? 'On' : 'Off';
+    chatBtn.textContent = tr(preferChatView ? 'On' : 'Off');
   }
   const compactBtn = document.getElementById('prefCompactToggle');
   if (compactBtn) {
     compactBtn.setAttribute('aria-checked', String(compactTermHeader));
-    compactBtn.textContent = compactTermHeader ? 'On' : 'Off';
+    compactBtn.textContent = tr(compactTermHeader ? 'On' : 'Off');
   }
 }
 
@@ -596,26 +533,28 @@ function toggleVoiceInput() {
     return;
   }
   const rec = new SR();
-  rec.lang = navigator.language || 'zh-CN';
+  const target = replyTarget;
+  rec.lang = resolvedAppLanguage();
   rec.continuous = true;
   rec.interimResults = false;
   voiceRec = rec;
   voiceActive = true;
-  if (btn) { btn.setAttribute('aria-pressed', 'true'); btn.textContent = '⏹ Stop'; }
+  if (btn) { btn.setAttribute('aria-pressed', 'true'); btn.textContent = tr('⏹ Stop'); }
   rec.onresult = (e) => {
+    if (replyTarget !== target || document.getElementById('composeDrawer').style.display === 'none') return;
     let added = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       if (e.results[i].isFinal) added += e.results[i][0].transcript;
     }
     if (added) {
       area.value = area.value ? `${area.value.trimEnd()} ${added.trim()}` : added.trim();
-      saveComposeDraft();
+      rememberReplyDraft('compose');
     }
   };
-  rec.onerror = () => { showOmniToast('Voice dictation unavailable'); };
+  rec.onerror = () => { showOmniToast(tr('Voice dictation unavailable')); };
   rec.onend = () => {
     voiceActive = false;
-    if (btn) { btn.setAttribute('aria-pressed', 'false'); btn.textContent = '🎤 Dictate'; }
+    if (btn) { btn.setAttribute('aria-pressed', 'false'); btn.textContent = tr('🎤 Dictate'); }
   };
   try { rec.start(); } catch (e) { voiceActive = false; }
 }
@@ -625,52 +564,43 @@ function toggleVoiceInput() {
 // 2. Swipe left/right on .term-header -> switch sibling pane
 // 3. Side swipes on Inbox rows reveal actions; they never send terminal input.
 function stepSiblingPane(delta) {
-  const me = paneById(activePane);
-  if (!me || !me.workspace_id) return;
-  const list = panesInSpace(agentWorkspaceKey(me));
+  const list = tabPanes(paneById(activePane));
   if (list.length < 2) return;
   const idx = list.findIndex(p => p.pane_id === activePane);
   if (idx < 0) return;
   const next = list[(idx + delta + list.length) % list.length];
-  if (next && next.pane_id !== activePane) {
-    openTerminal(next.pane_id);
-    showOmniToast(paneChipName(next));
-  }
+  if (openTabPane(next)) showOmniToast(paneChipName(next));
 }
 
 function initNativeGestures() {
   const termView = document.getElementById('terminalView');
-  if (termView) {
-    let edgeStart = null;
-    termView.addEventListener('touchstart', (e) => {
-      if (e.touches.length !== 1) return;
-      const t = e.touches[0];
-      if (t.clientX <= 28) edgeStart = { x: t.clientX, y: t.clientY };
-      else edgeStart = null;
-    }, { passive: true });
-    termView.addEventListener('touchend', (e) => {
-      if (!edgeStart || !e.changedTouches.length) return;
-      const t = e.changedTouches[0];
-      const dx = t.clientX - edgeStart.x, dy = Math.abs(t.clientY - edgeStart.y);
-      edgeStart = null;
-      if (dx > 68 && dy < 48 && termView.classList.contains('active')) closeTerminal();
-    }, { passive: true });
-  }
-
-  const header = document.querySelector('.term-header');
-  if (header) {
-    let hStart = null;
-    header.addEventListener('touchstart', (e) => {
-      if (e.touches.length === 1) hStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-    }, { passive: true });
-    header.addEventListener('touchend', (e) => {
-      if (!hStart || !e.changedTouches.length) return;
-      const t = e.changedTouches[0];
-      const dx = t.clientX - hStart.x, dy = Math.abs(t.clientY - hStart.y);
-      hStart = null;
-      if (Math.abs(dx) > 56 && dy < 36) stepSiblingPane(dx < 0 ? 1 : -1);
-    }, { passive: true });
-  }
+  const header = termView.querySelector('.term-header');
+  let swipe = null;
+  termView.addEventListener('touchstart', e => {
+    swipe = null;
+    if (e.touches.length !== 1 || !activePane) return;
+    const t = e.touches[0];
+    const edge = t.clientX <= 28;
+    const control = e.target.closest('button, input, textarea, summary, a, [contenteditable]');
+    if (control && !(edge && control.matches('.term-header .back'))) return;
+    if (edge || header.contains(e.target)) {
+      swipe = {edge, pane: activePane, finger: t.identifier, x: t.clientX, y: t.clientY};
+    }
+  }, {passive: true});
+  termView.addEventListener('touchcancel', () => { swipe = null; }, {passive: true});
+  termView.addEventListener('touchend', e => {
+    const start = swipe;
+    swipe = null;
+    if (!start || start.pane !== activePane || e.touches.length) return;
+    const t = Array.from(e.changedTouches).find(t => t.identifier === start.finger);
+    if (!t) return;
+    const dx = t.clientX - start.x, dy = Math.abs(t.clientY - start.y);
+    if (start.edge ? dx <= 68 || dy >= 48 : Math.abs(dx) <= 56 || dy >= 36) return;
+    if (selectionInside(termView)) return;
+    if (e.cancelable) e.preventDefault();
+    if (start.edge) closeTerminal();
+    else stepSiblingPane(dx < 0 ? 1 : -1);
+  }, {passive: false});
 
   const listEl = document.getElementById('agents');
   let cardStart = null;
@@ -698,15 +628,17 @@ function initNativeGestures() {
     }
   }, {passive: false});
 
-  const display = document.getElementById('termDisplay');
-  document.addEventListener('click', e => {
-    if (display.open && !display.contains(e.target)) closeTermDisplay();
-  });
-  display.addEventListener('keydown', e => {
-    if (e.key !== 'Escape' || !display.open) return;
-    closeTermDisplay();
-    display.querySelector('summary').focus();
-  });
+  for (const id of ['termDisplay', 'termPanePicker']) {
+    const details = document.getElementById(id);
+    document.addEventListener('click', e => {
+      if (details.open && !details.contains(e.target)) details.open = false;
+    });
+    details.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || !details.open) return;
+      details.open = false;
+      details.querySelector('summary').focus();
+    });
+  }
 
   const tc = document.getElementById('termContent');
   const hc = document.getElementById('historyContent');
@@ -718,6 +650,7 @@ document.addEventListener('DOMContentLoaded', () => {
   applyNativePrefs();
   initQuickKeys();
   initVoiceButton();
+  initTermPanePicker();
   initNativeGestures();
 });
 applyNativePrefs();

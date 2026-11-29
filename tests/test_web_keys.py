@@ -559,5 +559,118 @@ class WebToggleStateTests(unittest.TestCase):
         self.assertEqual([m["include_tools"] for m in sent], [True])
 
 
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+@unittest.skipIf(_chrome() is None, "no chromium build available")
+class WebEditorViewportTests(unittest.TestCase):
+    def test_keyboard_reserves_visible_space_for_inline_and_multiline_editors(self):
+        for width, height in ((390, 844), (820, 1180), (1112, 834)):
+            with self.subTest(width=width):
+                page = _open_page({"width": width, "height": height})
+                try:
+                    page.evaluate("""() => {
+                      const state = {height: innerHeight, top: 0};
+                      Object.defineProperties(visualViewport, {
+                        height: {get: () => state.height},
+                        offsetTop: {get: () => state.top},
+                        pageTop: {get: () => state.top + scrollY},
+                      });
+                      window.moveVisualViewport = (height, top) => {
+                        Object.assign(state, {height, top});
+                        visualViewport.dispatchEvent(new Event('resize'));
+                        visualViewport.dispatchEvent(new Event('scroll'));
+                      };
+                      ws = {readyState: 1, send: () => {}, close: () => {}};
+                      agents = [{pane_id: 'w1:p1', agent: 'omp', status: 'idle', has_session: false}];
+                      openTerminal('w1:p1');
+                      clearInterval(refreshInterval);
+                    }""")
+                    inline = page.locator("#termInput")
+                    inline.fill("正在输入")
+                    page.evaluate("moveVisualViewport(310, 58)")
+                    page.wait_for_function("document.body.classList.contains('term-editor-fit')")
+                    b = inline.bounding_box()
+                    self.assertGreaterEqual(b["y"], 58)
+                    self.assertLessEqual(b["y"] + b["height"], 368)
+                    self.assertEqual(inline.input_value(), "正在输入")
+                    page.locator("#composeToggleBtn").click()
+                    composer = page.locator("#composeInput")
+                    composer.fill("第一行\n第二行")
+                    for selector in ("#composeInput", "#composeSendBtn"):
+                        b = page.locator(selector).bounding_box()
+                        self.assertGreaterEqual(b["y"], 58, selector)
+                        self.assertLessEqual(b["y"] + b["height"], 368, selector)
+                    self.assertEqual(composer.input_value(), "第一行\n第二行")
+                    page.evaluate("document.activeElement.blur(); moveVisualViewport(innerHeight, 0)")
+                    page.wait_for_function("!document.body.classList.contains('term-editor-fit')")
+                    self.assertEqual(composer.input_value(), "第一行\n第二行")
+                    self.assertGreater(page.locator("#terminalView").bounding_box()["height"], 500)
+                finally:
+                    page.close()
+
+
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+@unittest.skipIf(_chrome() is None, "no chromium build available")
+class WebCompactHeaderTests(unittest.TestCase):
+    def open_session(self, page, chat):
+        page.evaluate("""chat => {
+          ws = {readyState: 1, send: () => {}, close: () => {}};
+          agents = [{pane_id: 'w1:p1', agent: 'omp', status: 'idle', has_session: chat}];
+          openTerminal('w1:p1');
+          clearInterval(refreshInterval);
+        }""", chat)
+
+    def test_default_is_compact_at_each_width_without_losing_settings(self):
+        for width, height, chat in ((320, 720, True), (820, 1180, False), (1112, 834, True)):
+            with self.subTest(width=width):
+                page = _open_page({"width": width, "height": height})
+                try:
+                    bar = page.locator("body > .header")
+                    session = page.locator("#terminalView")
+                    settings = session.get_by_role("button", name="Settings")
+                    pref = page.locator("#prefCompactToggle")
+                    sidebar = page.locator("#agentListView")
+                    self.assertTrue(bar.is_visible())
+                    self.open_session(page, chat)
+                    self.assertFalse(bar.is_visible())
+                    self.assertTrue(settings.is_visible())
+                    self.assertEqual(sidebar.is_visible(), width >= 960)
+                    compact = session.bounding_box()
+                    self.assertAlmostEqual(compact["y"] + compact["height"], height, delta=1)
+
+                    settings.click()
+                    self.assertTrue(page.locator("#settingsView").is_visible())
+                    self.assertEqual(pref.get_attribute("aria-checked"), "true")
+                    pref.click()
+                    bar.get_by_role("button", name="Settings").click()
+                    self.assertTrue(bar.is_visible())
+                    self.assertTrue(session.is_visible())
+                    self.assertFalse(settings.is_visible())
+                    self.assertEqual(sidebar.is_visible(), width >= 960)
+                    normal = session.bounding_box()
+                    self.assertAlmostEqual(normal["y"], bar.bounding_box()["height"], delta=1)
+                    self.assertAlmostEqual(compact["height"] - normal["height"], normal["y"], delta=1)
+                    if chat:
+                        header = session.locator(".term-header").bounding_box()
+                        history = session.locator("#termHistory").bounding_box()
+                        self.assertGreaterEqual(history["y"], header["y"] + header["height"] - 1)
+                finally:
+                    page.close()
+
+    def test_explicit_off_is_preserved_when_the_page_reloads(self):
+        page = _open_page({"width": 1112, "height": 834})
+        try:
+            self.open_session(page, False)
+            page.locator("#terminalView").get_by_role("button", name="Settings").click()
+            page.locator("#prefCompactToggle").click()
+            page.reload()
+            self.open_session(page, False)
+            self.assertTrue(page.locator("body > .header").is_visible())
+            self.assertFalse(page.locator(".term-settings").is_visible())
+            page.locator("body > .header").get_by_role("button", name="Settings").click()
+            self.assertEqual(page.locator("#prefCompactToggle").get_attribute("aria-checked"), "false")
+        finally:
+            page.close()
+
+
 if __name__ == "__main__":
     unittest.main()

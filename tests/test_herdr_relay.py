@@ -1506,6 +1506,229 @@ class RelayResponseTests(unittest.TestCase):
             self.assertEqual(errors[0]["pane_id"], pane_id)
 
 
+class TargetedReplyTests(unittest.TestCase):
+    pane_id = "w1:p1"
+    request_id = "reply-123"
+
+    def send(self, relay, command, *, targeted=True, pane_id=None, **fields):
+        request = {"type": command, "pane_id": pane_id or self.pane_id,
+                   "text": "hello", "request_id": self.request_id}
+        if targeted:
+            request.update(host="local", pane_kind="agent")
+        request.update(fields)
+        ws = _FakeWebSocket([json.dumps(request)], headers={"X-Herdr-Remote-Command": "1"})
+        asyncio.run(relay.handle_client(ws))
+        self.assertEqual(len(ws.sent), 1)
+        reply = json.loads(ws.sent[0])
+        self.assertEqual(reply["request_id"], self.request_id)
+        return reply
+
+    def agent(self, *, status="idle", host="local", pane_id=None):
+        return {"pane_id": pane_id or self.pane_id, "host": host, "status": status,
+                "agent": "claude", "remote": None if host == "local" else host}
+
+    def assert_ack(self, message, command, *, ok=True, targeted=True):
+        expected = {"type": "command_result", "command": command, "ok": ok,
+                    "request_id": self.request_id}
+        if targeted:
+            expected["delivery"] = "written" if ok else "unconfirmed"
+        self.assertEqual(message, expected)
+
+    def assert_refused(self, message):
+        self.assertEqual(message["type"], "error")
+        self.assertNotIn("delivery", message)
+
+    def test_native_tui_prompt_acks_only_exit_zero_without_a_separate_enter(self):
+        for returncode in (0, 1):
+            with self.subTest(returncode=returncode), loaded_relay() as relay:
+                relay.known_panes.add(self.pane_id)
+                completed = subprocess.CompletedProcess([], returncode, "private stdout", "private stderr")
+                with mock.patch.object(relay, "_invoke_herdr", return_value=completed) as invoke:
+                    self.assert_ack(self.send(relay, "agent_prompt", targeted=False),
+                                    "agent_prompt", ok=returncode == 0, targeted=False)
+                invoke.assert_called_once_with("agent", "prompt", self.pane_id, "hello", remote=None)
+
+    def test_targeted_tui_prompt_resolves_colliding_hosts_and_freezes_their_sessions(self):
+        with loaded_relay() as relay:
+            remote = "user@host"
+            relay.ACTIVE_SESSIONS.update({None: None, remote: "work"})
+            relay.update_pane_maps([self.agent(), self.agent(host=remote)])
+            completed = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(relay, "_invoke_herdr", return_value=completed) as invoke:
+                self.assert_ack(self.send(relay, "agent_prompt", session=None), "agent_prompt")
+                self.assert_ack(self.send(relay, "agent_prompt", host=remote), "agent_prompt")
+            self.assertEqual(invoke.call_args_list, [
+                mock.call("agent", "prompt", self.pane_id, "hello", remote=None, session=None),
+                mock.call("agent", "prompt", self.pane_id, "hello", remote=remote, session="work"),
+            ])
+
+    def test_targeted_tui_prompt_timeout_is_not_a_success_or_a_preflight_refusal(self):
+        with loaded_relay() as relay:
+            relay.update_pane_maps([self.agent()])
+            with mock.patch.object(relay, "_invoke_herdr",
+                                   side_effect=subprocess.TimeoutExpired("private command", 1)) as invoke:
+                self.assert_ack(self.send(relay, "agent_prompt"), "agent_prompt", ok=False)
+            invoke.assert_called_once()
+
+    def test_host_session_and_kind_mismatches_never_read_or_write(self):
+        with loaded_relay() as relay:
+            relay.ACTIVE_SESSIONS[None] = "personal"
+            relay.update_pane_maps([self.agent(status="blocked")], [])
+            with mock.patch.object(relay, "_invoke_herdr") as invoke, \
+                 mock.patch.object(relay, "read_pane") as read:
+                for command in ("agent_prompt", "respond"):
+                    for fields in ({"host": "other"}, {"session": None},
+                                   {"session": "work"}, {"pane_kind": "shell"}, {"host": ""}):
+                        with self.subTest(command=command, fields=fields):
+                            reply = self.send(relay, command, **fields)
+                            self.assert_refused(reply)
+                            self.assertIn("target changed", reply["message"])
+            invoke.assert_not_called()
+            read.assert_not_called()
+
+    def test_reclassified_or_removed_pane_does_not_accept_old_target(self):
+        with loaded_relay() as relay:
+            shell = {"pane_id": self.pane_id, "host": "local"}
+            agent = self.agent()
+            with mock.patch.object(relay, "_invoke_herdr") as invoke:
+                relay.update_pane_maps([agent], [])
+                relay.update_pane_maps([], [shell])
+                self.assert_refused(self.send(relay, "agent_prompt"))
+                self.assert_refused(self.send(relay, "respond", prompt_id="old"))
+                relay.update_pane_maps([agent], [])
+                self.assert_refused(self.send(relay, "respond", pane_kind="shell"))
+                relay.update_pane_maps([], [])
+                self.assert_refused(self.send(relay, "agent_prompt"))
+            invoke.assert_not_called()
+
+    def test_targeted_prompt_refuses_a_known_block_or_tui_block_race(self):
+        with loaded_relay() as relay:
+            blocked = subprocess.CompletedProcess(
+                [], 1, "", json.dumps({"error": {"code": "agent_blocked", "message": "private"}}))
+            with mock.patch.object(relay, "_invoke_herdr", return_value=blocked) as invoke:
+                relay.update_pane_maps([self.agent(status="blocked")])
+                early = self.send(relay, "agent_prompt")
+                invoke.assert_not_called()
+                relay.update_pane_maps([self.agent(status="idle")])
+                late = self.send(relay, "agent_prompt")
+            invoke.assert_called_once()
+            self.assert_refused(early)
+            self.assertEqual(early, late)
+            self.assertIn("blocked", early["message"])
+            self.assertNotIn("private", early["message"])
+
+    def test_targeted_respond_keeps_numbered_menu_and_stale_prompt_guards(self):
+        with loaded_relay() as relay:
+            relay.ACTIVE_SESSIONS[None] = "review"
+            relay.update_pane_maps([self.agent(status="blocked")])
+            screen = "Proceed?\n❯ 1. Yes\n  2. No"
+            prompt_id = relay.question_prompt_id(self.pane_id, screen)
+            completed = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(relay, "read_pane", return_value=screen) as read, \
+                 mock.patch.object(relay, "_invoke_herdr", return_value=completed) as invoke:
+                refused = self.send(relay, "respond", prompt_id="wrong", text="no")
+                self.assert_refused(refused)
+                self.assertIn("prompt changed", refused["message"])
+                invoke.assert_not_called()
+                self.assert_ack(self.send(relay, "respond", prompt_id=prompt_id, text="no"), "respond")
+            self.assertEqual(read.call_args_list, [
+                mock.call(self.pane_id, remote=None, session="review"),
+                mock.call(self.pane_id, remote=None, session="review"),
+            ])
+            invoke.assert_called_once_with(
+                "pane", "send-keys", self.pane_id, "2", remote=None, session="review")
+
+    def test_agent_respond_refuses_if_session_switches_during_prompt_read(self):
+        with loaded_relay() as relay:
+            relay.ACTIVE_SESSIONS[None] = "review"
+            relay.update_pane_maps([self.agent(status="blocked")])
+            screen = "yes, single permission"
+
+            def switch_during_read(*args, **kwargs):
+                relay.ACTIVE_SESSIONS[None] = "other"
+                relay.POLL_GENERATION += 1
+                return screen
+
+            with mock.patch.object(relay, "read_pane", side_effect=switch_during_read), \
+                 mock.patch.object(relay, "_invoke_herdr") as invoke:
+                reply = self.send(relay, "respond", text="yes",
+                                  prompt_id=relay.question_prompt_id(self.pane_id, screen))
+            self.assert_refused(reply)
+            self.assertIn("target changed", reply["message"])
+            invoke.assert_not_called()
+
+    def test_targeted_respond_enter_failure_reports_unconfirmed_on_shell_and_agent(self):
+        for kind in ("shell", "agent"):
+            with self.subTest(kind=kind), loaded_relay() as relay:
+                relay.ACTIVE_SESSIONS[None] = "review"
+                screen = "yes, single permission"
+                fields = {"pane_kind": kind, "text": "yes"}
+                if kind == "agent":
+                    relay.update_pane_maps([self.agent(status="blocked")], [])
+                    fields["prompt_id"] = relay.question_prompt_id(self.pane_id, screen)
+                else:
+                    relay.update_pane_maps([], [{"pane_id": self.pane_id, "host": "local"}])
+                outcomes = [subprocess.CompletedProcess([], 0, "", ""),
+                            subprocess.CompletedProcess([], 1, "private stdout", "private stderr")]
+                with mock.patch.object(relay, "read_pane", return_value=screen) as read, \
+                     mock.patch.object(relay, "_invoke_herdr", side_effect=outcomes) as invoke:
+                    reply = self.send(relay, "respond", **fields)
+                self.assertEqual(reply["type"], "error")
+                self.assertEqual(reply["delivery"], "unconfirmed")
+                self.assertNotIn("private", reply["message"])
+                self.assertEqual(read.call_count, 1 if kind == "agent" else 0)
+                self.assertEqual(invoke.call_args_list, [
+                    mock.call("pane", "send-text", self.pane_id, "yes", remote=None, session="review"),
+                    mock.call("pane", "send-keys", self.pane_id, "Enter", remote=None, session="review"),
+                ])
+
+    def test_targeted_shell_respond_acknowledges_write_and_enter(self):
+        with loaded_relay() as relay:
+            relay.update_pane_maps([], [{"pane_id": self.pane_id, "host": "local"}])
+            completed = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(relay, "read_pane") as read, \
+                 mock.patch.object(relay, "_invoke_herdr", return_value=completed) as invoke:
+                self.assert_ack(self.send(relay, "respond", pane_kind="shell"), "respond")
+            read.assert_not_called()
+            self.assertEqual([call.args for call in invoke.call_args_list], [
+                ("pane", "send-text", self.pane_id, "hello"),
+                ("pane", "send-keys", self.pane_id, "Enter"),
+            ])
+
+    def test_targeted_hc_blocked_exit_refuses_without_force_but_guarded_reply_can_force(self):
+        with loaded_relay() as relay:
+            pane_id = "hc:t1"
+            relay.update_pane_maps([self.agent(pane_id=pane_id)])
+            meta = {"backend": "hc", "raw_id": "t1", "pane_kind": "agent"}
+            exits = [subprocess.CompletedProcess([], 9, "", "private"),
+                     subprocess.CompletedProcess([], 0, "", "")]
+            with mock.patch.object(relay.backends, "get_pane_meta", return_value=meta), \
+                 mock.patch.object(relay.backends, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(relay.backends, "_run_cmd", side_effect=exits) as run:
+                refusal = self.send(relay, "agent_prompt", pane_id=pane_id)
+                self.assert_refused(refusal)
+                self.assertIn("blocked", refusal["message"])
+                run.assert_called_once_with(["hc", "send", "t1", "hello"], timeout=10.0)
+                relay.update_pane_maps([self.agent(pane_id=pane_id, status="blocked")])
+                screen = "yes, single permission"
+                with mock.patch.object(relay, "read_pane", return_value=screen):
+                    self.assert_ack(self.send(relay, "respond", pane_id=pane_id, text="yes",
+                                              prompt_id=relay.question_prompt_id(pane_id, screen)),
+                                    "respond")
+            self.assertEqual(run.call_args_list[-1], mock.call(
+                ["hc", "send", "--force", "t1", "yes"], timeout=10.0))
+
+    def test_rex_reply_to_replaced_chat_is_refused_before_writing(self):
+        with loaded_relay() as relay:
+            pane_id = "rex:block:a"
+            relay.update_pane_maps([{**self.agent(pane_id=pane_id), "chat_target": "next"}])
+            with mock.patch.object(relay.backends, "send_text_result") as write:
+                reply = self.send(relay, "agent_prompt", pane_id=pane_id, chat_target="previous")
+            self.assert_refused(reply)
+            self.assertIn("target changed", reply["message"])
+            write.assert_not_called()
+
+
 class RelayQuestionTests(unittest.TestCase):
     ASK_SCREEN = """
 ╭─ Ask ─╮
@@ -3319,6 +3542,40 @@ class RelayPaneReadSourceTests(unittest.TestCase):
                 {"type": "error", "message": "invalid pane read source"},
             )
 
+    def test_conditional_terminal_read_confirms_only_identical_nonempty_output(self):
+        pane_id = "w0:p1"
+        with loaded_relay() as relay:
+            relay.known_panes.add(pane_id)
+
+            def read(**fields):
+                request = {"type": "read_pane", "pane_id": pane_id, "format": "ansi", **fields}
+                ws = _FakeWebSocket([json.dumps(request)])
+                asyncio.run(relay.handle_client(ws))
+                return json.loads(ws.sent[-1])
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "pane_process", return_value={"name": "shell"}), \
+                 mock.patch.object(relay, "run_herdr", return_value="\x1b[31msame text") as capture:
+                legacy = read()
+                self.assertEqual(legacy, {"type": "pane_content", "pane_id": pane_id,
+                                          "content": "\x1b[31msame text"})
+                first = read(read_id=1)
+                self.assertEqual(first["content"], legacy["content"])
+                tag = first["revision"]
+                self.assertEqual(read(read_id=2, if_revision=tag, process=True), {
+                    "type": "pane_content", "pane_id": pane_id, "read_id": 2,
+                    "revision": tag, "not_modified": True, "process": {"name": "shell"},
+                })
+                capture.return_value = "\x1b[32msame text"
+                changed = read(read_id=3, if_revision=tag)
+                self.assertEqual(changed["content"], "\x1b[32msame text")
+                self.assertNotEqual(changed["revision"], tag)
+                self.assertNotIn("not_modified", changed)
+                capture.return_value = ""
+                self.assertEqual(read(read_id=4, if_revision=tag), {
+                    "type": "pane_content", "pane_id": pane_id, "read_id": 4, "content": "",
+                })
+
 
 class RelayPaneMapTests(unittest.TestCase):
     def test_layout_checks_the_target_and_omits_unlisted_panes(self):
@@ -3485,6 +3742,49 @@ class RelayPaneFieldTests(unittest.TestCase):
                          [("user", "does this work?"), ("assistant", "it does")])
         self.assertEqual(payload["total"], 2)
         self.assertFalse(payload["has_more"])
+
+    def test_history_revision_only_skips_the_same_latest_page(self):
+        pane_id = "w0:p1"
+        with loaded_relay() as relay:
+            relay.known_panes.add(pane_id)
+            body = {"messages": [{"uuid": "a", "text": "original"}], "unavailable": None}
+
+            def request(request_id, **extra):
+                ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id,
+                                                "request_id": request_id, **extra})])
+                asyncio.run(relay.handle_client(ws))
+                return json.loads(ws.sent[-1])
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.transcript, "history", return_value=body):
+                initial = request(1)
+                revision = initial["revision"]
+                self.assertEqual(request(2, if_revision=revision),
+                                 {"type": "history", "pane_id": pane_id, "request_id": 2,
+                                  "not_modified": True})
+                self.assertIn("messages", request(3, if_revision=revision, before="a"))
+                body["messages"][0]["text"] = "edited in place"
+                changed = request(4, if_revision=revision)
+            self.assertNotEqual(changed["revision"], revision)
+            self.assertEqual(changed["messages"], [{"uuid": "a", "text": "edited in place"}])
+
+    def test_rex_history_drops_a_page_if_the_chat_target_changes_during_read(self):
+        pane_id = "rex:block:a"
+        with loaded_relay() as relay:
+            relay.known_panes.add(pane_id)
+            ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id,
+                                            "request_id": 1, "chat_target": "previous"})])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.backends, "get_pane_meta", side_effect=[
+                     {"chat_target": "previous", "session_ref": {"kind": "id"}},
+                     {"chat_target": "next"},
+                 ]), mock.patch.object(relay.transcript, "history", return_value={
+                     "messages": [{"text": "must not cross to the new target"}],
+                 }):
+                asyncio.run(relay.handle_client(ws))
+            self.assertEqual(json.loads(ws.sent[-1]),
+                             {"type": "history", "pane_id": pane_id, "request_id": 1,
+                              "unavailable": "target-changed"})
 
     def test_get_history_reads_codex_rollouts_locally_and_over_ssh(self):
         pane_id = "w0:p1"

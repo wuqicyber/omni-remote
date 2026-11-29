@@ -309,7 +309,8 @@ class ClientPayloadTests(unittest.TestCase):
         # handler runs — not by typing into the pane and hoping Enter takes. The relay reaches
         # it through a worker thread, so the subprocess never stalls the event loop.
         relay = (ROOT / "relay" / "herdr_relay.py").read_text(encoding="utf-8")
-        self.assertIn('run_herdr, "agent", "prompt"', relay)
+        self.assertIn('run_herdr_result("agent", "prompt"', relay)
+        self.assertIn("asyncio.to_thread(prompt_delivery", relay)
         poller = (ROOT / "herdi-win" / "Services" / "HerdrPoller.cs").read_text(
             encoding="utf-8"
         )

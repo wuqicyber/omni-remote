@@ -465,6 +465,66 @@ class WebHistoryPanelTests(unittest.TestCase):
         finally:
             page.close()
 
+    def test_hidden_chat_pauses_and_unchanged_refresh_keeps_the_existing_turn(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            result = page.evaluate("""() => {
+              let visibility = 'visible';
+              Object.defineProperty(document, 'visibilityState', {get: () => visibility});
+              const sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              agents = [{pane_id: 'rex:block:1', agent: 'omp', project: 'api', status: 'working',
+                         has_session: true, chat_target: 'current'}];
+              openTerminal('rex:block:1');
+              clearInterval(refreshInterval);
+              const deliver = fields => handleMessage({type: 'history', pane_id: 'rex:block:1', ...fields});
+              deliver({request_id: sent[0].request_id, revision: 'revision',
+                       messages: [{uuid: 'a', role: 'assistant', text: 'keep this'}], total: 1});
+              const turn = document.querySelector('#historyContent .msg');
+              visibility = 'hidden';
+              mirrorTick();
+              const before = sent.length;
+              visibility = 'visible';
+              document.dispatchEvent(new Event('visibilitychange'));
+              const refresh = sent[1];
+              deliver({request_id: sent[0].request_id, messages: [{uuid: 'b', role: 'assistant', text: 'stale'}]});
+              deliver({request_id: refresh?.request_id, not_modified: true});
+              return {before, refresh, retained: turn === document.querySelector('#historyContent .msg'),
+                      loading: history_.loading};
+            }""")
+            self.assertEqual(result["before"], 1)
+            self.assertEqual(result["refresh"]["if_revision"], "revision")
+            self.assertEqual(result["refresh"]["chat_target"], "current")
+            self.assertTrue(result["retained"])
+            self.assertFalse(result["loading"])
+        finally:
+            page.close()
+
+    def test_replaced_chat_closes_and_old_draft_cannot_send(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              const agent = {pane_id: 'rex:block:1', agent: 'omp', project: 'api', status: 'working',
+                             has_session: true, chat_target: 'first'};
+              agents = [agent];
+              openTerminal(agent.pane_id);
+              clearInterval(refreshInterval);
+              handleMessage({type: 'history', pane_id: agent.pane_id, request_id: sent[0].request_id,
+                             messages: [{uuid: 'a', role: 'assistant', text: 'first agent'}], total: 1});
+            }""")
+            page.locator("#termInput").fill("draft for the first agent")
+            page.evaluate("""() => handleMessage({type: 'agents', agents: [
+              {...agents[0], chat_target: 'next'},
+            ], panes: []})""")
+            self.assertFalse(page.locator("#termHistory").is_visible())
+            self.assertFalse(page.evaluate("sendReply('inline')"))
+            self.assertEqual(page.locator("#termInput").input_value(), "draft for the first agent")
+            self.assertFalse(page.evaluate("sent.some(m => m.type === 'agent_prompt')"))
+        finally:
+            page.close()
+
     # ------------------------------------------------------------------ stamps
 
     def test_a_turn_is_stamped_in_the_readers_own_zone(self):

@@ -15,6 +15,7 @@
 <meta name="theme-color" content="#f5f5f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <!-- Blocking, before the stylesheet: restore a saved appearance before the first paint. -->
+<script src="js/i18n.js"></script>
 <script src="js/theme.js?v=themes-1"></script>
 <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
@@ -45,77 +46,86 @@ document.addEventListener('DOMContentLoaded', () => bind());
 </div>
 
 <div class="settings" id="settingsView">
-  <h2>Settings</h2>
+  <h2 data-i18n="Settings">Settings</h2>
   <div class="setting-group">
-    <label id="themeLabel">Appearance</label>
+    <label for="appLanguage" data-i18n="Language">Language</label>
+    <select id="appLanguage" onchange="setAppLanguage(this.value)">
+      <option value="auto" data-i18n="System language">System language</option>
+      <option value="en" lang="en">English</option>
+      <option value="zh-CN" lang="zh-CN">简体中文</option>
+    </select>
+    <p class="hint" data-i18n="Only the interface is translated. Commands, terminal output and messages stay unchanged.">Only the interface is translated. Commands, terminal output and messages stay unchanged.</p>
+  </div>
+  <div class="setting-group">
+    <label id="themeLabel" data-i18n="Appearance">Appearance</label>
     <div class="theme-seg" role="radiogroup" aria-labelledby="themeLabel">
-      <button type="button" role="radio" data-theme-choice="auto" aria-checked="true" onclick="setTheme('auto')">Auto</button>
-      <button type="button" role="radio" data-theme-choice="light" aria-checked="false" onclick="setTheme('light')">Light</button>
-      <button type="button" role="radio" data-theme-choice="dark" aria-checked="false" onclick="setTheme('dark')">Dark</button>
-      <button type="button" role="radio" data-theme-choice="custom" aria-checked="false" onclick="setTheme('custom')" disabled>Custom</button>
+      <button type="button" role="radio" data-theme-choice="auto" data-i18n="Auto" aria-checked="true" onclick="setTheme('auto')">Auto</button>
+      <button type="button" role="radio" data-theme-choice="light" data-i18n="Light" aria-checked="false" onclick="setTheme('light')">Light</button>
+      <button type="button" role="radio" data-theme-choice="dark" data-i18n="Dark" aria-checked="false" onclick="setTheme('dark')">Dark</button>
+      <button type="button" role="radio" data-theme-choice="custom" data-i18n="Custom" aria-checked="false" onclick="setTheme('custom')" disabled>Custom</button>
     </div>
-    <div class="hint">Auto follows the system. <span id="themeResolved"></span></div>
+    <div class="hint"><span data-i18n="Auto follows the system.">Auto follows the system.</span> <span id="themeResolved"></span></div>
     <details class="theme-editor">
-      <summary>Customize colors</summary>
-      <p class="hint" id="customThemeHint">Edit or paste a palette JSON, then apply to enable Custom. Use #RRGGBB colors with at least 4.5:1 text contrast. This changes the web interface and history, not live terminal colors.</p>
-      <label for="themePalette">Palette JSON</label>
+      <summary data-i18n="Customize colors">Customize colors</summary>
+      <p class="hint" id="customThemeHint" data-i18n="Edit or paste a palette JSON, then apply to enable Custom. Use #RRGGBB colors with at least 4.5:1 text contrast. This changes the web interface and history, not live terminal colors.">Edit or paste a palette JSON, then apply to enable Custom. Use #RRGGBB colors with at least 4.5:1 text contrast. This changes the web interface and history, not live terminal colors.</p>
+      <label for="themePalette" data-i18n="Palette JSON">Palette JSON</label>
       <textarea id="themePalette" rows="14" maxlength="4096" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-describedby="customThemeHint themeStatus" aria-invalid="false"></textarea>
       <div class="theme-actions">
-        <button type="button" onclick="applyCustomTheme()">Apply custom colors</button>
-        <button type="button" class="theme-reset" onclick="resetCustomTheme()">Reset custom colors</button>
+        <button type="button" onclick="applyCustomTheme()" data-i18n="Apply custom colors">Apply custom colors</button>
+        <button type="button" class="theme-reset" onclick="resetCustomTheme()" data-i18n="Reset custom colors">Reset custom colors</button>
       </div>
       <p class="hint" id="themeStatus" role="status" aria-live="polite"></p>
     </details>
   </div>
   <div class="setting-group">
-    <label>Reading &amp; Display</label>
+    <label data-i18n="Reading &amp; Display">Reading &amp; Display</label>
     <div class="pref-row">
       <div class="pref-info">
-        <div class="pref-title">Open agents in Chat view</div>
-        <div class="hint">Start with the transcript when available; ordinary terminals open in Terminal.</div>
+        <div class="pref-title" data-i18n="Open agents in Chat view">Open agents in Chat view</div>
+        <div class="hint" data-i18n="Start with the transcript when available; ordinary terminals open in Terminal.">Start with the transcript when available; ordinary terminals open in Terminal.</div>
       </div>
       <button type="button" class="pref-toggle" id="prefChatToggle" role="switch" aria-checked="true" onclick="togglePreferChat()">On</button>
     </div>
     <div class="pref-row">
       <div class="pref-info">
-        <div class="pref-title">Compact terminal header</div>
-        <div class="hint">Hide the top app bar inside a session for 44px more reading space.</div>
+        <div class="pref-title" id="prefCompactTitle" data-i18n="Compact terminal header">Compact terminal header</div>
+        <div class="hint" data-i18n="Hide the app bar in sessions. Settings stays available in the session header.">Hide the app bar in sessions. Settings stays available in the session header.</div>
       </div>
-      <button type="button" class="pref-toggle" id="prefCompactToggle" role="switch" aria-checked="false" onclick="toggleCompactHeader()">Off</button>
+      <button type="button" class="pref-toggle" id="prefCompactToggle" role="switch" aria-labelledby="prefCompactTitle" aria-checked="true" onclick="toggleCompactHeader()">On</button>
     </div>
   </div>
   <div class="setting-group">
     <details class="theme-editor quick-key-settings">
-      <summary>Customize terminal keys</summary>
-      <p class="hint">Choose the keys that appear below the terminal. The full keyboard is still available.</p>
+      <summary data-i18n="Customize terminal keys">Customize terminal keys</summary>
+      <p class="hint" data-i18n="Choose the keys that appear below the terminal. The full keyboard is still available.">Choose the keys that appear below the terminal. The full keyboard is still available.</p>
       <div id="quickKeyChoices" role="group" aria-label="Keys on the terminal bar"></div>
-      <button type="button" onclick="resetQuickKeys()">Reset keys</button>
+      <button type="button" onclick="resetQuickKeys()" data-i18n="Reset keys">Reset keys</button>
     </details>
   </div>
   <div class="setting-group">
-    <label for="relayUrl">Relay URL</label>
+    <label for="relayUrl" data-i18n="Relay URL">Relay URL</label>
     <input id="relayUrl" type="url" placeholder="wss://your-tunnel.trycloudflare.com" />
-    <label for="relayToken" style="margin-top:8px">Token (optional)</label>
+    <label for="relayToken" style="margin-top:8px" data-i18n="Token (optional)">Token (optional)</label>
     <input id="relayToken" type="password" placeholder="shared secret" autocomplete="off" />
-    <button onclick="saveAndConnect()">Connect</button>
-    <div class="hint">Run <code>./relay/start.sh</code> to get a URL. <a href="https://github.com/dcolinmorgan/herdr-remote/blob/main/QUICKSTART.md" style="color:var(--blue)">Setup guide →</a></div>
+    <button onclick="saveAndConnect()" data-i18n="Connect">Connect</button>
+    <div class="hint"><span data-i18n="Start the relay with">Start the relay with</span> <code>./relay/start.sh</code>. <a href="https://github.com/dcolinmorgan/herdr-remote/blob/main/QUICKSTART.md" style="color:var(--blue)" data-i18n="Setup guide →">Setup guide →</a></div>
   </div>
 
   <div class="setting-group">
-    <label>Saved Sessions</label>
+    <label data-i18n="Saved Sessions">Saved Sessions</label>
     <div id="sessionList" style="margin:8px 0"></div>
-    <button onclick="saveCurrentSession()" style="font-size:0.8rem;padding:8px 12px">+ Save Current Session</button>
-    <div class="hint">Switch between multiple herdr relays.</div>
+    <button onclick="saveCurrentSession()" style="font-size:0.8rem;padding:8px 12px" data-i18n="+ Save Current Session">+ Save Current Session</button>
+    <div class="hint" data-i18n="Switch between multiple herdr relays.">Switch between multiple herdr relays.</div>
   </div>
 
   <div class="setting-group">
-    <label>Push Notifications</label>
+    <label data-i18n="Push Notifications">Push Notifications</label>
     <div id="pushStatus" style="font-size:0.75rem;margin-bottom:6px"></div>
     <button id="pushToggle" onclick="togglePush()">Enable Push</button>
-    <div class="hint">Get notified when agents are blocked, even with this tab closed.</div>
+    <div class="hint" data-i18n="Get notified when agents are blocked, even with this tab closed.">Get notified when agents are blocked, even with this tab closed.</div>
   </div>
   <div class="setting-group">
-    <label>Status</label>
+    <label data-i18n="Status">Status</label>
     <div id="settingsStatus" style="font-size:0.75rem"></div>
   </div>
 </div>
@@ -124,16 +134,15 @@ document.addEventListener('DOMContentLoaded', () => bind());
   <div class="omni-bar" id="omniBar">
     <div class="omni-controls">
       <div class="mode-seg" role="group" aria-label="View mode">
-        <button type="button" id="navModeInbox" aria-pressed="true" onclick="setNavMode('inbox')">Inbox<span class="mode-badge" style="display:none"></span></button>
-        <button type="button" id="navModeSpaces" aria-pressed="false" onclick="setNavMode('spaces')">Spaces<span class="mode-count"></span></button>
+        <button type="button" id="navModeInbox" aria-pressed="true" onclick="setNavMode('inbox')"><span data-i18n="Inbox">Inbox</span><span class="mode-badge" style="display:none"></span></button>
+        <button type="button" id="navModeSpaces" aria-pressed="false" onclick="setNavMode('spaces')"><span data-i18n="Spaces">Spaces</span><span class="mode-count"></span></button>
       </div>
-      <div class="omni-search-wrap">
-        <svg class="omni-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
-        <input id="omniSearch" type="search" placeholder="Search…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" oninput="onOmniSearch(this.value)" aria-label="Filter agents and spaces" />
-        <button type="button" id="omniSearchClear" class="omni-search-clear" style="display:none" onclick="clearOmniSearch()" aria-label="Clear filter">✕</button>
-      </div>
+      <button type="button" id="paneSearchButton" class="pane-search-trigger" onclick="openPaneSearch()" aria-haspopup="dialog" aria-label="Jump to a session" title="Jump to a session">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+        <span data-i18n="Search…">Search…</span>
+      </button>
       <select id="sourceFilter" aria-label="Filter by runtime source" onchange="setSourceFilter(this.value)" hidden>
-        <option value="all">Sources</option>
+        <option value="all" data-i18n="Sources">Sources</option>
         <option value="rex">Rex</option>
         <option value="herdr-core">Herdr App</option>
         <option value="herdr">Herdr TUI</option>
@@ -142,6 +151,15 @@ document.addEventListener('DOMContentLoaded', () => bind());
   </div>
   <div class="agents" id="agents"></div>
 </div>
+
+<dialog id="paneSearchDialog" aria-labelledby="paneSearchTitle">
+  <div class="pane-search-header">
+    <h2 id="paneSearchTitle" data-i18n="Jump to a session">Jump to a session</h2>
+    <button type="button" onclick="closePaneSearch()" aria-label="Close">✕</button>
+  </div>
+  <input id="paneSearchInput" type="search" placeholder="Search…" aria-label="Search agents, terminals and projects." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+  <div id="paneSearchResults"></div>
+</dialog>
 
 <div class="view" id="timelineView" style="display:none;padding:12px;">
   <div id="timelineList" style="font-family:monospace;font-size:0.75rem;line-height:1.8;"></div>
@@ -152,18 +170,24 @@ document.addEventListener('DOMContentLoaded', () => bind());
     <button class="back" onclick="closeTerminal()" aria-label="Back to agent list"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
     <span class="term-title-wrap">
       <span class="src-badge" id="termSourceBadge" style="display:none"></span>
+      <span class="session-connection" id="sessionConnection" role="status" hidden></span>
       <span class="title" id="termTitle"></span><span class="title" id="historyTitle"></span>
     </span>
     <span class="session-modes" id="sessionModes" role="group" aria-label="Session view">
-      <button type="button" id="terminalModeBtn" aria-pressed="true" onclick="showTerminalMode()">Terminal</button>
-      <button type="button" class="history-btn" id="historyBtn" aria-pressed="false" onclick="if (this.getAttribute('aria-pressed') !== 'true') toggleHistory()">Chat</button>
+      <button type="button" id="terminalModeBtn" aria-pressed="true" onclick="showTerminalMode()" data-i18n="Terminal">Terminal</button>
+      <button type="button" class="history-btn" id="historyBtn" aria-pressed="false" onclick="if (this.getAttribute('aria-pressed') !== 'true') toggleHistory()" data-i18n="Chat">Chat</button>
     </span>
+    <details id="termPanePicker" class="term-pane-picker" hidden>
+      <summary aria-label="Tab panes" title="Tab panes"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M11 4v16m0-8h10"/></svg></summary>
+      <div id="termPaneChoices" class="term-pane-sheet" role="group" aria-label="Tab panes"></div>
+    </details>
+    <button type="button" class="term-settings" aria-label="Settings" title="Settings" aria-controls="settingsView" onclick="toggleSettings()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg></button>
     <details id="termDisplay" class="term-display">
       <summary aria-label="Terminal options" title="Terminal options">⋯</summary>
       <div class="term-display-options">
-        <button type="button" class="icon-toggle" id="searchBtn" aria-pressed="false" onclick="toggleSearch()">Find in output</button>
-        <button type="button" onclick="closeTermDisplay(); followPane()">Refresh pane</button>
-        <button type="button" id="wrapToggleBtn" aria-pressed="true" onclick="toggleTermWrap()">Wrap long lines</button>
+        <button type="button" class="icon-toggle" id="searchBtn" aria-pressed="false" onclick="toggleSearch()" data-i18n="Find in output">Find in output</button>
+        <button type="button" onclick="closeTermDisplay(); followPane()" data-i18n="Refresh pane">Refresh pane</button>
+        <button type="button" id="wrapToggleBtn" aria-pressed="true" onclick="toggleTermWrap()" data-i18n="Wrap long lines">Wrap long lines</button>
         <div class="term-font-option">
           <button type="button" onclick="stepTermFontSize(-1)" aria-label="Smaller terminal text">A−</button>
           <span id="termFontValue"></span>
@@ -187,8 +211,8 @@ document.addEventListener('DOMContentLoaded', () => bind());
     <div class="hist-bar">
       <input class="hist-find" id="historyFind" type="text" placeholder="Filter loaded turns..." autocomplete="off" oninput="renderHistory()" style="display:none" />
       <span class="hist-count" id="historyCount"></span>
-      <button class="hist-toggle" id="historyFindBtn" aria-pressed="false" onclick="toggleHistoryFind()" title="Filter loaded turns">Find</button>
-      <button class="hist-toggle" id="historyToolsBtn" aria-pressed="true" onclick="toggleHistoryTools()" title="Show tool calls">Tools</button>
+      <button class="hist-toggle" id="historyFindBtn" aria-pressed="false" onclick="toggleHistoryFind()" title="Filter loaded turns" data-i18n="Find">Find</button>
+      <button class="hist-toggle" id="historyToolsBtn" aria-pressed="true" onclick="toggleHistoryTools()" title="Show tool calls" data-i18n="Tools">Tools</button>
     </div>
     <div class="hist-body" id="historyContent"></div>
   </div>
@@ -203,17 +227,18 @@ document.addEventListener('DOMContentLoaded', () => bind());
   <button type="button" class="scroll-fab" id="scrollBottomFab" style="display:none" onclick="scrollToBottomNow()" aria-label="Scroll to bottom">↓</button>
   <div class="quick-actions" id="quickActions"></div>
   <div class="qa-hint qa-error send-error" id="sendError" role="alert" hidden></div>
+  <div class="reply-status" id="replyStatus" role="status" hidden></div>
   <div class="compose-drawer" id="composeDrawer" style="display:none">
     <div class="compose-head">
-      <span>Compose prompt</span>
-      <button type="button" class="compose-clear" onclick="clearComposeDraft()">Clear</button>
+      <span data-i18n="Compose prompt">Compose prompt</span>
+      <button type="button" class="compose-clear" onclick="clearComposeDraft()" data-i18n="Clear">Clear</button>
       <button type="button" class="compose-close" onclick="hideComposeDrawer()" aria-label="Close composer">✕</button>
     </div>
-    <textarea id="composeInput" rows="4" placeholder="Write a multi-line prompt or paste code…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" oninput="saveComposeDraft()"></textarea>
+    <textarea id="composeInput" rows="4" placeholder="Write a multi-line prompt or paste code…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" oninput="rememberReplyDraft('compose')"></textarea>
     <div class="compose-foot">
-      <button type="button" class="compose-voice" id="composeVoiceBtn" style="display:none" aria-pressed="false" onclick="toggleVoiceInput()" aria-label="Voice dictation">🎤 Dictate</button>
-      <span class="compose-hint">Draft saved locally</span>
-      <button type="button" class="compose-send" onclick="sendComposedText()">Send Prompt</button>
+      <button type="button" class="compose-voice" id="composeVoiceBtn" style="display:none" aria-pressed="false" onclick="toggleVoiceInput()" aria-label="Voice dictation" data-i18n="🎤 Dictate">🎤 Dictate</button>
+      <span class="compose-hint" data-i18n="Draft saved locally">Draft saved locally</span>
+      <button type="button" id="composeSendBtn" class="compose-send" onclick="sendComposedText()" data-i18n="Send Prompt">Send Prompt</button>
     </div>
   </div>
   <div class="quick-key-strip" id="quickKeyStrip" role="group" aria-label="Quick terminal keys"></div>
@@ -229,16 +254,16 @@ document.addEventListener('DOMContentLoaded', () => bind());
     <button type="button" class="dock-toggle compose-toggle" id="composeToggleBtn" aria-pressed="false" onclick="toggleComposeDrawer()" aria-label="Multi-line compose" title="Multi-line compose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20H4V4h10m8 4-9 9H9v-4l9-9z"/></svg></button>
     <button class="dock-toggle dock-quick" id="quickDockBtn" aria-pressed="false" onclick="toggleQuickDock()" aria-label="Quick actions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></button>
     <button class="dock-toggle dock-keys" id="keysDockBtn" aria-pressed="false" onclick="toggleKeysDock()" aria-label="Keys"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h.001M12 12h.001M16 12h.001M7 16h10"/></svg></button>
-    <button class="term-send" onclick="sendText()" aria-label="Send"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
+    <button id="termSendBtn" class="term-send" onclick="sendText()" aria-label="Send"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
   </div>
   <div class="term-keys" id="termKeys" style="display:none">
     <!-- Key queue strip (visible when composing) -->
     <div id="keyQueueStrip" style="display:none;width:100%;padding:6px 0;border-bottom:1px solid var(--border);margin-bottom:6px;flex-wrap:wrap;gap:4px;align-items:center"></div>
     <!-- Pad switch and the presets disclosure share one line -->
     <div class="keys-bar">
-      <button class="tab-btn" id="tabKeys" aria-pressed="true" onclick="switchKeyTab('keys')">Keys</button>
+      <button class="tab-btn" id="tabKeys" aria-pressed="true" onclick="switchKeyTab('keys')" data-i18n="Keys">Keys</button>
       <button class="tab-btn" id="tabDigits" aria-pressed="false" onclick="switchKeyTab('digits')">123</button>
-      <button class="presets-btn" id="presetsBtn" aria-pressed="false" onclick="toggleCtrlPresets()">Presets <span id="ctrlChevron">▸</span></button>
+      <button class="presets-btn" id="presetsBtn" aria-pressed="false" onclick="toggleCtrlPresets()"><span data-i18n="Presets">Presets</span> <span id="ctrlChevron">▸</span></button>
     </div>
     <!-- Keys pad -->
     <div id="keysPad" style="width:100%">
@@ -266,7 +291,7 @@ document.addEventListener('DOMContentLoaded', () => bind());
   <!-- Quick actions dock -->
   <div class="term-keys" id="quickDock" style="display:none">
     <div style="display:flex;align-items:center;justify-content:space-between;width:100%;margin-bottom:8px">
-      <span style="font-size:0.7rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted)">Quick Actions</span>
+      <span style="font-size:0.7rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted)" data-i18n="Quick Actions">Quick Actions</span>
       <button onclick="toggleQuickDock()" aria-label="Close" style="background:none;border:none;color:var(--muted);font-size:1rem;cursor:pointer">✕</button>
     </div>
     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px;width:100%">
@@ -290,7 +315,7 @@ document.addEventListener('DOMContentLoaded', () => bind());
   <div onclick="closePalette()" style="position:absolute;inset:0;background:rgba(0,0,0,0.5)"></div>
   <div style="position:absolute;bottom:0;left:50%;transform:translateX(-50%);width:100%;max-width:420px;max-height:50dvh;background:var(--surface);border-top-left-radius:16px;border-top-right-radius:16px;border-top:1px solid var(--border);display:flex;flex-direction:column;padding-bottom:calc(8px + env(safe-area-inset-bottom,0px))">
     <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px">
-      <span style="font-size:0.8rem;font-weight:600;flex:1">Commands</span>
+      <span style="font-size:0.8rem;font-weight:600;flex:1" data-i18n="Commands">Commands</span>
       <button onclick="closePalette()" aria-label="Close" style="background:none;border:none;color:var(--muted);font-size:1.2rem;cursor:pointer">✕</button>
     </div>
     <input id="cmdSearch" type="text" placeholder="Search commands…" autocomplete="off" autocorrect="off" style="margin:8px 12px;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:16px" oninput="filterCommands()" />
@@ -306,8 +331,10 @@ document.addEventListener('DOMContentLoaded', () => bind());
 <script src="js/omni.js"></script>
 <script src="js/spaces.js"></script>
 <script src="js/cards.js"></script>
+<script src="js/pane-search.js"></script>
 <script src="js/mirror.js"></script>
 <script src="js/upload.js"></script>
+<script src="js/replies.js"></script>
 <script src="js/nav.js"></script>
 <script src="js/palette.js"></script>
 <script src="js/push.js"></script>
