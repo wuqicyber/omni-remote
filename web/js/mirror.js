@@ -25,6 +25,60 @@
 // The newline between two lines is a text node BETWEEN the spans rather than inside one, so
 // `el.textContent` is byte-identical to the old flat render -- doSearch counts offsets in it.
 
+const TERM_RULE_LINE_RE = /^(?=.*[─━═\-=_])[ \t\u2500-\u257f+\-=_]{4,}$/;
+const TERM_TITLED_RULE_RE = /^([ \t]*[╭╰┌└├╞╟╔╚╠]?[─━═]{3,}[ \t]*)(\S.*?)([ \t]*[─━═]+[╮╯┐┘┤╡╢╗╝╣]?[ \t]*)$/;
+const TERM_FRAME_PAD_RE = /^([ \t]*[│┃║](?:.*?\S)?)([ \t]{3,}[│┃║][ \t]*)$/;
+const TERM_TITLE_PARTS = ['term-rule-lead', 'term-rule-title', 'term-rule-tail'];
+const TERM_FRAME_PARTS = ['term-frame-body', 'term-frame-pad'];
+
+// Split at display boundaries, not ANSI boundaries. Preserve all text (including the rails)
+// for search and copying, and keep the original ANSI styles on both sides of each split.
+function segmentTermLine(line, parts, classes) {
+  const segments = parts.map((_, i) => {
+    const span = document.createElement('span');
+    span.className = classes[i];
+    return span;
+  });
+  let offset = 0, index = 0, end = parts[0].length;
+  for (const run of [...line.childNodes]) {
+    const text = run.textContent;
+    for (let start = 0; start < text.length;) {
+      const next = Math.min(text.length, end - offset);
+      if (!start && next === text.length) {
+        segments[index].appendChild(run);
+      } else {
+        const piece = run.cloneNode(false);
+        piece.textContent = text.slice(start, next);
+        segments[index].appendChild(piece);
+      }
+      if (offset + next === end && ++index < parts.length) end += parts[index].length;
+      start = next;
+    }
+    offset += text.length;
+  }
+  line.replaceChildren(...segments);
+}
+
+function tagTermLine(line) {
+  const text = line.textContent;
+  if (TERM_RULE_LINE_RE.test(text)) {
+    line.classList.add('term-rule');
+  } else {
+    const title = TERM_TITLED_RULE_RE.exec(text);
+    if (title) {
+      line.classList.add('term-rule', 'term-titled-rule');
+      segmentTermLine(line, title.slice(1), TERM_TITLE_PARTS);
+    } else {
+      const frame = TERM_FRAME_PAD_RE.exec(text);
+      if (frame) {
+        line.classList.add('term-framed-line');
+        segmentTermLine(line, frame.slice(1), TERM_FRAME_PARTS);
+      }
+    }
+  }
+  return line;
+}
+
 function mirrorLineNodes(content) {
   const lines = [];
   let line = document.createElement('span');
@@ -39,7 +93,7 @@ function mirrorLineNodes(content) {
     const parts = text.split('\n');
     for (let i = 0; i < parts.length; i++) {
       if (i > 0) {
-        lines.push(line);
+        lines.push(tagTermLine(line));
         line = document.createElement('span');
         line.className = 'term-line';
       }
@@ -49,10 +103,9 @@ function mirrorLineNodes(content) {
       line.appendChild(piece);
     }
   }
-  lines.push(line);
+  lines.push(tagTermLine(line));
   return lines;
 }
-
 // Same run, meaning the same box with the same styling -- its TEXT is compared separately, because
 // text is the part that can sometimes be healed instead of replaced.
 function mirrorSameRun(a, b) {
@@ -65,8 +118,24 @@ function mirrorTextNode(node) {
   return node.childNodes.length === 1 && node.firstChild.nodeType === 3 ? node.firstChild : null;
 }
 
-// One line against what it should say. Returns whether the DOM moved.
+// Keep a title's text nodes when only its decorative rails change.
 function mirrorPatchLine(line, want) {
+  if (line.className !== want.className) {
+    line.className = want.className;
+    line.replaceChildren(...want.childNodes);
+    return true;
+  }
+  if (!line.classList.contains('term-titled-rule') && !line.classList.contains('term-framed-line')) {
+    return mirrorPatchRuns(line, want);
+  }
+  let changed = false;
+  for (let i = 0; i < want.children.length; i++) {
+    if (mirrorPatchRuns(line.children[i], want.children[i])) changed = true;
+  }
+  return changed;
+}
+
+function mirrorPatchRuns(line, want) {
   const have = [...line.childNodes], next = [...want.childNodes];
   let i = 0, changed = false;
   for (; i < have.length && i < next.length; i++) {
@@ -79,7 +148,10 @@ function mirrorPatchLine(line, want) {
     text.appendData(now.slice(was.length));
     changed = true;
   }
-  if (i < have.length) { line.replaceChildren(...next); return true; }
+  if (i < have.length) {
+    line.replaceChildren(...next);
+    return true;
+  }
   for (; i < next.length; i++) { line.appendChild(next[i]); changed = true; }
   return changed;
 }
@@ -159,6 +231,16 @@ function mirrorPatch(el, content) {
 // even sent while a selection is held: it would cost the relay a herdr call -- an SSH round trip
 // for a remote host -- to fetch content this tick has already decided it may not render.
 function mirrorTick() {
+  // When Chat/History is visible, keep it live-synced silently instead of letting it go stale.
+  const histPanel = document.getElementById('termHistory');
+  if (histPanel && histPanel.style.display !== 'none') {
+    const findInput = document.getElementById('historyFind');
+    const filtering = findInput && findInput.value.trim();
+    if (!filtering && !selectionInside(document.getElementById('historyContent'))) {
+      loadHistory(null, true);
+    }
+    return;
+  }
   // History does not change under you. Once the reader has paged back, the live screen is no
   // longer what is on display, so there is nothing for a tick to keep up to date.
   if (!paneFollowing) return;
@@ -170,6 +252,9 @@ function closeTerminal() { navClose('terminal', hideTerminal); }
 
 function hideTerminal() {
   activePane = null; clearInterval(refreshInterval);
+  if (typeof hideComposeDrawer === 'function') hideComposeDrawer();
+  closeTermDisplay();
+  hideHistory();
   document.getElementById('terminalView').classList.remove('active');
   document.getElementById('agentListView').style.display = '';
 }
@@ -204,25 +289,17 @@ function canLoadMore() {
 let paneFollowing = true;
 function refreshPane() {
   if (!ws || ws.readyState !== WebSocket.OPEN || !activePane) return;
-  // Every read is `recent`, following or not. `visible` is the rendered grid and nothing else, so
-  // following opened the mirror onto one screenful with no history behind it. Priming with a single
-  // `recent` read would not have survived either: mirrorPatch reconciles the WHOLE buffer, so the
-  // next 3s pass deletes every line the viewport no longer holds.
-  //
-  // And the per-pane rule this replaces -- `recent` wherever a ring exists -- was a distinction
-  // without a difference. Measured on this host (herdr 0.8.2, all 35 live panes, ansi, `recent` 200
-  // against `visible` at the pane's own height): all 9 agent panes report no ring, so the two come
-  // back BYTE-IDENTICAL. The gap exists only on shell panes holding a ring (+1.4KB to +52KB), and
-  // that ring is exactly the scrollback the reader opened the pane to see.
-  //
-  // Bounded by construction: a follow read is always PANE_LINES_BASE, because loadMore stops the
-  // tick before paneLines can grow past it.
+  // `visible` loses scrollback on every tick. Both recent modes keep it; Wrap uses logical lines
+  // so the phone doesn't wrap Herdr's existing soft breaks a second time. Without Wrap, keep the
+  // original terminal rows for column-aligned output.
+  // A follow read stays at PANE_LINES_BASE: loadMore stops the tick before asking for more.
+  const source = termWrapEnabled ? 'recent-unwrapped' : 'recent';
   const request = {
     type: 'read_pane',
     pane_id: activePane,
     lines: paneLines,
     format: 'ansi',
-    source: 'recent',
+    source,
   };
   // One extra CLI call on the relay -- one SSH round trip for a remote host -- so it is asked
   // once per terminal, not on the 3s mirror tick. A directory does not identify a shell pane;
@@ -267,6 +344,7 @@ let searchIndex = 0;
 let originalContent = '';
 
 function toggleSearch() {
+  closeTermDisplay();
   const bar = document.getElementById('termSearch');
   const input = document.getElementById('searchInput');
   if (bar.style.display === 'none') {
@@ -290,28 +368,78 @@ function hideSearch() {
   clearSearch();
 }
 
-// The panel is absolutely positioned inside the terminal view and has to start below its header,
-// which is 45px tall on a phone and taller on a desktop where the layout has more room.
+// Keep the history panel between the session header and whichever composer is visible.
 function positionHistoryPanel() {
   const panel = document.getElementById('termHistory');
+  const view = document.getElementById('terminalView');
   const header = document.querySelector('.term-header');
-  if (panel.style.display !== 'none' && header) panel.style.top = header.offsetHeight + 'px';
+  const term = document.getElementById('termContent');
+  if (!panel || panel.style.display === 'none') return;
+  if (header) panel.style.top = header.offsetHeight + 'px';
+  if (view && term) {
+    const vr = view.getBoundingClientRect();
+    const tr = term.getBoundingClientRect();
+    const bottomDock = Math.max(0, Math.round(vr.bottom - tr.bottom));
+    panel.style.bottom = bottomDock + 'px';
+  }
+}
+
+function showTerminalMode() {
+  if (document.getElementById('termHistory').style.display === 'none') return;
+  navClose('history', hideHistory);
+  if (paneFollowing) refreshPane();
 }
 
 function toggleHistory() {
-  const panel = document.getElementById('termHistory');
-  if (panel.style.display !== 'none') { navClose('history', hideHistory); return; }
-  panel.style.display = 'flex';
-  setPressed('historyBtn', true);
+  if (document.getElementById('termHistory').style.display !== 'none') showTerminalMode();
+  else openHistory();
+}
+
+let autoHistoryPending = false;
+
+function openHistory(automatic = false) {
+  if (!activePane || ws?.readyState !== WebSocket.OPEN) {
+    if (!automatic) showOmniToast('Not connected. Chat is unavailable.');
+    return;
+  }
+  closeTermDisplay();
+  hideSearch();
+  showDock(null);
+  document.getElementById('historyTitle').textContent = document.getElementById('termTitle').textContent;
+  document.getElementById('termHistory').style.display = 'flex';
+  setChatChrome(true);
   positionHistoryPanel();
-  hideSearch(); // the two share the space under the header
-  navPush('history', hideHistory);
+  // Chat opened as the default is the pane itself, not another Back step.
+  if (!automatic) navPush('history', hideHistory);
+  autoHistoryPending = automatic;
+  history_.loading = false;
   loadHistory();
 }
 
 function hideHistory() {
+  autoHistoryPending = false;
   document.getElementById('termHistory').style.display = 'none';
-  setPressed('historyBtn', false);
+  setChatChrome(false);
+}
+
+function setChatChrome(on) {
+  document.getElementById('terminalView').classList.toggle('chat-view', on);
+  document.getElementById('termInput').placeholder = on ? 'Reply…' : 'Type…';
+  setPressed('historyBtn', on);
+  setPressed('terminalModeBtn', !on);
+  updateScrollFab();
+}
+
+function sameHistoryTurn(a, b) {
+  return a.uuid === b.uuid && a.role === b.role && a.ts === b.ts && a.text === b.text
+    && a.tool === b.tool && a.target === b.target && a.error === b.error && a.result === b.result
+    && a.diff === b.diff && a.added === b.added && a.removed === b.removed
+    && a.diff_clipped === b.diff_clipped && a.truncated === b.truncated;
+}
+
+function resetHistoryDisclosures() {
+  historyOpen.clear();
+  historyToolGroupsOpen.clear();
 }
 
 // The conversation, read from the agent's own transcript rather than the terminal. The relay keeps
@@ -323,18 +451,22 @@ const HISTORY_PAGE = 200;
 // characters from the same budget as the prose, so a page reaches less far back. The Tools chip
 // turns them off for exactly that case.
 let history_ = { turns: [], total: 0, hasMore: false, fileTruncated: false,
-                 tools: true, loading: false, unavailable: null };
+                 tools: true, loading: false, silent: false, unavailable: null };
 
-function loadHistory(before) {
+function loadHistory(before, silent = false) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !activePane) return;
   if (history_.loading) return;
-  if (!before) {
+  if (!before && !silent) {
     history_ = { turns: [], total: 0, hasMore: false, fileTruncated: false,
-                 tools: history_.tools, loading: true, unavailable: null };
+                 tools: history_.tools, loading: true, silent: false, unavailable: null };
     closeHistoryFind();
     document.getElementById('historyContent').innerHTML = '<div class="hist-edge">Loading…</div>';
+  } else if (silent) {
+    history_.loading = true;
+    history_.silent = true;
   } else {
     history_.loading = true;
+    history_.silent = false;
     renderHistory();
   }
   ws.send(JSON.stringify({
@@ -348,14 +480,11 @@ function loadOlderHistory() {
   loadHistory(history_.turns[0].uuid);
 }
 
-// The filter opens IN PLACE of the conversation title, which is what keeps the header one row in
-// both states. Closing it clears the needle: a filter that is hiding turns while its input is not
-// on screen is a trap, and the panel would look like a conversation with pieces missing.
+// Closing Find clears the filter so hidden input cannot silently hide turns.
 function toggleHistoryFind() {
   const input = document.getElementById('historyFind');
   const on = input.style.display === 'none';
   input.style.display = on ? '' : 'none';
-  document.getElementById('historyTitle').style.display = on ? 'none' : '';
   setPressed('historyFindBtn', on);
   if (on) { input.focus(); return; }
   const had = !!input.value;
@@ -363,13 +492,11 @@ function toggleHistoryFind() {
   if (had) renderHistory();
 }
 
-// Back to the title, needle dropped. Also how a fresh page starts: a filter left over from the last
-// conversation would hide most of the new one before it had drawn.
+// Drop the previous filter when a fresh conversation loads.
 function closeHistoryFind() {
   const input = document.getElementById('historyFind');
   input.value = '';
   input.style.display = 'none';
-  document.getElementById('historyTitle').style.display = '';
   setPressed('historyFindBtn', false);
 }
 
@@ -382,29 +509,59 @@ function toggleHistoryTools() {
 // Merge a page in. `before` pages arrive as the turns immediately older than what we have, so they
 // go on the front; anything already held wins, in case a cursor was resolved loosely server-side.
 function receiveHistory(msg) {
-  const older = history_.turns.length > 0;
+  if (document.getElementById('termHistory').style.display === 'none') return;
+  if (autoHistoryPending) {
+    autoHistoryPending = false;
+    if (msg.unavailable) {
+      showTerminalMode();
+      showOmniToast('Chat unavailable. Showing Terminal.');
+      return;
+    }
+  }
+  const silent = !!history_.silent;
+  const older = !silent && history_.turns.length > 0;
+  const previous = history_.turns;
+  const samePage = !history_.unavailable && !msg.unavailable && history_.total === (msg.total || 0)
+    && history_.hasMore === !!msg.has_more && history_.fileTruncated === !!msg.file_truncated;
   history_.loading = false;
+  history_.silent = false;
   history_.unavailable = msg.unavailable || null;
   history_.total = msg.total || 0;
   history_.hasMore = !!msg.has_more;
   history_.fileTruncated = !!msg.file_truncated;
   const incoming = (msg.messages || []).filter(Boolean);
+  const el = document.getElementById('historyContent');
+  const nearBottom = el ? (el.scrollHeight - el.scrollTop - el.clientHeight < 96) : true;
   if (history_.unavailable) { history_.turns = []; }
-  else if (older) {
+  else if (silent) {
+    // Merge newest turns on top of any older paged turns without discarding scrolled-back history.
+    if (!history_.turns.length) {
+      history_.turns = incoming;
+    } else if (incoming.length) {
+      const incomingIds = new Set(incoming.map(t => t.uuid));
+      const keptOlder = history_.turns.filter(t => !incomingIds.has(t.uuid));
+      history_.turns = keptOlder.concat(incoming);
+    }
+  } else if (older) {
     const held = new Set(history_.turns.map(t => t.uuid));
     history_.turns = incoming.filter(t => !held.has(t.uuid)).concat(history_.turns);
   } else {
     history_.turns = incoming;
   }
   const title = (msg.title || '').trim();
-  document.getElementById('historyTitle').textContent = title || 'Conversation History';
-  const el = document.getElementById('historyContent');
+  document.getElementById('historyTitle').textContent = title || document.getElementById('termTitle').textContent;
+  // A result can flag an earlier tool as failed without changing the last message.
+  if (silent && samePage && previous.length === history_.turns.length
+      && previous.every((turn, i) => sameHistoryTurn(turn, history_.turns[i]))) {
+    return;
+  }
   // Anchor on content, not on offset: prepending older turns would otherwise yank the page out
   // from under the reader's thumb.
   const previousHeight = el.scrollHeight, previousTop = el.scrollTop;
   renderHistory();
   if (older) el.scrollTop = previousTop + (el.scrollHeight - previousHeight);
-  else el.scrollTop = el.scrollHeight;  // newest turn is at the bottom
+  else if (!silent || nearBottom) el.scrollTop = el.scrollHeight;
+  if (typeof updateScrollFab === 'function') updateScrollFab();
 }
 
 // Why the history panel is empty, in the user's terms. Each is an ordinary state, not an error.
@@ -423,7 +580,7 @@ const HISTORY_ROLE_CLASS = { user: 'msg-user', assistant: 'msg-assistant' };
 // snapping shut under you is worse than the state it saves.
 const historyOpen = new Set();
 
-function historyToolNode(turn) {
+function historyToolNode(turn, expanded = false) {
   const row = document.createElement(turn.diff ? 'details' : 'div');
   row.className = 'msg tool' + (turn.error ? ' failed' : '');
   const head = document.createElement(turn.diff ? 'summary' : 'div');
@@ -439,7 +596,7 @@ function historyToolNode(turn) {
   // glob. Paths are shortened here rather than by `direction: rtl`, which does keep the
   // interesting end visible but reorders the punctuation at both ends of a path or a quoted
   // command. The whole value stays in the tooltip.
-  target.textContent = shortenPath(full);
+  target.textContent = expanded ? full : shortenPath(full);
   if (target.textContent !== full) target.title = full;
   head.appendChild(target);
   if (turn.error && turn.result) {
@@ -460,9 +617,16 @@ function historyToolNode(turn) {
     head.appendChild(stat);
   }
   row.appendChild(head);
+  if (expanded && turn.result) {
+    const result = document.createElement('div');
+    result.className = 'tool-result';
+    result.textContent = turn.result;
+    row.appendChild(result);
+  }
   if (turn.diff) {
     row.open = historyOpen.has(turn.uuid);
     row.addEventListener('toggle', () => {
+      if (!row.isConnected) return;
       if (row.open) historyOpen.add(turn.uuid); else historyOpen.delete(turn.uuid);
     });
     row.appendChild(diffFragment(turn.diff));
@@ -474,6 +638,50 @@ function historyToolNode(turn) {
     }
   }
   return row;
+}
+
+const historyToolGroupsOpen = new Set();
+
+function routineHistoryTool(turn) {
+  return turn.role === 'tool' && !turn.error && !turn.diff
+    && !/ask|approval|permission|confirm|request[_-]?user[_-]?input/i.test(turn.tool || '');
+}
+
+function historyToolGroup(turns, start, end) {
+  const group = document.createElement('details');
+  group.className = 'history-tool-group';
+  const heading = document.createElement('summary');
+  heading.textContent = `${end - start} tool actions`;
+  group.appendChild(heading);
+  const ids = turns.slice(start, end).map(t => t.uuid).filter(Boolean);
+  const renderRows = () => {
+    if (group.childElementCount > 1) return;
+    for (let i = start; i < end; i++) group.appendChild(historyToolNode(turns[i], true));
+  };
+  group.open = ids.some(id => historyToolGroupsOpen.has(id));
+  if (group.open) renderRows();
+  group.addEventListener('toggle', () => {
+    if (!group.isConnected) return;
+    if (group.open) {
+      if (ids.length) historyToolGroupsOpen.add(ids[0]);
+      renderRows();
+    } else {
+      for (const id of ids) historyToolGroupsOpen.delete(id);
+    }
+    updateScrollFab();
+  });
+  return group;
+}
+
+function appendHistoryTurns(out, turns, groupTools) {
+  for (let i = 0; i < turns.length;) {
+    let next = i + 1;
+    if (groupTools && routineHistoryTool(turns[i])) {
+      while (next < turns.length && routineHistoryTool(turns[next])) next++;
+    }
+    out.appendChild(next - i > 1 ? historyToolGroup(turns, i, next) : historyTurnNode(turns[i]));
+    i = next;
+  }
 }
 
 // The last few segments of a path, which is the part that identifies the file. Anything without
@@ -534,6 +742,24 @@ function historyTurnNode(turn) {
   // Agent prose is markdown, and so is much of what a person pastes into the composer. The
   // renderer builds nodes, so nothing in a transcript can become markup on the way through.
   body.appendChild(mdFragment(turn.text || ''));
+  body.querySelectorAll('pre > code').forEach(code => {
+    const pre = code.parentElement;
+    const codeBlock = document.createElement('div');
+    codeBlock.className = 'history-code';
+    const header = document.createElement('div');
+    header.className = 'code-header';
+    const language = document.createElement('span');
+    language.textContent = code.dataset.lang || 'Code';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'code-copy';
+    btn.textContent = 'Copy';
+    btn.setAttribute('aria-label', 'Copy code');
+    btn.addEventListener('click', () => copyTextWithFeedback(code.textContent, btn));
+    header.append(language, btn);
+    pre.replaceWith(codeBlock);
+    codeBlock.append(header, pre);
+  });
   if (turn.truncated) {
     const clip = document.createElement('span');
     clip.className = 'msg-clip';
@@ -577,7 +803,7 @@ function renderHistory() {
   }
   else if (history_.fileTruncated) out.appendChild(histEdge('Older turns were not fetched from this host.'));
   else out.appendChild(histEdge('Start of the conversation.'));
-  if (shown.length) shown.forEach(turn => out.appendChild(historyTurnNode(turn)));
+  if (shown.length) appendHistoryTurns(out, shown, !needle);
   else out.appendChild(histEdge('No loaded turn matches that.'));
   el.replaceChildren(out);
 }
@@ -844,6 +1070,8 @@ function sendText() {
     ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:['Enter']}));
   }
   i.value=''; setTimeout(refreshPane,500);
+  const hist = document.getElementById('termHistory');
+  if (hist && hist.style.display !== 'none') setTimeout(() => loadHistory(), 900);
 }
 // A one-line notice above the input for text that did not reach the pane. Cleared by typing,
 // by the next send, and by switching panes.

@@ -673,6 +673,19 @@ class PiTests(unittest.TestCase):
         self.assertEqual(len(turns), 1)
         self.assertIn("\u2192 hi", turns[0]["text"])
 
+    def test_failed_tool_result_keeps_its_error_and_reason(self):
+        failed = pi_message("toolResult", [{"type": "text", "text": "Access denied"}], mid="m2")
+        failed["message"].update(toolCallId="tc1", isError=True)
+        turns, _ = self.parse_pi([
+            pi_message("assistant", [
+                {"type": "toolCall", "id": "tc1", "name": "read",
+                 "arguments": {"path": "/tmp/test"}},
+            ]),
+            failed,
+        ])
+        self.assertTrue(turns[0]["error"])
+        self.assertEqual(turns[0]["result"], "Access denied")
+
     def test_duplicate_ids_are_deduped(self):
         turns, _ = self.parse_pi([
             pi_message("user", [{"type": "text", "text": "once"}], mid="dup"),

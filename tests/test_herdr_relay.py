@@ -87,7 +87,7 @@ def loaded_relay(*, herdr_bin=None, relay_host=None, relay_token=None, trusted_o
     original_websockets_level = websockets_logger.level
 
     with tempfile.TemporaryDirectory() as log_dir:
-        environment = {"HERDR_LOG_DIR": log_dir}
+        environment = {"HERDR_LOG_DIR": log_dir, "OMNI_ENABLE_HC": "0", "OMNI_ENABLE_REX": "0"}
         if herdr_bin is not None:
             environment["HERDR_BIN"] = herdr_bin
         if relay_host is not None:
@@ -3318,6 +3318,54 @@ class RelayPaneReadSourceTests(unittest.TestCase):
                 json.loads(ws.sent[0]),
                 {"type": "error", "message": "invalid pane read source"},
             )
+
+
+class RelayPaneMapTests(unittest.TestCase):
+    def test_layout_checks_the_target_and_omits_unlisted_panes(self):
+        pane_id, tab_id = "w0:p1", "w0:t1"
+        layout = {
+            "tab_id": tab_id,
+            "area": {"x": 10, "y": 4, "width": 100, "height": 20},
+            "panes": [
+                {"pane_id": pane_id, "rect": {"x": 10, "y": 4, "width": 60, "height": 20}},
+                {"pane_id": "w0:p2", "rect": {"x": 70, "y": 4, "width": 40, "height": 10}},
+                {"pane_id": "w0:p3", "rect": {"x": 70, "y": 14, "width": 40, "height": 10}},
+            ],
+        }
+        request = {"type": "get_pane_layout", "pane_id": pane_id, "tab_id": tab_id, "request_id": 1}
+        with loaded_relay() as relay:
+            relay.known_panes.update((pane_id, "w0:p2"))
+            relay.agent_cache[pane_id] = {"pane_id": pane_id, "host": "host", "tab_id": tab_id}
+            relay.pane_remote_map.update({pane_id: "host", "w0:p2": "host"})
+            ws = _FakeWebSocket([json.dumps({**request, "host": h}) for h in ("other", "host")])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "pane_layout", return_value=layout) as read:
+                asyncio.run(relay.handle_client(ws))
+            read.assert_called_once_with(pane_id, remote="host")
+            wrong_host, right_host = map(json.loads, ws.sent)
+            self.assertEqual(wrong_host["pane_rects"], [])
+            self.assertEqual(right_host, {"type": "pane_layout", "request_id": 1, "pane_rects": [
+                {"pane_id": pane_id, "rect": [0, 0, 0.6, 1]},
+                {"pane_id": "w0:p2", "rect": [0.6, 0, 0.4, 0.5]},
+            ]})
+
+    def test_targeted_escape_refuses_a_stale_session_and_routes_the_current_one(self):
+        pane_id = "w0:p1"
+        request = {"type": "send_keys", "pane_id": pane_id, "host": "local", "keys": ["Escape"]}
+        with loaded_relay() as relay:
+            relay.ACTIVE_SESSIONS[None] = "current"
+            relay.known_panes.add(pane_id)
+            relay.agent_cache[pane_id] = {"pane_id": pane_id, "host": "local"}
+            ws = _FakeWebSocket([json.dumps({**request, "session": s}) for s in ("stale", "current")])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "read_pane", return_value=""), \
+                 mock.patch.object(relay, "run_herdr_result") as run:
+                run.return_value.returncode = 0
+                asyncio.run(relay.handle_client(ws))
+            run.assert_called_once_with("pane", "send-keys", pane_id, "Escape", remote=None, session="current")
+            refused, sent = map(json.loads, ws.sent)
+            self.assertEqual(refused["type"], "error")
+            self.assertTrue(sent["ok"])
 
 
 class RelayPaneFieldTests(unittest.TestCase):

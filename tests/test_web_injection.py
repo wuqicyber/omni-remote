@@ -113,7 +113,7 @@ class WebInjectionTests(unittest.TestCase):
           delete window.__ran__;
           ws = {readyState: 1, send: () => {}};
           hidePanel(); hideTerminal();
-          activeWorkspace = null; activeTab = null;
+          activeNavMode = 'inbox'; activeWorkspace = null; activeTab = null;
           timeline.length = 0;
         }""", TOKEN)
 

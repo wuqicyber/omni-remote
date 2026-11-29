@@ -1,9 +1,9 @@
-// herdr-remote service worker — Web Push notifications
+// omni-remote service worker — Web Push notifications
 self.addEventListener('install', (e) => { self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(self.clients.claim()); });
 
 self.addEventListener('push', (event) => {
-  let data = { title: '🐑 herdr', body: 'Agent needs attention', url: '/' };
+  let data = { title: 'omni-remote', body: 'Agent needs attention', url: '/' };
   try {
     if (event.data) data = { ...data, ...event.data.json() };
   } catch (e) {}

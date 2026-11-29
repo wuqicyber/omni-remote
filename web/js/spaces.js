@@ -56,27 +56,42 @@ function selectionInside(el) {
 }
 
 function render() {
-  document.getElementById('agentCount').textContent = agents.length ? `${agents.length}` : '';
+  const fAgents = typeof filteredAgents === 'function' ? filteredAgents() : agents;
+  const fShells = typeof filteredShellPanes === 'function' ? filteredShellPanes() : shellPanes;
+  const totalCount = fAgents.length + fShells.length;
+  document.getElementById('agentCount').textContent = fAgents.length
+    ? `${fAgents.length}` : (totalCount ? `${totalCount}` : '');
   const rows = workspaceRows();
+  const visiblePanes = [...fAgents, ...fShells];
+  const projects = spaceDirectoryRows(rows, visiblePanes);
+  renderOmniBar(projects.length, fAgents);
   rebuildNameMaps(rows);
   // A terminal that appears or goes away beside the open pane changes the strips, and this is every
   // path a snapshot arrives by. Cheap: two arrays already in hand, at most eight chips. After the
   // name maps, not before, because the tabs row is named out of the same hierarchy they are.
   renderSiblings();
   clearDockIfAnswered();
-  // A space selection is only reachable while the strip that offers it is up, and the strip is up
-  // exactly when the panes span more than one space.
-  const occupied = new Set([...agents, ...shellPanes]
-    .map(p => agentWorkspaceKey(p)).filter(k => !k.endsWith('|')));
-  if (occupied.size <= 1) { activeWorkspace = null; activeTab = null; }
+  const occupied = new Set(visiblePanes.map(agentWorkspaceKey).filter(k => !k.endsWith('|')));
   const list = document.getElementById('agents');
   // Checked here rather than at the top of render(), so the name maps and the sibling strips still
   // track the truth while the list itself holds still.
   if (selectionInside(list)) return;
+  const focusedAction = document.activeElement?.dataset.inboxAction;
+  const focusedRow = focusedAction && document.activeElement.closest('[data-inbox-row]')?.dataset.inboxRow;
   const strips = chipStripScroll(list);
-  list.innerHTML = activeWorkspace ? renderSpaceView(rows) : renderHerd(rows, occupied);
+  if (activeWorkspace) {
+    list.innerHTML = renderSpaceView();
+  } else if (activeNavMode === 'spaces') {
+    list.innerHTML = renderSpacesDirectory(projects);
+  } else {
+    list.innerHTML = renderHerd(rows, occupied);
+  }
   restoreChipStripScroll(list, strips);
   bindRowHandlers();
+  if (focusedRow) {
+    const row = list.querySelector(`[data-inbox-row="${CSS.escape(focusedRow)}"]`);
+    if (row) (row.querySelector(`[data-inbox-action="${focusedAction}"]`) || row.querySelector('.inbox-more'))?.focus({preventScroll: true});
+  }
 }
 
 // A rebuild is not a gesture, and this list rebuilds on every `agents` snapshot -- every two
@@ -86,9 +101,8 @@ function render() {
 // That is the reported bug, and it is the same one the sibling row has (see renderSiblings): the
 // offset is the reader's, so it survives a rebuild it did not ask for.
 //
-// Keyed by WHAT the strip is (`data-strip`), not by its position in the list: the herd draws one
-// strip and the space view draws two, and the Spaces row has to keep its place across that switch
-// as well -- picking a space is exactly when you have just scrolled it.
+// Keyed by WHAT the strip is (`data-strip`), not its position. Inbox shows a space strip;
+// a project shows a tab strip. Neither forgets its offset on a refresh of that same view.
 function chipStripScroll(list) {
   const kept = new Map();
   for (const strip of list.querySelectorAll('.chip-strip')) {
@@ -112,17 +126,21 @@ function restoreChipStripScroll(list, kept) {
 // that can never be anything but Recent. They are reached through the space view, which groups by
 // tab, and through the sibling strip inside a session.
 function renderHerd(rows, occupied) {
+  const fAgents = typeof filteredAgents === 'function' ? filteredAgents() : agents;
+  const fShells = typeof filteredShellPanes === 'function' ? filteredShellPanes() : shellPanes;
   let html = occupied.size > 1 ? spaceStrip(rows) : '';
-  const sections = triage(agents, recentDir);
+  const sections = triage(fAgents, recentDir);
   for (const s of sections) {
     if (!s.panes.length) continue;
-    html += sectionHeader(s);
-    if (s.key === 'recent' && !recentOpen) continue;
-    html += s.panes.map(p => agentCard(p, 'herd')).join('');
+    html += `<section class="inbox-section" aria-label="${escapeAttr(s.label)}">${sectionHeader(s)}`;
+    if (s.key !== 'recent' || recentOpen) {
+      html += `<div class="inbox-group">${inboxGroupRows(s.panes)}</div>`;
+    }
+    html += '</section>';
   }
-  if (!agents.length) {
-    html += shellPanes.length
-      ? `<div class="empty">No agents running. ${shellPanes.length} terminal${shellPanes.length === 1 ? '' : 's'} — pick a space to reach them.</div>`
+  if (!fAgents.length) {
+    html += fShells.length
+      ? `<div class="empty">No agents running. ${fShells.length} terminal${fShells.length === 1 ? '' : 's'} — <button type="button" class="empty-cta" onclick="setNavMode('spaces')">open Spaces →</button></div>`
       // Nothing at all is the case that has a REASON worth printing -- mid-switch, or pointed at
       // a session that is not running -- so it goes through emptyStateHtml rather than repeating
       // its default here.
@@ -150,12 +168,18 @@ function sectionHeader(s) {
 
 // One space's panes, grouped by tab -- agents AND bare shells, which is the only view that shows
 // both together and the only one where "what is in this tab" is the question being asked.
-function renderSpaceView(rows) {
-  let html = spaceStrip(rows) + tabStrip(rows);
+function renderSpaceView() {
+  const name = spaceNameByKey.get(activeWorkspace) || splitKey(activeWorkspace).id;
+  const place = spaces.workspaces.find(w => spaceKey(w.host, w.workspace_id) === activeWorkspace);
+  let html = `<nav class="space-location" aria-label="Project location">`
+    + `<button type="button" onclick="setNavMode('spaces')"><span aria-hidden="true">‹</span> Spaces</button>`
+    + `<span class="space-location-title" aria-current="page">${sourceBadgeHtml(place)}${escapeHtml(name)}</span></nav>`
+    + tabStrip();
   const groups = groupPanesByTab(activeWorkspace);
   const shown = activeTab ? groups.filter(g => g.key === activeTab) : groups;
   for (const g of shown) {
     if (!activeTab) html += tabHeading(g);
+    html += renderTabMap(g);
     html += g.panes.length
       ? g.panes.map(p => p.agent ? agentCard(p, 'tab') : shellCard(p, 'tab')).join('')
       // A freshly created tab holds one shell the relay may not have listed yet, and an empty tab is
@@ -173,6 +197,69 @@ function tabHeading(g) {
   return `<div class="tab-heading">`
     + (dot ? `<span class="dot" style="background:${TRIAGE_COLOR[dot]}"></span>` : '')
     + `${escapeHtml(g.name)} <span class="sec-count">(${g.panes.length})</span></div>`;
+}
+
+// Rex includes its tiled geometry with the tab. TUI is queried only when a map is opened.
+let tabMapSelection = null;
+let tabMapRequest = 0;
+
+function toggleTabMap(key) {
+  if (tabMapSelection?.key === key) {
+    tabMapSelection = null;
+    render();
+    return;
+  }
+  const tab = spaces.tabs.find(t => spaceKey(t.host, t.tab_id) === key);
+  const pane = panesInSpace(activeWorkspace).find(p => agentTabKey(p) === key);
+  if (!tab || !pane) return;
+  const selection = {key, request: ++tabMapRequest, rects: []};
+  tabMapSelection = selection;
+  if (tab.pane_map && ws?.readyState === WebSocket.OPEN) {
+    selection.rects = null;
+    ws.send(JSON.stringify({type: 'get_pane_layout', pane_id: pane.pane_id, host: pane.host || 'local',
+      tab_id: tab.tab_id, request_id: selection.request}));
+    setTimeout(() => {
+      if (tabMapSelection !== selection || selection.rects !== null) return;
+      selection.rects = [];
+      render();
+    }, 16_000);
+  }
+  render();
+}
+
+function receiveTabMap(msg) {
+  if (!tabMapSelection || msg.request_id !== tabMapSelection.request) return;
+  tabMapSelection.rects = Array.isArray(msg.pane_rects) ? msg.pane_rects : [];
+  render();
+}
+
+function renderTabMap(group) {
+  if (group.panes.length < 2) return '';
+  const tab = spaces.tabs.find(t => spaceKey(t.host, t.tab_id) === group.key);
+  if (!tab?.pane_map && !tab?.pane_rects?.length) return '';
+  const open = tabMapSelection?.key === group.key;
+  const toggle = `<div class="tab-map-control"><button type="button" class="tab-map-toggle" data-tab-map="${escapeAttr(group.key)}" aria-expanded="${open}">${open ? 'Hide pane map' : 'Pane map'}</button></div>`;
+  if (!open) return toggle;
+  const rects = tab.pane_rects || tabMapSelection.rects;
+  if (rects === null) return toggle + '<div class="pane-map-status" role="status">Loading pane layout…</div>';
+  const panes = new Map(group.panes.map(p => [p.pane_id, p]));
+  const buttons = [];
+  for (const entry of rects) {
+    const pane = panes.get(entry?.pane_id);
+    const rect = entry?.rect;
+    if (!pane || !Array.isArray(rect) || rect.length !== 4 || !rect.every(n => Number.isFinite(n) && n >= 0)) continue;
+    const [x, y, width, height] = rect;
+    if (!width || !height || x + width > 1.000001 || y + height > 1.000001) continue;
+    panes.delete(entry.pane_id);
+    const label = paneTitleInTab(pane).primary;
+    const state = pane.agent ? bucketOf(pane) : null;
+    const color = state ? `--pane-state:${TRIAGE_COLOR[state]};` : '';
+    buttons.push(`<button type="button" class="pane-map-item"${state ? ` data-status="${state}"` : ''}`
+      + ` style="${color}left:${x * 100}%;top:${y * 100}%;width:${width * 100}%;height:${height * 100}%"`
+      + ` data-map-pane="${escapeAttr(pane.pane_id)}" aria-label="Open ${escapeAttr(paneName(pane))}" title="${escapeAttr(label)}">${escapeHtml(label)}</button>`);
+  }
+  if (buttons.length < 2) return toggle + '<div class="pane-map-status" role="status">Layout unavailable. Use the pane list.</div>';
+  return toggle + `<div class="pane-map" role="group" aria-label="${escapeAttr(group.name)} pane layout">${buttons.join('')}</div>`;
 }
 
 /** A workspace's panes by tab, in tab order, including empty tabs. Panes whose tab is not in the
@@ -202,26 +289,38 @@ function groupPanesByTab(workspaceKey) {
 }
 
 function spaceStrip(rows) {
+  const fAgents = typeof filteredAgents === 'function' ? filteredAgents() : agents;
+  const fShells = typeof filteredShellPanes === 'function' ? filteredShellPanes() : shellPanes;
+  const heldBySpace = new Map();
+  for (const pane of [...fAgents, ...fShells]) {
+    const key = agentWorkspaceKey(pane);
+    if (!heldBySpace.has(key)) heldBySpace.set(key, []);
+    heldBySpace.get(key).push(pane);
+  }
+  // Spaces with no listed panes are still reachable in the Spaces directory.
+  const visibleRows = rows.filter(w => heldBySpace.has(w.key) || w.key === activeWorkspace);
   let html = `<div class="chip-strip" data-strip="spaces"><span class="chip-label">Spaces</span>`;
   html += `<button class="chip${activeWorkspace === null ? ' active' : ''}" onclick="backToWorkspaces()">All</button>`;
-  for (const w of rows) {
-    const held = [...agents, ...shellPanes].filter(p => agentWorkspaceKey(p) === w.key);
+  for (const w of visibleRows) {
+    const held = heldBySpace.get(w.key) || [];
+    const wsObj = spaces.workspaces.find(s => spaceKey(s.host, s.workspace_id) === w.key);
     // One dot from the one classifier, so this chip and the row it stands for cannot disagree. No
     // dot at all when the space holds no agent -- see worstTriage.
     const bucket = worstTriage(held.filter(p => p.agent));
     // herdr's own count, shown whenever it exceeds what this client can serve: with
     // HERDR_SHELL_PANES off, a space of five panes drew one card and said nothing about the other four.
     const hint = w.paneCount > held.length ? ` (${w.paneCount})` : '';
+    const badge = typeof sourceBadgeHtml === 'function' ? sourceBadgeHtml(wsObj || held[0], true) : '';
     html += `<button class="chip${activeWorkspace === w.key ? ' active' : ''}${w.focused ? ' focused' : ''}"
       data-ws-key="${escapeAttr(w.key)}" data-ws-name="${escapeAttr(w.name)}"
       title="${escapeAttr(w.focused ? w.name + ' — herdr is here' : w.name)}">`
       + (bucket ? `<span class="dot chip-dot" style="background:${TRIAGE_COLOR[bucket]}"></span>` : '')
-      + `${escapeHtml(w.name)}${hint}</button>`;
+      + `${badge}${escapeHtml(w.name)}${hint}</button>`;
   }
   return html + `</div>`;
 }
 
-function tabStrip(rows) {
+function tabStrip() {
   const wsTabs = tabRows(activeWorkspace);
   let html = `<div class="chip-strip" data-strip="tabs"><span class="chip-label">Tabs</span>`;
   if (wsTabs.length > 1) {
@@ -281,6 +380,12 @@ function bindRowHandlers() {
     activateOn(el, () => openTerminal(id));
     setupLongPress(el, 'agent', id, name);
   });
+  document.querySelectorAll('[data-tab-map]').forEach(el => activateOn(el, () => {
+    const {tabMap} = el.dataset;
+    toggleTabMap(tabMap);
+    document.querySelector(`[data-tab-map="${CSS.escape(tabMap)}"]`)?.focus({preventScroll: true});
+  }));
+  document.querySelectorAll('[data-map-pane]').forEach(el => activateOn(el, () => openTerminal(el.dataset.mapPane)));
 }
 
 // Click, plus the Enter and Space a `role="button"` owes the keyboard. A `<button>` gets those from
@@ -295,7 +400,11 @@ function activateOn(el, run) {
   });
 }
 
-function selectWorkspace(key) { activeWorkspace = key; activeTab = null; render(); }
+function selectWorkspace(key) {
+  activeNavMode = 'spaces';
+  activeWorkspace = key; activeTab = null; tabMapSelection = null; inboxOpenKey = null;
+  render();
+}
 
 let sessionState = null;
 
@@ -383,12 +492,14 @@ function switchHerdrSession(host, session) {
   // "switching…" forever.
   switchingSession = true;
   agents = [];
+  tabMapSelection = null;
+  inboxOpenKey = null;
   render();
   ws.send(JSON.stringify({ type: 'session_switch', host, session }));
 }
 
-function backToWorkspaces() { activeWorkspace = null; activeTab = null; render(); }
-function selectTab(key) { activeTab = key; render(); }
+function backToWorkspaces() { activeWorkspace = null; activeTab = null; tabMapSelection = null; render(); }
+function selectTab(key) { activeTab = key; tabMapSelection = null; render(); }
 
 // A key is `host|id`; the relay wants those apart, since the id alone does not say which machine.
 function splitKey(key) {

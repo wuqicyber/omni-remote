@@ -359,6 +359,7 @@ class WebHistoryPanelTests(unittest.TestCase):
           document.getElementById('terminalView').classList.add('active');
           if (document.getElementById('termHistory').style.display !== 'none') hideHistory();
           closeHistoryFind();
+          resetHistoryDisclosures();
           toggleHistory();
           receiveHistory({messages: p.turns, total: p.turns.length, title: p.title});
         }""", {"turns": list(turns), "title": title})
@@ -374,6 +375,95 @@ class WebHistoryPanelTests(unittest.TestCase):
     def header_rows(self):
         return self.page.eval_on_selector_all(
             "#termHistory .hist-bar", "els => els.map(e => e.offsetHeight)")
+
+    def test_chat_code_scroll_does_not_move_or_cover_the_copy_button(self):
+        code = "  echo " + "long_argument_" * 20 + "\n  pwd"
+        self.open_panel([{"uuid": "code", "role": "assistant",
+                          "text": f"```sh\n{code}\n```"}])
+        result = self.page.eval_on_selector("#historyContent", """e => {
+          const pre = e.querySelector('pre');
+          const copy = e.querySelector('button[aria-label="Copy code"]');
+          const before = copy.getBoundingClientRect();
+          pre.scrollLeft = pre.scrollWidth;
+          return {
+            canScroll: pre.scrollLeft > 0,
+            copyStaysPut: before.left === copy.getBoundingClientRect().left,
+            noOverlap: before.bottom <= pre.getBoundingClientRect().top,
+            text: pre.textContent,
+          };
+        }""")
+        self.assertTrue(result["canScroll"])
+        self.assertTrue(result["copyStaysPut"])
+        self.assertTrue(result["noOverlap"])
+        self.assertEqual(result["text"], code)
+
+    def test_routine_tools_collapse_without_hiding_errors_approvals_or_diffs(self):
+        turns = [
+            {"uuid": "a", "role": "tool", "tool": "bash", "text": "list files"},
+            {"uuid": "b", "role": "tool", "tool": "read", "text": "open a file"},
+            {"uuid": "c", "role": "tool", "tool": "AskUserQuestion", "text": "Please choose"},
+            {"uuid": "d", "role": "tool", "tool": "edit", "text": "file changed", "diff": "-old\n+new"},
+            {"uuid": "e", "role": "assistant", "text": "The result"},
+        ]
+        self.open_panel(turns)
+        group = self.page.locator(".history-tool-group")
+        self.assertFalse(group.get_by_text("open a file").is_visible())
+        group.get_by_text("2 tool actions").click()
+        group.get_by_text("open a file").wait_for()
+        self.assertTrue(group.get_by_text("open a file").is_visible())
+        self.assertTrue(self.page.get_by_text("AskUserQuestion", exact=True).is_visible())
+        self.assertTrue(self.page.get_by_text("file changed", exact=True).is_visible())
+        turns[-1]["text"] = "Updated result"
+        self.page.evaluate("""turns => {
+          loadHistory(null, true);
+          receiveHistory({messages: turns, total: turns.length});
+        }""", turns)
+        self.assertTrue(group.get_by_text("open a file").is_visible())
+
+        # A silent poll that changes only an earlier tool still has to show the failure.
+        turns[1].update(error=True, result="Access denied")
+        self.page.evaluate("""turns => {
+          loadHistory(null, true);
+          receiveHistory({messages: turns, total: turns.length});
+        }""", turns)
+        self.assertEqual(group.count(), 0)
+        self.assertTrue(self.page.get_by_text("Access denied", exact=True).is_visible())
+        self.assertTrue(self.page.get_by_text("Updated result", exact=True).is_visible())
+
+    def test_default_chat_and_terminal_fallback_do_not_erase_an_explicit_choice(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: p => sent.push(JSON.parse(p))};
+              agents = [{pane_id: 'w1:p1', project: 'api', agent: 'omp', status: 'working', has_session: true}];
+              openTerminal('w1:p1');
+              clearInterval(refreshInterval);
+            }""")
+            chat = page.locator("#termHistory")
+            self.assertTrue(chat.is_visible())
+            self.assertEqual(page.evaluate("window.sent.map(x => x.type)"), ["get_history"])
+            page.evaluate("""() => handleMessage({
+              type: 'history', pane_id: 'w1:p1', unavailable: 'no-log', messages: [],
+            })""")
+            self.assertFalse(chat.is_visible())
+            self.assertEqual(page.evaluate("window.sent.at(-1).type"), "read_pane")
+            page.locator("#historyBtn").click()
+            self.assertTrue(chat.is_visible())
+            page.locator("#terminalModeBtn").click()
+            page.evaluate("openTerminal('w1:p1'); clearInterval(refreshInterval)")
+            self.assertFalse(chat.is_visible())
+            self.assertTrue(page.locator("#quickKeyStrip").is_visible())
+            page.evaluate("togglePreferChat()")
+            page.reload()
+            page.evaluate("""() => {
+              ws = {readyState: 1, send: () => {}};
+              agents = [{pane_id: 'w1:p1', agent: 'omp', status: 'working', has_session: true}];
+              openTerminal('w1:p1');
+            }""")
+            self.assertFalse(chat.is_visible())
+        finally:
+            page.close()
 
     # ------------------------------------------------------------------ stamps
 
@@ -423,25 +513,33 @@ class WebHistoryPanelTests(unittest.TestCase):
         self.assertEqual(len(rows), 1, f"the panel header grew back to {len(rows)} rows")
         self.assertLess(rows[0], 40, f"the header row is {rows[0]}px")
 
-    def test_the_filter_costs_no_height_and_the_title_yields_its_slot(self):
-        """The input opens IN PLACE of the title, which is the whole reason the row stays one row."""
-        self.open_panel()
+    def test_find_keeps_the_session_title_and_does_not_cost_an_extra_row(self):
+        self.open_panel(title="One conversation title")
         before = self.header_rows()[0]
-        shut = self.page.evaluate("""() => [
-          document.getElementById('historyFind').offsetWidth,
-          document.getElementById('historyTitle').offsetWidth]""")
-        self.assertEqual(shut[0], 0, "the filter box is on screen before anyone asked for it")
-        self.assertGreater(shut[1], 0)
-        self.page.eval_on_selector("#historyFindBtn", "e => e.click()")
-        opened = self.page.evaluate("""() => [
-          document.getElementById('historyFind').offsetWidth,
-          document.getElementById('historyTitle').offsetWidth,
-          document.querySelector('#termHistory .hist-bar').offsetHeight,
-          document.getElementById('historyFindBtn').getAttribute('aria-pressed')]""")
-        self.assertGreater(opened[0], 0)
-        self.assertEqual(opened[1], 0, "the title and the filter are both taking up the row")
-        self.assertEqual(opened[2], before, "opening the filter made the header taller")
-        self.assertEqual(opened[3], "true")
+        title = self.page.locator(".term-header #historyTitle")
+        self.assertEqual(title.inner_text(), "One conversation title")
+        self.assertFalse(self.page.locator("#historyFind").is_visible())
+        self.page.locator("#historyFindBtn").click()
+        self.assertTrue(self.page.locator("#historyFind").is_visible())
+        self.assertTrue(title.is_visible())
+        self.assertEqual(self.header_rows()[0], before)
+
+    def test_chat_keeps_reply_controls_and_returns_to_the_live_keyboard(self):
+        self.page.evaluate("() => { uploadMaxBytes = 1024; updateAttachButton(); }")
+        self.open_panel(title="Long conversation name that must not push the view switch away " * 5)
+        self.assertTrue(self.page.locator("#termInput").is_visible())
+        self.assertTrue(self.page.locator("#attachBtn").is_visible())
+        self.assertTrue(self.page.locator("#composeToggleBtn").is_visible())
+        self.assertFalse(self.page.locator("#quickKeyStrip").is_visible())
+        self.assertFalse(self.page.locator("#termDisplay summary").is_visible())
+        self.assertTrue(self.page.locator("#terminalModeBtn").evaluate(
+            "e => e.getBoundingClientRect().right <= innerWidth"))
+        self.assertFalse(self.page.locator("#keysDockBtn").is_visible())
+        self.page.locator("#terminalModeBtn").click()
+        self.assertFalse(self.page.locator("#termHistory").is_visible())
+        self.assertTrue(self.page.locator("#quickKeyStrip").is_visible())
+        self.assertTrue(self.page.locator("#termDisplay summary").is_visible())
+        self.page.evaluate("() => { uploadMaxBytes = 0; updateAttachButton(); }")
 
     def test_closing_the_filter_drops_the_needle(self):
         """A filter still hiding turns while its input is off screen is a trap -- the panel would

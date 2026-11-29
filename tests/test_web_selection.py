@@ -153,6 +153,7 @@ class WebMirrorSelectionTests(unittest.TestCase, _Selecting):
     def setUpClass(cls):
         cls.page = _shared["browser"].new_page(viewport=PHONE)
         cls.page.goto(PAGE)
+        cls.page.evaluate("preferChatView = false")
 
     @classmethod
     def tearDownClass(cls):
@@ -242,6 +243,7 @@ class WebPaneSwitchTests(unittest.TestCase, _Selecting):
     def setUpClass(cls):
         cls.page = _shared["browser"].new_page(viewport=PHONE)
         cls.page.goto(PAGE)
+        cls.page.evaluate("preferChatView = false")
 
     @classmethod
     def tearDownClass(cls):
@@ -307,12 +309,14 @@ class WebPaneSwitchTests(unittest.TestCase, _Selecting):
         self.assertEqual(self.mirror(), "the new pane")
 
     def test_a_selection_anywhere_else_on_the_page_survives_the_switch(self):
-        """Only the output being thrown away is this function's business. Not the session title,
-        which openTerminal rewrites on its own and which therefore cannot hold a range across a
-        switch either way -- the app header can, and is the one the reader would have copied from."""
-        self.select(".header h1", "herdr")
-        self.page.evaluate("openTerminal('wB:pQ')")
-        self.assertEqual(self.selected(), "herdr")
+        """With the app bar visible, a selection there is outside the mirror being replaced."""
+        self.page.evaluate("toggleCompactHeader()")
+        try:
+            self.select(".header h1", "omni")
+            self.page.evaluate("openTerminal('wB:pQ')")
+            self.assertEqual(self.selected(), "omni")
+        finally:
+            self.page.evaluate("toggleCompactHeader()")
 
     def test_reopening_the_pane_already_open_does_not_blank_it(self):
         """openTerminal is re-entered on every `blocked` event for the pane in front of you. Clearing
@@ -442,6 +446,7 @@ class WebMirrorPatchTests(unittest.TestCase, _Selecting):
     def setUpClass(cls):
         cls.page = _shared["browser"].new_page(viewport=PHONE)
         cls.page.goto(PAGE)
+        cls.page.evaluate("preferChatView = false")
         cls.page.evaluate("""s => {
           handleMessage(s);
           ws = {readyState: 1, send: () => {}};
@@ -573,6 +578,45 @@ class WebMirrorPatchTests(unittest.TestCase, _Selecting):
         self.assertEqual(self.selected(), "line 49 NEEDLE")
         self.assertTrue(self.page.eval_on_selector(
             "#termContent", "e => e.textContent.endsWith('line 50 tail')"))
+
+    def test_wide_terminal_frames_keep_the_title_visible_with_wrap_on(self):
+        caption = "📱 为 herdr app 适配手机端"
+        plain = [
+            "─" * 130 + " " + caption + " ─",
+            "├─── Output " + "─" * 130 + "┤",
+            "│    a short line" + " " * 130 + "│",
+            "╰" + "─" * 130 + "╯",
+        ]
+        self.patch("\n".join(f"\x1b[36m{line}\x1b[0m" for line in plain))
+        result = self.page.eval_on_selector("#termContent", """(e, caption) => {
+          const rows = [...e.children];
+          const walker = document.createTreeWalker(rows[0], NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode()) && !node.data.includes(caption)) {}
+          const range = document.createRange();
+          range.setStart(node, node.data.indexOf(caption));
+          range.setEnd(node, node.data.indexOf(caption) + caption.length);
+          return {
+            text: e.textContent,
+            height: Math.max(...rows.map(row => row.getBoundingClientRect().height)),
+            lineHeight: parseFloat(getComputedStyle(e).lineHeight),
+            captionFits: range.getBoundingClientRect().right <= e.getBoundingClientRect().right,
+            overflows: e.scrollWidth > e.clientWidth,
+          };
+        }""", caption)
+        self.assertEqual(result["text"], "\n".join(plain))
+        self.assertLessEqual(result["height"], result["lineHeight"] + 1)
+        self.assertTrue(result["captionFits"])
+        self.assertFalse(result["overflows"])
+        self.page.locator("#termDisplay summary").click()
+        wrap = self.page.locator("#wrapToggleBtn")
+        wrap.click()
+        try:
+            self.assertTrue(self.page.eval_on_selector(
+                "#termContent", "e => e.scrollWidth > e.clientWidth"))
+        finally:
+            wrap.click()
+            self.page.locator("#termDisplay summary").click()
 
     def test_an_unchanged_tick_does_not_yank_the_scroll_either(self):
         """The fix-up below the patch pins an unscrolled mirror to the bottom. Running it on a tick

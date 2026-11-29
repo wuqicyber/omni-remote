@@ -148,7 +148,9 @@ class _Page:
     """The DOM readers both suites use."""
 
     def sequence(self):
-        return self.page.eval_on_selector_all("#agents > *", """els => els.map(e =>
+        return self.page.eval_on_selector_all(
+            "#agents > :not(.inbox-section), #agents .inbox-section > .section-header, "
+            "#agents .inbox-row > .agent", """els => els.map(e =>
           e.classList.contains('section-header')
             ? {kind: 'section', label: e.querySelector('.sec-label').textContent,
                count: (e.innerText.match(/\\((\\d+)\\)/) || [])[1],
@@ -194,6 +196,8 @@ class WebTriageTests(unittest.TestCase, _Page):
         self.page.evaluate("""s => {
           activeWorkspace = null; activeTab = null;
           recentDir = 'newest'; recentOpen = true;
+          inboxOpenKey = null; inboxPins.clear(); inboxRead.clear();
+          localStorage.removeItem('omni_inbox');
           handleMessage(s);
         }""", SNAPSHOT)
 
@@ -204,6 +208,50 @@ class WebTriageTests(unittest.TestCase, _Page):
             ("Working", ["wA:pH"]),
             ("Recent", ["wD:pH", "wE:pD"]),
         ])
+
+    def test_pin_and_mark_read_respect_triage_and_the_next_completion(self):
+        row = lambda pid: self.page.locator(".inbox-row").filter(
+            has=self.page.locator(f'[data-pane-id="{pid}"]'))
+        pinned = row("wE:pD")
+        pinned.locator(".inbox-more").click()
+        pinned.get_by_role("button", name="Pin", exact=True).click()
+        self.assertEqual(dict(self.sections())["Recent"], ["wE:pD", "wD:pH"])
+        self.assertEqual(self.sections()[0], ("Needs you", ["wB:pH"]))
+
+        unread = row("wE:pR")
+        unread.locator(".inbox-more").click()
+        unread.get_by_role("button", name="Mark read").click()
+        self.assertNotIn("Ready · unseen", dict(self.sections()))
+        self.page.reload()
+        self.page.evaluate("s => handleMessage(s)", SNAPSHOT)
+        self.assertNotIn("Ready · unseen", dict(self.sections()))
+        self.assertEqual(dict(self.sections())["Recent"][0], "wE:pD")
+
+        self.page.evaluate("""() => {
+          agents.find(a => a.pane_id === 'wE:pR').last_active_at++;
+          render();
+        }""")
+        self.assertEqual(dict(self.sections())["Ready · unseen"], ["wE:pR"])
+
+    def test_swiping_does_not_send_esc_until_the_operator_taps(self):
+        card = self.page.locator('[data-pane-id="wB:pH"]')
+        card.evaluate("""el => {
+          window.sent = [];
+          ws = {readyState: 1, send: raw => window.sent.push(JSON.parse(raw))};
+          const touch = clientX => new Touch({identifier: 1, target: el, clientX, clientY: 100});
+          el.dispatchEvent(new TouchEvent('touchstart', {bubbles: true, touches: [touch(220)]}));
+          el.dispatchEvent(new TouchEvent('touchend', {
+            bubbles: true, cancelable: true, changedTouches: [touch(115)],
+          }));
+        }""")
+        action = self.page.get_by_role("button", name="Send Esc")
+        self.assertTrue(action.is_visible())
+        self.assertEqual(self.page.evaluate("window.sent"), [])
+        action.click()
+        sent = self.page.evaluate("window.sent")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["pane_id"], sent[0]["host"], sent[0]["keys"]),
+                         ("wB:pH", "local", ["Escape"]))
 
     def test_ready_is_a_comparison_not_a_flag(self):
         """wE:pR and wE:pD are both `done`. What separates them is whether the relay saw the pane
@@ -334,8 +382,79 @@ class WebSpaceViewTests(unittest.TestCase, _Page):
 
     def setUp(self):
         self.page.evaluate("""s => {
-          activeWorkspace = null; activeTab = null; handleMessage(s);
+          activeNavMode = 'inbox'; activeWorkspace = null; activeTab = null; handleMessage(s);
         }""", SNAPSHOT)
+
+    def test_directory_is_a_summary_and_filter_keeps_runtime_distinctions(self):
+        rex_pane = "rex:block:01a1ecaf-07ab-7a93-bd98-9cea0233f8e9"
+        self.page.evaluate("""id => {
+          spaces.workspaces.push(
+            {workspace_id: 'hidden', label: 'Hidden panes', pane_count: 4, host: 'local', source: 'herdr'},
+            {workspace_id: 'rex:work', label: 'Rex project', pane_count: 1, host: 'local', source: 'rex'});
+          shellPanes.push({...shellPanes[0], pane_id: id, label: 'zsh', cwd: '/work/checkouts/ui',
+                          workspace_id: 'rex:work', tab_id: 'rex:tab', source: 'rex'});
+          Object.assign(agents[0], {title: 'API migration', last_active_at: Date.now() - 50_000});
+          render();
+        }""", rex_pane)
+        self.assertEqual(self.page.locator('.chip[data-ws-key="local|hidden"]').count(), 0)
+        self.assertEqual(self.page.locator('[data-pane-id="wA:pH"] .card-age').inner_text(), "now")
+
+        tabs = self.page.locator("#navModeSpaces")
+        tabs.click()
+        self.assertTrue(self.page.locator('.space-group-head[data-ws-key="local|hidden"]').is_visible())
+        self.assertEqual(self.page.locator("#agents [data-pane-id]").count(), 0)
+        count = self.page.locator("#navModeSpaces .mode-count")
+        self.assertEqual(count.inner_text(), "6")
+        self.assertIn("1 live", self.page.locator('.space-group-head[data-ws-key="local|wA"]').inner_text())
+
+        self.page.select_option("#sourceFilter", "rex")
+        self.assertEqual(self.page.locator(".space-group-head").count(), 1)
+        self.assertEqual(count.inner_text(), "1")
+        rex_space = self.page.locator('.space-group-head[data-ws-key="local|rex:work"]')
+        self.assertEqual(rex_space.locator(".src-badge").inner_text(), "REX")
+        rex_space.click()
+        shell = self.page.locator(f'[data-pane-id="{rex_pane}"]')
+        self.assertEqual(shell.locator(".pane-project").inner_text(), "checkouts/ui")
+        self.assertEqual(shell.locator(".meta").inner_text(), "zsh · #0233f8e9")
+
+        self.page.select_option("#sourceFilter", "all")
+        self.page.locator("#omniSearch").fill("Rex project")
+        self.assertEqual(count.inner_text(), "1")
+        self.page.locator("#omniSearch").fill("a project that does not exist")
+        self.assertEqual(count.inner_text(), "")
+        self.page.locator("#omniSearch").fill("")
+        tabs.click()
+        self.page.locator('.space-group-head[data-ws-key="local|wA"]').click()
+        self.assertTrue(self.page.locator('#agents [data-strip="tabs"]').is_visible())
+        self.assertEqual(self.page.locator('[data-pane-id="wA:pH"] .pane-project').inner_text(), "API migration")
+
+    def test_tab_map_waits_for_real_geometry_and_keeps_its_pane_list(self):
+        self.page.evaluate("""() => {
+          window.sent = [];
+          ws = {readyState: 1, send: raw => window.sent.push(JSON.parse(raw))};
+          spaces.tabs[0].pane_map = true;
+          selectWorkspace('local|wA');
+        }""")
+        self.page.get_by_role("button", name="Pane map", exact=True).click()
+        request = self.page.evaluate("window.sent[0]")
+        self.assertEqual((request["type"], request["host"], request["tab_id"]),
+                         ("get_pane_layout", "local", "wA:t1"))
+        self.assertFalse(self.page.locator(".pane-map").is_visible())
+        self.assertTrue(self.page.locator('[data-pane-id="wA:p2"]').is_visible())
+        self.page.evaluate("""id => handleMessage({type: 'pane_layout', request_id: id + 1, pane_rects: []})""",
+                           request["request_id"])
+        self.assertTrue(self.page.get_by_text("Loading pane layout…").is_visible())
+        self.page.evaluate("""id => handleMessage({type: 'pane_layout', request_id: id, pane_rects: [
+          {pane_id: 'wA:p2', rect: [0, 0, 0.6, 1]},
+          {pane_id: 'wA:pH', rect: [0.6, 0, 0.4, 1]},
+          {pane_id: 'unlisted', rect: [0, 0, 1, 1]},
+        ]})""", request["request_id"])
+        left, right = self.page.locator(".pane-map button").evaluate_all(
+            "els => els.map(e => e.getBoundingClientRect().left)")
+        self.assertLess(left, right)
+        self.assertTrue(self.page.locator('[data-pane-id="wA:pH"]').is_visible())
+        self.page.get_by_role("button", name="Hide pane map").click()
+        self.assertEqual(self.page.locator(".pane-map").count(), 0)
 
     def groups(self):
         out = []
@@ -531,6 +650,7 @@ class WebSessionNavTests(unittest.TestCase):
     def setUpClass(cls):
         cls.page = _shared["browser"].new_page(viewport=PHONE)
         cls.page.goto(PAGE)
+        cls.page.evaluate("preferChatView = false")
 
     @classmethod
     def tearDownClass(cls):
@@ -1157,7 +1277,7 @@ class WebStripScrollTests(unittest.TestCase):
 
     def setUp(self):
         self.page.evaluate("""s => {
-          activeWorkspace = null; activeTab = null; activePane = null;
+          activeNavMode = 'inbox'; activeWorkspace = null; activeTab = null; activePane = null;
           hideTerminal();
           handleMessage(s);
           window.__snap = s;
@@ -1208,13 +1328,16 @@ class WebStripScrollTests(unittest.TestCase):
         self.assertEqual(self.scroll_left('#agents [data-strip="spaces"]'), moved,
                          "the Spaces strip walked back to the beginning on its own")
 
-    def test_the_spaces_strip_keeps_its_place_when_the_space_view_redraws_it(self):
-        """Picking a space is exactly when you have just scrolled the strip, and the space view
-        draws its own copy -- so the offset is kept by WHAT the strip is, not by where it sits."""
+    def test_a_project_replaces_the_space_strip_with_a_breadcrumb_back_to_the_directory(self):
         self.widen_spaces()
-        moved = self.scroll_to_end('#agents [data-strip="spaces"]')
-        self.page.evaluate("selectWorkspace('local|wX3')")
-        self.assertEqual(self.scroll_left('#agents [data-strip="spaces"]'), moved)
+        self.page.get_by_role("button", name="infra-terraform").click()
+        location = self.page.get_by_role("navigation", name="Project location")
+        self.assertIn("infra-terraform", location.inner_text())
+        self.assertEqual(self.page.locator('#agents [data-strip="spaces"]').count(), 0)
+        self.assertTrue(self.page.locator('#agents [data-strip="tabs"]').is_visible())
+        location.get_by_role("button", name="Spaces", exact=True).click()
+        self.assertTrue(self.page.locator(".spaces-directory").is_visible())
+        self.assertTrue(self.page.locator('.space-group-head[data-ws-key="local|wX3"]').is_visible())
 
     def test_the_tabs_strip_keeps_its_place_across_a_snapshot(self):
         self.page.evaluate("""s => {

@@ -31,7 +31,8 @@ const TRIAGE_META = {
  * the next snapshot. Both timestamps absent (a relay older than them) yields false, so the section
  * is simply empty there. */
 function isUnseen(p) {
-  return p.status === 'done' && (p.last_active_at || 0) > (p.last_seen_at || 0);
+  return p.status === 'done' && (p.last_active_at || 0) > (p.last_seen_at || 0)
+    && !inboxCompletionRead(p);
 }
 
 /** The single classifier. */

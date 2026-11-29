@@ -80,6 +80,8 @@ CODEX_ROOTS = _roots_env("HERDR_CODEX_ROOTS", [os.path.join(
 # pi writes one JSONL per session under here; its session ref hands over the absolute path
 # (kind "path"), so these roots are a containment check rather than a search space.
 PI_ROOTS = _roots_env("HERDR_PI_ROOTS", [os.path.expanduser("~/.pi/agent/sessions")])
+# omp shares pi's JSONL event format and stores session files under ~/.omp/agent/sessions.
+OMP_ROOTS = _roots_env("HERDR_OMP_ROOTS", [os.path.expanduser("~/.omp/agent/sessions")])
 # kimi-code writes one directory per session (`<root>/<workspace>/session_<uuid>/agents/main/`);
 # its session ref hands over the `session_<uuid>` leaf (kind "id"), which locate globs for.
 KIMI_ROOTS = _roots_env("HERDR_KIMI_ROOTS", [os.path.expanduser("~/.kimi-code/sessions")])
@@ -579,6 +581,7 @@ def _pi_tool_args(block):
 def parse_pi(lines):
     """(turns, title) from pi's JSONL. Oldest first, same turn shape as parse_claude."""
     turns = []
+    title = ""
     tool_turns = {}
     seen_rows = set()
     for raw in lines:
@@ -589,7 +592,12 @@ def parse_pi(lines):
             row = json.loads(raw)
         except ValueError:
             continue  # torn last line while the file is being appended to
-        if not isinstance(row, dict) or row.get("type") != "message":
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") in {"title", "session"} and isinstance(row.get("title"), str) and row["title"].strip():
+            title = row["title"].strip()
+            continue
+        if row.get("type") != "message":
             continue
         row_id = row.get("id")
         if isinstance(row_id, str) and row_id:
@@ -637,20 +645,16 @@ def parse_pi(lines):
                         tool_turns[tool_id] = turn
                 # thinking: dropped, same as claude -- bulk of the bytes, not the conversation.
         elif role == "toolResult":
-            # pi emits the result as its own message; fold it onto the toolCall it answers.
-            tool_id = (row.get("message") or {}).get("toolCallId") or row.get("toolCallId")
-            turn = tool_turns.get(tool_id)
-            if turn is not None:
-                body = "\n".join(b.get("text", "") for b in content
-                                 if isinstance(b, dict) and b.get("type") == "text")
-                head = _first_line(body)
-                if head:
-                    turn["text"], turn["truncated"] = clip(
-                        f"{turn['text']} \u2192 {head}", TOOL_TEXT_LIMIT)
+            message = row["message"]
+            _fold_tool_result({
+                "tool_use_id": message.get("toolCallId") or row.get("toolCallId"),
+                "content": content,
+                "is_error": message.get("isError") is True,
+            }, tool_turns)
     for index, turn in enumerate(turns):
         if not turn["uuid"] or turn["uuid"].startswith("#"):
             turn["uuid"] = f"turn-{index}"
-    return turns, ""
+    return turns, title
 
 
 def locate_pi(path_value, roots=None):
@@ -667,6 +671,11 @@ def locate_pi(path_value, roots=None):
         if real == root_real or real.startswith(root_real + os.sep):
             return real if os.path.isfile(real) else None
     return None
+
+
+def locate_omp(path_value, roots=None):
+    """omp hands over an absolute path under ~/.omp/agent/sessions; containment-checked like pi."""
+    return locate_pi(path_value, roots=roots if roots is not None else OMP_ROOTS)
 
 
 # ---------------------------------------------------------------------------- kimi parser
@@ -971,8 +980,9 @@ def _unavailable(reason, agent=""):
 # Each harness is (locate, parse). PATH_HARNESSES also names the session-ref kind it accepts:
 # claude, codex and kimi use "id" (a value we glob for), pi uses "path" (an absolute file it hands over).
 HARNESSES = {"claude": (locate_claude, parse_claude), "codex": (locate_codex, parse_codex),
-             "pi": (locate_pi, parse_pi), "kimi": (locate_kimi, parse_kimi)}
-PATH_HARNESSES = {"pi"}
+             "pi": (locate_pi, parse_pi), "omp": (locate_omp, parse_pi),
+             "kimi": (locate_kimi, parse_kimi)}
+PATH_HARNESSES = {"pi", "omp"}
 # The shape an "id" value must take, per harness. Anything absent defaults to a bare uuid, so an
 # unlisted harness keeps the tightest rule until somebody writes its reader.
 ID_VALUE_RES = {"kimi": SESSION_ID_RE}

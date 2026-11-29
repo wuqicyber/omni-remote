@@ -27,8 +27,17 @@ function diffFragment(diff) {
 function handleMessage(msg) {
   if (handleUploadMessage(msg)) return;
   if (msg.type === 'sessions') {
+    if (sessionState && JSON.stringify(sessionState.sources) !== JSON.stringify(msg.sources)) {
+      inboxOpenKey = null;
+      tabMapSelection = null;
+    }
     sessionState = msg;
     renderSessionSelector();
+    return;
+  }
+  if ((msg.type === 'error' || msg.type === 'command_result')
+      && typeof msg.request_id === 'string' && msg.request_id.startsWith('inbox-esc-')) {
+    showOmniToast(msg.ok ? 'Esc sent' : `Esc not sent: ${msg.message || 'request failed'}`);
     return;
   }
   if (msg.type === 'error') {
@@ -163,6 +172,8 @@ function handleMessage(msg) {
     } else {
       el.scrollTop = el.scrollHeight;
     }
+  } else if (msg.type === 'pane_layout') {
+    receiveTabMap(msg);
   } else if (msg.type === 'history' && msg.pane_id === activePane) {
     receiveHistory(msg);
   }

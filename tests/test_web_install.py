@@ -96,7 +96,7 @@ class WebInstallTests(unittest.TestCase):
     def test_chrome_reads_the_manifest_under_the_relay_csp(self):
         found = self.cdp.send("Page.getAppManifest")
         self.assertEqual(found.get("errors"), [])
-        self.assertEqual(json.loads(found["data"])["name"], "herdr-remote")
+        self.assertEqual(json.loads(found["data"])["name"], "omni-remote")
 
     def test_chrome_reports_no_installability_error_of_the_app_s_own(self):
         found = self.cdp.send("Page.getInstallabilityErrors")["installabilityErrors"]

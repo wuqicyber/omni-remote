@@ -76,9 +76,16 @@ function paneParts(p) {
   };
 }
 
-/** Tab scope: the pane's own name leads, the cwd sits beneath. */
+/** Tab scope: prefer a pane label, live agent title, or shell directory over an opaque id. */
 function paneTitleInTab(p) {
-  return {primary: paneName(p), secondary: shortCwd(p)};
+  const dir = shortCwd(p);
+  if (!p.agent && p.pane_id.startsWith('rex:block:')) {
+    return {primary: dir || p.label || 'Terminal', secondary: dir ? p.label : null};
+  }
+  if (p.agent && !p.label && p.title) {
+    return {primary: p.title, secondary: [dir, p.pane_id].filter(Boolean).join(' · ')};
+  }
+  return {primary: paneName(p), secondary: dir};
 }
 
 /** Line two in the herd, and the id is the last resort rather than an ornament: measured on this
@@ -123,14 +130,17 @@ function agentCard(a, scope) {
   // page has none, so the only place `claude` is written is here.
   const meta = [escapeHtml(a.agent), secondary ? escapeHtml(secondary) : '']
     .filter(Boolean).join(' · ');
+  const srcBadge = typeof sourceBadgeHtml === 'function' ? sourceBadgeHtml(a) : '';
+  const age = typeof cardAgeText === 'function' ? cardAgeText(a) : '';
+  const ageHtml = age ? `<span class="card-age">${escapeHtml(age)}</span>` : '';
   // No handler is written into this markup. `pane_id` is the agent's, and an id carrying a quote
   // escapes any JS string it is interpolated into -- HTML-escaping it does not help, because the
   // browser decodes the attribute before it parses the handler. The id travels as data only, and
   // bindRowHandlers wires the click and the Enter/Space from the dataset.
-  return `<div class="agent${bucket === 'needs' ? ' blocked' : ''}${bucket === 'ready' ? ' ready' : ''}${a.focused ? ' focused' : ''}" role="button" tabindex="0" aria-label="${escapeAttr(named)}, ${TRIAGE_META[bucket].label}${a.focused ? ', focused in herdr' : ''}" data-pane-id="${escapeAttr(a.pane_id)}" data-agent-name="${escapeAttr(named)}" data-bucket="${bucket}">
-    <span class="dot${pulseClass}" style="background:${TRIAGE_COLOR[bucket]}" aria-hidden="true"></span>
-    <div class="info"><div class="project">${titleHtml(a, scope, hostHtml(a))}</div><div class="meta">${meta}</div></div>
-    <span style="color:var(--muted);font-size:1.2rem" aria-hidden="true">›</span>
+  return `<div class="agent${bucket === 'needs' ? ' blocked' : ''}${bucket === 'ready' ? ' ready' : ''}${a.focused ? ' focused' : ''}" role="button" tabindex="0" aria-label="${escapeAttr(named)}, ${TRIAGE_META[bucket].label}${a.focused ? ', focused in herdr' : ''}" data-pane-id="${escapeAttr(a.pane_id)}" data-agent-name="${escapeAttr(named)}" data-bucket="${bucket}" data-source="${escapeAttr(typeof sourceOf === 'function' ? sourceOf(a) : 'herdr')}">
+    <span class="dot status-${bucket}${pulseClass}" style="background:${TRIAGE_COLOR[bucket]}" aria-hidden="true"></span>
+    <div class="info"><div class="project">${srcBadge}${titleHtml(a, scope, hostHtml(a))}</div><div class="meta">${meta}</div></div>
+    <div class="card-right">${ageHtml}<span class="card-chevron" aria-hidden="true">›</span></div>
   </div>`;
 }
 
@@ -140,20 +150,17 @@ function shellCard(p, scope) {
   // the same thing by returning null for a set that holds only these.
   const named = paneName(p);
   const secondary = secondaryOf(p, scope);
-  // The pane id, which within ONE workspace is the only thing that separates two of them: the 20
-  // shell panes on this host collapse to 12 distinct cwd basenames inside their own spaces -- three
-  // share a directory in wS, two in wE, because a workspace is usually one worktree. Dropped here
-  // once it has become the card's own title, since printing it twice said it no better.
-  const meta = [named === p.pane_id ? '' : p.pane_id, secondary || ''].filter(Boolean)
-    .map(part => part === p.pane_id
-      ? `<span style="font-family:monospace">${escapeHtml(part)}</span>` : escapeHtml(part))
-    .join(' · ');
+  // Rex block IDs are UUIDs. Keep a short discriminator in the UI and the full ID in the action.
+  const handle = p.pane_id.startsWith('rex:block:') ? `#${p.pane_id.slice(-8)}`
+    : named === p.pane_id ? '' : p.pane_id;
+  const meta = [secondary, handle].filter(Boolean).map(escapeHtml).join(' · ');
+  const srcBadge = typeof sourceBadgeHtml === 'function' ? sourceBadgeHtml(p) : '';
   return `<div class="agent shell${p.focused ? ' focused' : ''}" role="button" tabindex="0" data-shell="1"
     aria-label="${escapeAttr(named)}, terminal${p.focused ? ', focused in herdr' : ''}"
-    data-pane-id="${escapeAttr(p.pane_id)}" data-agent-name="${escapeAttr(named)}">
+    data-pane-id="${escapeAttr(p.pane_id)}" data-agent-name="${escapeAttr(named)}" data-source="${escapeAttr(typeof sourceOf === 'function' ? sourceOf(p) : 'herdr')}">
     <span class="dot dot-hollow" aria-hidden="true"></span>
-    <div class="info"><div class="project">${titleHtml(p, scope, hostHtml(p))}</div><div class="meta">${meta}</div></div>
-    <span style="color:var(--muted);font-size:1.2rem" aria-hidden="true">›</span>
+    <div class="info"><div class="project">${srcBadge}${titleHtml(p, scope, hostHtml(p))}</div><div class="meta">${meta}</div></div>
+    <div class="card-right"><span class="card-chevron" aria-hidden="true">›</span></div>
   </div>`;
 }
 
@@ -491,8 +498,14 @@ function openTerminal(paneId) {
   // The reading state goes with them, for the same reason: a re-entry is a title refresh, and
   // resetting it on one would drop a reader who had paged back to the live screen the moment
   // their agent asked a question -- the one moment they are most likely to be reading.
-  if (activePane !== paneId) {
-    hideHistory(); hideSearch(); clearPaneMirror(); hideSendError();
+  const entering = activePane !== paneId;
+  if (entering) {
+    navClose('history', hideHistory);
+    resetHistoryDisclosures();
+    hideSearch(); clearPaneMirror(); hideSendError();
+    closeTermDisplay();
+    showDock(null);
+    if (typeof hideComposeDrawer === 'function') hideComposeDrawer();
     // The path an upload returns belongs in THIS pane's reply, and the box serves every pane. Back
     // cancels nothing, so a file still going up for this pane goes on, and one that landed while
     // the reader was away goes into the box now -- after hideSendError, so its notice stays.
@@ -511,10 +524,15 @@ function openTerminal(paneId) {
   document.getElementById('termTitle').textContent = a
     ? `${a.label||a.workspace_label||a.project} · ${a.agent}`
     : shell ? `${shell.label||shell.project||shell.pane_id} · ${shell.pane_id}` : paneId;
+  if (typeof updateTermSourceBadge === 'function') updateTermSourceBadge(a || shell);
   // A pane that names no agent session has no transcript to show. `false` only -- undefined means
   // the relay doesn't report it, and the button stays. A terminal never has one.
-  const historyBtn = document.querySelector('.history-btn');
-  if (historyBtn) historyBtn.style.display = (shell || (a && a.has_session === false)) ? 'none' : '';
+  const noHistory = !!(shell || (a && a.has_session === false));
+  document.getElementById('sessionModes').hidden = noHistory;
+  document.getElementById('historyBtn').style.display = noHistory ? 'none' : '';
+  if (noHistory && document.getElementById('terminalView').classList.contains('chat-view')) {
+    showTerminalMode();
+  }
   renderSiblings();
   document.getElementById('agentListView').style.display = 'none';
   if (refreshInterval) clearInterval(refreshInterval);
@@ -659,7 +677,12 @@ function openTerminal(paneId) {
       }
     }
   }
-  refreshPane();
+  if (entering && preferChatView && a?.has_session === true && !shell && ws?.readyState === WebSocket.OPEN) {
+    openHistory(true);
+  } else if (document.getElementById('termHistory').style.display === 'none') {
+    refreshPane();
+  }
   refreshInterval = setInterval(mirrorTick, 3000);
+  updateScrollFab();
 }
 

@@ -1,9 +1,13 @@
-# herdr-remote
+# omni-remote
 
-Agent dashboard for [herdr](https://herdr.dev) -- menu bar, phone, Telegram. Zero config locally, free tunnel for remote.
+Unified mobile & remote dashboard for **Herdr TUI (`herdr`)**, **Herdr.app (`herdr-core` / `hc`)**, and **Rex (`rex`)** — phone PWA, menu bar, Telegram, and Iris. Works over your own reverse proxy / intranet tunnel, Tailscale, or Cloudflare Tunnel on any mobile browser (no iOS 26 requirement).
 
 **[Try the live demo](https://herdr-demo.pages.dev)**
 
+### Multi-Runtime Aggregation
+- **Rex (`REX`)**: polls local Rex sessions, windows, terminal blocks, OSC 7501 status, process info, capture, send/keys, focus, and tab/block management (`OMNI_ENABLE_REX=0` to disable, `OMNI_REX_BIN` to override).
+- **Herdr.app / herdr-core (`CORE`)**: polls `hc ls --json` and optional `herdr-app ls` space layout, OSC 7501 status, `hc read`, `hc send`, and `hc keys` (`OMNI_ENABLE_HC=0` to disable, `OMNI_HC_BIN` to override).
+- **Herdr TUI (`TUI`)**: full existing local + SSH remote polling, push events, conversation transcripts, and file uploads.
 ## Install (10 seconds)
 
 Download [Herdi.app](https://github.com/dcolinmorgan/herdr-remote/releases/latest) and drag to Applications.
@@ -89,6 +93,17 @@ Access hostname), set `HERDR_TRUSTED_ORIGINS`:
 ```bash
 export HERDR_TRUSTED_ORIGINS="https://herdr.example.com"
 ```
+
+## Mobile dashboard
+
+- **Inbox:** filter by runtime or search by name, project or terminal. Swipe a row or tap its
+  actions button to pin it, mark a completion read, or explicitly send Esc. Pins and manual
+  read markers are saved in this browser; a later completion is unread again.
+- **Spaces:** the count is for visible projects. Open a project for its tabs and panes, and use
+  the **Spaces** breadcrumb to go back. **Pane map** is available where real geometry is reported.
+- **Chat / Terminal:** agents with an available transcript open in Chat by default. Routine
+  tool actions are grouped; failures and file changes stay visible. Turn this default off in
+  **Settings → Reading & Display**. Terminal keeps display options and customizable quick keys.
 
 ## Web appearance
 

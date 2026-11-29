@@ -52,6 +52,30 @@ except ModuleNotFoundError:
     uploads = module_from_spec(_uploads_spec)
     _uploads_spec.loader.exec_module(uploads)
 
+try:
+    import backends
+except ModuleNotFoundError:
+    from importlib.util import module_from_spec, spec_from_file_location
+    _backends_spec = spec_from_file_location(
+        "omni_remote_backends",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "backends.py"),
+    )
+    backends = module_from_spec(_backends_spec)
+    _backends_spec.loader.exec_module(backends)
+
+_extra_poll_cache = {"at": 0.0, "result": ([], [], [], [])}
+
+
+def _poll_extra_cached(force=False):
+    """Poll herdr-core (hc) and Rex at most once per 0.8s so pane + space reads share one pass."""
+    now = time.monotonic()
+    if not force and now - _extra_poll_cache["at"] < 0.8:
+        return _extra_poll_cache["result"]
+    result = backends.poll_all_extra()
+    _extra_poll_cache["at"] = now
+    _extra_poll_cache["result"] = result
+    return result
+
 def _get_log_dir():
     if sys.platform == "darwin":
         return os.path.expanduser("~/Library/Logs/herdr-remote")
@@ -934,7 +958,10 @@ def _remote_lock(remote):
         return remote_lock
 
 
-def _invoke_herdr(*args, remote=None):
+_USE_ACTIVE_SESSION = object()
+
+
+def _invoke_herdr(*args, remote=None, session=_USE_ACTIVE_SESSION):
     """Run one herdr command, locally or over SSH. BLOCKING -- never call this from the loop.
 
     Every herdr call is a subprocess. Locally that is a few ms, but a read reaching past the
@@ -945,7 +972,8 @@ def _invoke_herdr(*args, remote=None):
     Only the SSH branch touches shared state (_remote_locks, behind _remote_locks_guard), so the
     worker threads need no further synchronising.
     """
-    session = active_session_for(remote)
+    if session is _USE_ACTIVE_SESSION:
+        session = active_session_for(remote)
     if remote:
         cmd = ["ssh", *SSH_BASE_ARGS, remote]
         if session:
@@ -1177,8 +1205,8 @@ def upload_advert():
     return {"upload_max_bytes": UPLOAD_MAX_BYTES} if UPLOADS_ENABLED else {}
 
 
-def run_herdr_result(*args, remote=None):
-    return _invoke_herdr(*args, remote=remote)
+def run_herdr_result(*args, remote=None, **kwargs):
+    return _invoke_herdr(*args, remote=remote, **kwargs)
 
 
 def run_herdr(*args, remote=None):
@@ -1307,6 +1335,8 @@ def shell_pane_record(pane, host_label, remote, order=0):
         "scrollback": scroll.get("max_offset_from_bottom", 0),
         "viewport_rows": scroll.get("viewport_rows", 0),
         "order": order,
+        "source": "herdr",
+        "source_label": "Herdr TUI",
     }
 
 
@@ -1409,6 +1439,8 @@ def list_panes_from_host(remote=None):
             # Whether this pane names a transcript at all -- the client's cue for offering a
             # history view. The ref itself stays in pane_session_map.
             "has_session": session is not None,
+            "source": "herdr",
+            "source_label": "Herdr TUI",
         })
     # A switch that landed mid-read leaves no way to know which session herdr answered for.
     if active_session_for(remote) == session_at_read:
@@ -1425,6 +1457,8 @@ def pane_process(pane_id, remote=None):
     hour -- for 2.5ms locally. But it is one call per pane, which is one SSH round trip per pane,
     so it is never done for a list; clients ask for it on the pane they are opening.
     """
+    if backends.backend_of(pane_id):
+        return backends.get_pane_process(pane_id)
     raw = run_herdr("pane", "process-info", "--pane", pane_id, remote=remote)
     try:
         info = json.loads(raw).get("result", {}).get("process_info", {})
@@ -1451,6 +1485,40 @@ def pane_layout(pane_id, remote=None):
     if not isinstance(layout, dict) or not layout.get("panes"):
         return None
     return layout
+
+
+def visible_pane_rects(layout, tab_id, remote):
+    """Normalize Herdr's terminal-cell rectangles for panes this relay already exposes."""
+    if not layout or layout.get("zoomed") or layout.get("tab_id") != tab_id:
+        return []
+
+    def rect(value):
+        if not isinstance(value, dict):
+            return None
+        values = tuple(value.get(k) for k in ("x", "y", "width", "height"))
+        if not all(type(n) is int for n in values) or min(values[2:]) <= 0:
+            return None
+        return values
+
+    area = rect(layout.get("area"))
+    if area is None or not isinstance(layout.get("panes"), list):
+        return []
+    left, top, width, height = area
+    result = []
+    for pane in layout["panes"]:
+        if not isinstance(pane, dict):
+            continue
+        pane_id = pane.get("pane_id")
+        if not isinstance(pane_id, str) or pane_id not in known_panes or pane_remote_map.get(pane_id) != remote:
+            continue
+        bounds = rect(pane.get("rect"))
+        if bounds is None:
+            continue
+        x, y, w, h = bounds
+        x, y = x - left, y - top
+        if x >= 0 and y >= 0 and x + w <= width and y + h <= height:
+            result.append({"pane_id": pane_id, "rect": [x / width, y / height, w / width, h / height]})
+    return result if len(result) >= 2 else []
 
 
 def walk_direction(current, target):
@@ -1531,6 +1599,9 @@ def get_all_panes():
         more_agents, more_shells = list_panes_from_host(remote=remote)
         agents.extend(more_agents)
         shells.extend(more_shells)
+    extra_agents, extra_shells, _, _ = _poll_extra_cached(force=True)
+    agents.extend(extra_agents)
+    shells.extend(extra_shells)
     return agents, shells
 
 
@@ -1797,6 +1868,7 @@ def get_spaces_from_host(remote=None):
             "repo": worktree.get("repo_name", ""),
             "host": host_label,
             "remote": remote,
+            "source": "herdr",
         })
 
     raw = run_herdr("tab", "list", remote=remote)
@@ -1818,6 +1890,8 @@ def get_spaces_from_host(remote=None):
             "pane_count": t.get("pane_count", 0),
             "host": host_label,
             "remote": remote,
+            "source": "herdr",
+            "pane_map": True,
         })
 
     return workspaces, tabs
@@ -1829,6 +1903,9 @@ def get_all_spaces():
         more_workspaces, more_tabs = get_spaces_from_host(remote=remote)
         workspaces.extend(more_workspaces)
         tabs.extend(more_tabs)
+    _, _, extra_ws, extra_tabs = _poll_extra_cached(force=False)
+    workspaces.extend(extra_ws)
+    tabs.extend(extra_tabs)
     return {"workspaces": workspaces, "tabs": tabs}
 
 
@@ -1925,7 +2002,10 @@ MAX_READ_LINES = 1000
 
 
 def read_pane(pane_id, remote=None):
-    raw = run_herdr("pane", "read", pane_id, "--lines", "100", "--source", PROMPT_READ_SOURCE, remote=remote)
+    if backends.backend_of(pane_id):
+        raw = backends.read_pane_output(pane_id, lines=100, read_format="text")
+    else:
+        raw = run_herdr("pane", "read", pane_id, "--lines", "100", "--source", PROMPT_READ_SOURCE, remote=remote)
     lines = [l for l in raw.splitlines() if l.strip() and not CHROME_RE.search(l)]
     display_lines = lines[-50:]
     question = detect_question("\n".join(lines))
@@ -3665,7 +3745,7 @@ async def handle_client(ws):
             # One place, ahead of every handler, so a new one cannot forget to clear a pane's unread
             # state (see SEEN_ON). Ahead of validation too: a client that named a known pane did
             # look at it, whatever the rest of the message turns out to be.
-            if msg_type in SEEN_ON:
+            if msg_type in SEEN_ON and not (msg_type == "send_keys" and "host" in msg):
                 activity_note_seen(msg.get("pane_id", ""))
             if msg_type == "question_toggle":
                 pane_id = msg["pane_id"]
@@ -3745,11 +3825,16 @@ async def handle_client(ws):
                     # rather than tricked -- and the audit line says which kind of pane it was.
                     log.info("Shell command from %s (%s): pane=%s text=%r", ip, device, pane_id, text)
                     audit("respond_shell", ip, device, pane_id, f"text={text!r}")
-                    delivered = await asyncio.to_thread(
-                        _mutate_herdr, "pane", "send-text", pane_id, text, remote=remote
-                    ) and await asyncio.to_thread(
-                        _mutate_herdr, "pane", "send-keys", pane_id, "Enter", remote=remote
-                    )
+                    if backends.backend_of(pane_id):
+                        delivered = await asyncio.to_thread(
+                            backends.send_text, pane_id, text, True
+                        )
+                    else:
+                        delivered = await asyncio.to_thread(
+                            _mutate_herdr, "pane", "send-text", pane_id, text, remote=remote
+                        ) and await asyncio.to_thread(
+                            _mutate_herdr, "pane", "send-keys", pane_id, "Enter", remote=remote
+                        )
                     await ws.send(json.dumps(
                         {"type": "command_result", "command": "respond", "ok": bool(delivered),
                          **({"request_id": request_id} if request_id else {})}))
@@ -3801,19 +3886,29 @@ async def handle_client(ws):
                     # A numbered menu takes a real key press. Pasting "1" (or "no") through the
                     # send-text branch below would not select anything -- the trailing Enter
                     # lands on whichever option is highlighted, which is "Yes".
-                    delivered = await asyncio.to_thread(
-                        _mutate_herdr, "pane", "send-keys", pane_id, menu_key, remote=remote
-                    )
+                    if backends.backend_of(pane_id):
+                        delivered = await asyncio.to_thread(
+                            backends.send_keys, pane_id, [menu_key]
+                        )
+                    else:
+                        delivered = await asyncio.to_thread(
+                            _mutate_herdr, "pane", "send-keys", pane_id, menu_key, remote=remote
+                        )
                 elif route == "checkbox-text":
                     delivered = await asyncio.to_thread(
                         deliver_checkbox_free_text, pane_id, text, remote=remote
                     )
                 elif route == "text":
-                    delivered = await asyncio.to_thread(
-                        _mutate_herdr, "pane", "send-text", pane_id, text, remote=remote
-                    ) and await asyncio.to_thread(
-                        _mutate_herdr, "pane", "send-keys", pane_id, "Enter", remote=remote
-                    )
+                    if backends.backend_of(pane_id):
+                        delivered = await asyncio.to_thread(
+                            backends.send_text, pane_id, text, True, True
+                        )
+                    else:
+                        delivered = await asyncio.to_thread(
+                            _mutate_herdr, "pane", "send-text", pane_id, text, remote=remote
+                        ) and await asyncio.to_thread(
+                            _mutate_herdr, "pane", "send-keys", pane_id, "Enter", remote=remote
+                        )
                 else:
                     # The one branch that silently drops a reader's typed text. Saying so out
                     # loud is the difference between "the relay refused this" and "my message
@@ -3871,6 +3966,22 @@ async def handle_client(ws):
             elif msg_type == "agent_event":
                 if event_ids_are_safe(msg):
                     event_queue.put_nowait(msg)
+            elif msg_type == "get_pane_layout":
+                pane_id = msg.get("pane_id")
+                tab_id = msg.get("tab_id")
+                host = msg.get("host")
+                request_id = msg.get("request_id")
+                pane_rects = []
+                if isinstance(pane_id, str) and pane_id in known_panes and not backends.backend_of(pane_id):
+                    pane = agent_cache.get(pane_id) or shell_pane_map.get(pane_id, {})
+                    remote = pane_remote_map.get(pane_id)
+                    if tab_id and pane.get("tab_id") == tab_id and pane.get("host") == host:
+                        gen = POLL_GENERATION
+                        layout = await asyncio.to_thread(pane_layout, pane_id, remote=remote)
+                        if gen == POLL_GENERATION:
+                            pane_rects = visible_pane_rects(layout, tab_id, remote)
+                await ws.send(json.dumps({"type": "pane_layout", "request_id": request_id,
+                                          "pane_rects": pane_rects}))
             elif msg_type == "read_pane":
                 pane_id = msg["pane_id"]
                 if pane_id not in known_panes:
@@ -3898,11 +4009,16 @@ async def handle_client(ws):
                     await ws.send(json.dumps({"type": "error", "message": "invalid pane read source"}))
                     continue
                 remote = pane_remote_map.get(pane_id)
-                content = await asyncio.to_thread(
-                    run_herdr,
-                    "pane", "read", pane_id, "--lines", str(lines), "--source", read_source,
-                    "--format", read_format, remote=remote
-                )
+                if backends.backend_of(pane_id):
+                    content = await asyncio.to_thread(
+                        backends.read_pane_output, pane_id, lines, read_format
+                    )
+                else:
+                    content = await asyncio.to_thread(
+                        run_herdr,
+                        "pane", "read", pane_id, "--lines", str(lines), "--source", read_source,
+                        "--format", read_format, remote=remote
+                    )
                 reply = {"type": "pane_content", "pane_id": pane_id, "content": content}
                 if msg.get("process"):
                     # One extra CLI call, so it is asked for rather than always sent: a client
@@ -3939,9 +4055,12 @@ async def handle_client(ws):
                 # Off the event loop: a cold read of the biggest transcript on this machine (33MB)
                 # measured 0.29s, and a remote one is an SSH round trip. Neighbouring handlers
                 # block the loop on their subprocess; this one is too slow to join them.
+                session_ref = pane_session_map.get(pane_id) or (
+                    backends.get_pane_session(pane_id) if backends.backend_of(pane_id) else None
+                )
                 body = await asyncio.to_thread(
                     transcript.history,
-                    pane_session_map.get(pane_id),
+                    session_ref,
                     remote=remote,
                     limit=limit,
                     before=before or None,
@@ -3983,7 +4102,19 @@ async def handle_client(ws):
                         command_error(f"keys contain disallowed values: {detail}")))
                     continue
                 remote = pane_remote_map.get(pane_id)
+                targeted = "host" in msg
+                generation = POLL_GENERATION
+                session = active_session_for(remote)
+                if targeted:
+                    pane = agent_cache.get(pane_id) or shell_pane_map.get(pane_id, {})
+                    if pane.get("host") != msg["host"] or ("session" in msg and msg["session"] != session):
+                        await ws.send(json.dumps(command_error("pane target changed; reopen its actions")))
+                        continue
+                    activity_note_seen(pane_id)
                 content = await asyncio.to_thread(read_pane, pane_id, remote=remote)
+                if targeted and generation != POLL_GENERATION:
+                    await ws.send(json.dumps(command_error("pane session changed; reopen its actions")))
+                    continue
                 menu = detect_approval_options(content) or detect_numbered_options(content)
                 digits = any(key.isdigit() for key in keys)
                 if digits and (menu or msg.get("prompt_id") is not None):
@@ -3996,34 +4127,39 @@ async def handle_client(ws):
                         continue
                 log.info("Keys from %s (%s): pane=%s keys=%s", ip, device, pane_id, keys)
                 audit("send_keys", ip, device, pane_id, f"keys={keys}")
-                # Keys herdr's validator refuses (CSI_TILDE_KEYS / CSI_LETTER_KEYS) travel as raw
-                # CSI bytes through `pane send-text`. Consecutive keys of one kind go out in a
-                # single call, and the runs keep the order the client sent them -- a client that
-                # queues [Escape, PageUp, Enter] gets those three in that order, not regrouped.
-                runs = []
-                for key in keys:
-                    sequence = key_escape_sequence(key)
-                    kind = "send-text" if sequence else "send-keys"
-                    if runs and runs[-1][0] == kind:
-                        runs[-1][1].append(sequence or key)
-                    else:
-                        runs.append((kind, [sequence or key]))
-                failure = ""
-                for kind, payload in runs:
-                    # send-text takes ONE text argument, so a run of CSI keys is concatenated.
-                    args = ["".join(payload)] if kind == "send-text" else payload
-                    try:
-                        result = await asyncio.to_thread(
-                            run_herdr_result, "pane", kind, pane_id, *args, remote=remote
-                        )
-                    except Exception as exc:
-                        failure = f"raised {exc}"
-                    else:
-                        if result.returncode != 0:
-                            failure = f"exit {result.returncode}"
-                    if failure:
-                        log.warning("send_keys %s failed for pane %s: %s", kind, pane_id, failure)
-                        break
+                if backends.backend_of(pane_id):
+                    ok = await asyncio.to_thread(backends.send_keys, pane_id, keys)
+                    failure = "" if ok else "backend send_keys failed"
+                else:
+                    # Keys herdr's validator refuses (CSI_TILDE_KEYS / CSI_LETTER_KEYS) travel as raw
+                    # CSI bytes through `pane send-text`. Consecutive keys of one kind go out in a
+                    # single call, and the runs keep the order the client sent them -- a client that
+                    # queues [Escape, PageUp, Enter] gets those three in that order, not regrouped.
+                    runs = []
+                    for key in keys:
+                        sequence = key_escape_sequence(key)
+                        kind = "send-text" if sequence else "send-keys"
+                        if runs and runs[-1][0] == kind:
+                            runs[-1][1].append(sequence or key)
+                        else:
+                            runs.append((kind, [sequence or key]))
+                    failure = ""
+                    routing = {"remote": remote, **({"session": session} if targeted else {})}
+                    for kind, payload in runs:
+                        # send-text takes ONE text argument, so a run of CSI keys is concatenated.
+                        args = ["".join(payload)] if kind == "send-text" else payload
+                        try:
+                            result = await asyncio.to_thread(
+                                run_herdr_result, "pane", kind, pane_id, *args, **routing
+                            )
+                        except Exception as exc:
+                            failure = f"raised {exc}"
+                        else:
+                            if result.returncode != 0:
+                                failure = f"exit {result.returncode}"
+                        if failure:
+                            log.warning("send_keys %s failed for pane %s: %s", kind, pane_id, failure)
+                            break
                 if failure:
                     await ws.send(json.dumps(command_error("send_keys command failed")))
                     continue
@@ -4055,14 +4191,18 @@ async def handle_client(ws):
                 # The exit status used to be dropped here, so a send that never reached the pane
                 # looked delivered from both ends: the log said "Text from", the client had
                 # already cleared its box, and nothing arrived.
-                try:
-                    result = await asyncio.to_thread(
-                        run_herdr_result, "pane", "send-text", pane_id, text, remote=remote
-                    )
-                    failure = "" if result.returncode == 0 else (
-                        f"exit {result.returncode}: {(result.stderr or '').strip()[:200]}")
-                except Exception as exc:
-                    failure = f"raised {exc}"
+                if backends.backend_of(pane_id):
+                    ok = await asyncio.to_thread(backends.send_text, pane_id, text, False)
+                    failure = "" if ok else "backend send_text failed"
+                else:
+                    try:
+                        result = await asyncio.to_thread(
+                            run_herdr_result, "pane", "send-text", pane_id, text, remote=remote
+                        )
+                        failure = "" if result.returncode == 0 else (
+                            f"exit {result.returncode}: {(result.stderr or '').strip()[:200]}")
+                    except Exception as exc:
+                        failure = f"raised {exc}"
                 if failure:
                     log.warning("send_text failed for pane %s: %s", pane_id, failure)
                     await ws.send(text_error("text was not delivered"))
@@ -4088,8 +4228,12 @@ async def handle_client(ws):
                 remote = pane_remote_map.get(pane_id)
                 log.info("Agent prompt from %s (%s): pane=%s text=%r", ip, device, pane_id, text[:100])
                 audit("agent_prompt", ip, device, pane_id, f"text={text[:100]!r}")
-                await asyncio.to_thread(run_herdr, "agent", "prompt", pane_id, text, remote=remote)
-                response = {"type": "command_result", "command": "agent_prompt", "ok": True}
+                if backends.backend_of(pane_id):
+                    ok = await asyncio.to_thread(backends.send_text, pane_id, text, True)
+                else:
+                    await asyncio.to_thread(run_herdr, "agent", "prompt", pane_id, text, remote=remote)
+                    ok = True
+                response = {"type": "command_result", "command": "agent_prompt", "ok": bool(ok)}
                 if request_id:
                     response["request_id"] = request_id
                 await ws.send(json.dumps(response))
@@ -4106,6 +4250,13 @@ async def handle_client(ws):
                         break
                 if not target_kind:
                     await ws.send(json.dumps({"type": "error", "message": "pane_id, tab_id or workspace_id required"}))
+                    continue
+                if backends.backend_of(ident):
+                    log.info("Focus from %s (%s): %s=%s", ip, device, target_kind, ident)
+                    audit("focus", ip, device, ident if target_kind == "pane" else "", f"{target_kind}={ident}")
+                    moved = await asyncio.to_thread(backends.focus_target, target_kind, ident)
+                    mark_spaces_dirty()
+                    await ws.send(json.dumps({"type": "command_result", "command": "focus", "ok": moved}))
                     continue
                 if target_kind == "pane":
                     if ident not in known_panes:
@@ -4148,12 +4299,15 @@ async def handle_client(ws):
                 label = clean_label(msg.get("label", ""))
                 log.info("Create tab from %s (%s): workspace=%s", ip, device, workspace_id)
                 audit("create_tab", ip, device, "", f"workspace={workspace_id}")
-                args = ["tab", "create", "--workspace", workspace_id, "--focus"]
-                if label:
-                    args += ["--label", label]
-                created = await asyncio.to_thread(
-                    _mutate_herdr, *args, remote=remote
-                )
+                if backends.backend_of(workspace_id):
+                    created = await asyncio.to_thread(backends.create_tab, workspace_id, label)
+                else:
+                    args = ["tab", "create", "--workspace", workspace_id, "--focus"]
+                    if label:
+                        args += ["--label", label]
+                    created = await asyncio.to_thread(
+                        _mutate_herdr, *args, remote=remote
+                    )
                 mark_spaces_dirty()
                 await ws.send(json.dumps({"type": "tab_created", "ok": created}))
             elif msg_type == "rename_tab":
@@ -4168,9 +4322,12 @@ async def handle_client(ws):
                     continue
                 log.info("Rename tab from %s (%s): tab=%s label=%r", ip, device, tab_id, label)
                 audit("rename_tab", ip, device, "", f"tab={tab_id} label={label!r}")
-                renamed = await asyncio.to_thread(
-                    _mutate_herdr, "tab", "rename", tab_id, label, remote=remote
-                )
+                if backends.backend_of(tab_id):
+                    renamed = await asyncio.to_thread(backends.rename_tab, tab_id, label)
+                else:
+                    renamed = await asyncio.to_thread(
+                        _mutate_herdr, "tab", "rename", tab_id, label, remote=remote
+                    )
                 mark_spaces_dirty()
                 await ws.send(json.dumps({"type": "command_result", "command": "rename_tab", "ok": renamed}))
             elif msg_type == "close_tab":
@@ -4183,9 +4340,12 @@ async def handle_client(ws):
                     continue
                 log.info("Close tab from %s (%s): tab=%s", ip, device, tab_id)
                 audit("close_tab", ip, device, "", f"tab={tab_id}")
-                closed = await asyncio.to_thread(
-                    _mutate_herdr, "tab", "close", tab_id, remote=remote
-                )
+                if backends.backend_of(tab_id):
+                    closed = await asyncio.to_thread(backends.close_tab, tab_id)
+                else:
+                    closed = await asyncio.to_thread(
+                        _mutate_herdr, "tab", "close", tab_id, remote=remote
+                    )
                 mark_spaces_dirty()
                 await ws.send(json.dumps({"type": "command_result", "command": "close_tab", "ok": closed}))
             elif msg_type == "rename_agent":
@@ -4203,10 +4363,13 @@ async def handle_client(ws):
                 remote = pane_remote_map.get(pane_id)
                 log.info("Rename agent from %s (%s): pane=%s label=%r", ip, device, pane_id, label)
                 audit("rename_agent", ip, device, pane_id, f"label={label!r}" if label else "clear")
-                args = ("agent", "rename", pane_id, "--clear") if clear else ("agent", "rename", pane_id, label)
-                renamed = await asyncio.to_thread(
-                    _mutate_herdr, *args, remote=remote
-                )
+                if backends.backend_of(pane_id):
+                    renamed = await asyncio.to_thread(backends.rename_pane, pane_id, label)
+                else:
+                    args = ("agent", "rename", pane_id, "--clear") if clear else ("agent", "rename", pane_id, label)
+                    renamed = await asyncio.to_thread(
+                        _mutate_herdr, *args, remote=remote
+                    )
                 await ws.send(json.dumps({"type": "command_result", "command": "rename_agent", "ok": renamed}))
             elif msg_type == "upload_start":
                 await start_upload(ws, upload_slot, msg)

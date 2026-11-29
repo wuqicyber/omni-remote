@@ -43,6 +43,7 @@ class WebCustomThemeTests(unittest.TestCase):
         self.page = _shared["browser"].new_page(viewport=PHONE, color_scheme="dark")
         # No live reads, writes, or reconnects while exercising the settings and history UI.
         self.page.add_init_script("""window.WebSocket = class {
+          static OPEN = 1;
           constructor() { this.readyState = 0; }
           close() {} send() {}
         };""")
@@ -289,8 +290,9 @@ class WebCustomThemeTests(unittest.TestCase):
 
     def test_custom_colors_apply_to_history_prose_tools_and_diffs(self):
         self.submit()
+        self.page.evaluate("closePanel()")
+        self.page.wait_for_function("!history.state?.herdrNav")
         self.page.evaluate("""() => {
-          closePanel();
           activePane = 'fixture:p1';
           ws = {readyState: 1, send: () => {}};
           document.getElementById('terminalView').classList.add('active');
@@ -302,6 +304,7 @@ class WebCustomThemeTests(unittest.TestCase):
              text: 'Edit(sample.py)', diff: '-old\\n+new', added: 1, removed: 1}
           ]});
         }""")
+        self.assertTrue(self.page.locator("#termHistory").is_visible())
         for selector, property_name, expected in (
             ("#termHistory", "backgroundColor", "rgb(235, 223, 196)"),
             (".msg.assistant .msg-text", "color", "rgb(63, 56, 46)"),

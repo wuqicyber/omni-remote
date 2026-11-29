@@ -1,6 +1,6 @@
 {
-  "name": "herdr-remote",
-  "short_name": "herdr",
+  "name": "omni-remote",
+  "short_name": "omni",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0a0a0a",

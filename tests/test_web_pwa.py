@@ -217,7 +217,7 @@ class RelayIconRouteTests(unittest.TestCase):
             with mock.patch.dict(sys.modules, _http_stubs(), clear=False):
                 response = asyncio.run(relay.process_request(None, request))
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(json.loads(response.body)["name"], "herdr-remote")
+            self.assertEqual(json.loads(response.body)["name"], "omni-remote")
 
     def test_the_icons_are_served_as_png(self):
         with loaded_relay() as relay:

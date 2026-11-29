@@ -127,7 +127,9 @@ class WebShellPaneListTests(unittest.TestCase):
 
     def sequence(self):
         """The list in document order, headings included."""
-        return self.page.eval_on_selector_all("#agents > *", """els => els.map(e =>
+        return self.page.eval_on_selector_all(
+            "#agents > :not(.inbox-section), #agents .inbox-section > .section-header, "
+            "#agents .inbox-row > .agent", """els => els.map(e =>
           e.classList.contains('section-header')
             ? {kind: 'head', name: e.querySelector('.sec-label').textContent}
             : e.classList.contains('tab-heading')
@@ -235,6 +237,7 @@ class WebShellPaneSessionTests(unittest.TestCase):
     def setUpClass(cls):
         cls.page = _shared["browser"].new_page(viewport=PHONE)
         cls.page.goto(PAGE)
+        cls.page.evaluate("preferChatView = false")
 
     @classmethod
     def tearDownClass(cls):
@@ -274,15 +277,8 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.page.evaluate("openTerminal('wE:pH')")
         self.assertFalse(self.page.evaluate("canLoadMore()"))
 
-    def test_the_follow_read_carries_scrollback_whatever_ring_the_pane_has(self):
-        """Which source is a question about THIS read, not about the pane -- and the answer is
-        always `recent`, because `visible` is the rendered grid and nothing else.
-
-        Priming one `recent` read on open would not do: mirrorPatch reconciles the whole buffer, so
-        the next tick deletes every line the viewport no longer holds. Nor did the per-pane rule
-        this replaces pay for itself -- measured on this host (herdr 0.8.2, all 35 live panes,
-        ansi), every agent pane reports no ring, so `recent` 200 and `visible` are byte-identical
-        there, and where they differ the extra bytes are the scrollback the reader came for."""
+    def test_the_follow_read_requests_logical_scrollback_whatever_ring_the_pane_has(self):
+        """Wrap needs logical lines to reflow, but a viewport-only request would delete history."""
         for pane, ring in (("wE:pH", 1662), ("wE:pH", 0), ("wE:p2", 693), ("wE:p5", 0)):
             with self.subTest(pane=pane, ring=ring):
                 self.page.evaluate("""([p, r]) => {
@@ -290,28 +286,33 @@ class WebShellPaneSessionTests(unittest.TestCase):
                   openTerminal(p); window.__sent = []; refreshPane();
                 }""", [pane, ring])
                 read = self.sent()[0]
-                self.assertEqual(read["source"], "recent")
-                # The window, not the pane's height: one screenful is what hid the history.
+                self.assertEqual(read["source"], "recent-unwrapped")
                 self.assertEqual(read["lines"], self.page.evaluate("PANE_LINES_BASE"))
 
-    def test_paging_back_asks_for_recent_and_stops_the_tick(self):
-        """History does not change under you, and it is not re-fetched on a timer either.
-
-        The tick used to reuse whatever paneLines had grown to: 125.7KB per pass at the 1000-line
-        ceiling, 42KB/s, for output the reader had already scrolled away from."""
+    def test_paging_back_also_requests_logical_lines_and_stops_the_tick(self):
+        """History does not change under you, and it is not re-fetched on a timer either."""
         self.page.evaluate("openTerminal('wE:p2'); window.__sent = []; loadMore()")
         read = self.sent()[0]
-        self.assertEqual(read["source"], "recent")
+        self.assertEqual(read["source"], "recent-unwrapped")
         self.assertEqual(read["lines"], 600)
 
         self.page.evaluate("window.__sent = []; mirrorTick()")
         self.assertEqual(self.sent(), [], "the tick replaced the page the reader had paged back to")
 
+    def test_wrap_toggle_fetches_original_rows_and_then_restores_logical_lines(self):
+        self.page.evaluate("openTerminal('wE:p2'); window.__sent = []")
+        self.page.locator("#termDisplay summary").click()
+        wrap = self.page.locator("#wrapToggleBtn")
+        wrap.click()
+        self.assertEqual(self.sent()[-1]["source"], "recent")
+        wrap.click()
+        self.assertEqual(self.sent()[-1]["source"], "recent-unwrapped")
+
     def test_refresh_is_the_way_back_to_the_live_screen(self):
         """A bare re-read would fetch the same page of history again -- a button that does nothing.
         It is also the only way back, since the tick is stopped while a page is held."""
         self.page.evaluate("openTerminal('wE:p2'); loadMore(); window.__sent = []; followPane()")
-        # Both reads are `recent`; what tells a held page from a live one is the window it asks for.
+        # The window size, not the source, tells a held page from a live one.
         self.assertEqual(self.sent()[0]["lines"], 200)
         self.assertEqual(self.page.evaluate("paneLines"), 200)
 

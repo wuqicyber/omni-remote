@@ -459,6 +459,22 @@ class WebToggleStateTests(unittest.TestCase):
     def test_the_history_button_lights_while_the_panel_is_open(self):
         self.assert_lights("historyBtn", "() => toggleHistory()", "() => toggleHistory()")
 
+    def test_the_terminal_key_selection_controls_the_visible_keys(self):
+        self.page.evaluate("toggleSettings()")
+        self.page.get_by_text("Customize terminal keys", exact=True).click()
+        choices = self.page.locator("#quickKeyChoices")
+        choices.get_by_label("Esc", exact=True).uncheck()
+        choices.get_by_label("Left arrow", exact=True).check()
+        self.page.evaluate("closePanel()")
+        bar = self.page.locator("#quickKeyStrip")
+        self.assertEqual(bar.get_by_role("button", name="Esc", exact=True).count(), 0)
+        self.assertTrue(bar.get_by_role("button", name="Left arrow").is_visible())
+        self.page.reload()
+        self.page.evaluate("document.getElementById('terminalView').classList.add('active')")
+        self.assertEqual(bar.get_by_role("button", name="Esc", exact=True).count(), 0)
+        self.assertTrue(bar.get_by_role("button", name="Left arrow").is_visible())
+        self.page.evaluate("resetQuickKeys()")
+
     def test_the_keys_dock_button_lights_while_the_dock_is_up(self):
         self.assert_lights("keysDockBtn", "() => toggleKeysDock()", "() => toggleKeysDock()")
 
@@ -514,11 +530,12 @@ class WebToggleStateTests(unittest.TestCase):
             self.page.evaluate("() => toggleCtrlPresets()")
         self.assertEqual(self.look("presetsBtn")["pressed"], "false")
 
-    def test_the_refresh_button_is_not_dressed_as_a_toggle(self):
-        """It fires and returns; a pressed state on it would be a lie, and the contrast with the
-        two chips beside it is what says those two are toggles."""
-        self.assertIsNone(self.page.evaluate(
-            "() => document.querySelector('.refresh-btn').getAttribute('aria-pressed')"))
+    def test_refresh_is_an_action_not_a_toggle(self):
+        self.page.locator("#termDisplay summary").click()
+        refresh = self.page.get_by_role("button", name="Refresh pane")
+        self.assertIsNone(refresh.get_attribute("aria-pressed"))
+        refresh.click()
+        self.assertFalse(refresh.is_visible())
 
     def test_the_history_panel_starts_with_tool_calls_shown(self):
         """A tool call is most of what a turn consists of, so hiding them by default read as a
