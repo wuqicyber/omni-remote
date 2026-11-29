@@ -295,7 +295,7 @@ class WebCustomThemeTests(unittest.TestCase):
         self.page.evaluate("""() => {
           activePane = 'fixture:p1';
           ws = {readyState: 1, send: () => {}};
-          document.getElementById('terminalView').classList.add('active');
+          setSessionViewVisible(true);
           toggleHistory();
           receiveHistory({title: 'Theme fixture', total: 3, messages: [
             {uuid: 'u', role: 'user', text: 'Does this work?'},

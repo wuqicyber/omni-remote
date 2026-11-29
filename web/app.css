@@ -353,7 +353,7 @@ body { font-family: var(--font-mono); background: var(--bg); color: var(--text);
 .omni-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
 /* Keep header visibility and the space reserved for it in sync. */
-body.compact-term:has(.terminal-view.active) > .header { display: none; }
+body.compact-term.session-view-open > .header { display: none; }
 body.compact-term .terminal-view { --session-app-bar-h: 0px; }
 .compose-send { padding: 7px 14px; border-radius: 8px; border: none; background: var(--blue); color: var(--on-accent); font-family: inherit; font-size: 0.78rem; font-weight: 600; cursor: pointer; }
 .compose-send:active { transform: scale(0.96); }
@@ -701,14 +701,11 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
      bottom, which is where the desktop scrollbar came from. */
   .terminal-view { position: relative; display: none; top: auto; bottom: auto; }
   /* Without the app bar, keep the top safe area but give its row back to the session. */
-  body.compact-term:has(.terminal-view.active) { padding-top: env(safe-area-inset-top, 0px); }
+  body.compact-term.session-view-open { padding-top: env(safe-area-inset-top, 0px); }
   .terminal-view.active { display: flex; height: calc(var(--term-vp-page-bottom, 100dvh) - var(--term-top-inset)); }
-  /* The list views stay in the flow beside a relative .terminal-view, and a flex item's
-     min-height keeps them from shrinking to zero -- so header + list + terminal exceeded the
-     viewport and the input row sat below the fold, unreachable. On the phone the view is a
-     fixed overlay and needs no such thing. :has() costs nothing here: the app already leans
-     on light-dark(), which is years newer. */
-  body:has(.terminal-view.active) > .view { display: none; }
+  /* The list views stay in the flow beside a relative .terminal-view. Hiding
+     them during a session keeps them from pushing the input row below the viewport. */
+  body.session-view-open > .view { display: none; }
   .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
   .section-header { grid-column: 1 / -1; }
   .tab-heading, .empty-tab { grid-column: 1 / -1; }
@@ -716,12 +713,12 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 }
 @media (min-width: 960px) {
   body { max-width: 1280px; }
-  body:has(.terminal-view.active) { display: grid; grid-template-columns: 340px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: var(--term-vp-page-bottom, 100dvh); overflow: hidden; }
-  body:has(.terminal-view.active) > .header { grid-column: 1 / -1; grid-row: 1; }
-  body:has(.terminal-view.active) > #agentListView { display: flex !important; flex-direction: column; grid-column: 1; grid-row: 2; border-right: 1px solid var(--border); min-height: 0; overflow-y: auto; }
-  body:has(.terminal-view.active) > #agentListView .agents { display: block; padding: 8px 10px 24px; }
-  body:has(.terminal-view.active) > .terminal-view.active { grid-column: 2; grid-row: 2; height: auto; min-height: 0; }
-  body:has(.terminal-view.active) .term-header .back { display: none; }
+  body.session-view-open { display: grid; grid-template-columns: 340px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: var(--term-vp-page-bottom, 100dvh); overflow: hidden; }
+  body.session-view-open > .header { grid-column: 1 / -1; grid-row: 1; }
+  body.session-view-open > #agentListView { display: flex !important; flex-direction: column; grid-column: 1; grid-row: 2; border-right: 1px solid var(--border); min-height: 0; overflow-y: auto; }
+  body.session-view-open > #agentListView .agents { display: block; padding: 8px 10px 24px; }
+  body.session-view-open > .terminal-view.active { grid-column: 2; grid-row: 2; height: auto; min-height: 0; }
+  body.session-view-open .term-header .back { display: none; }
 }
 @media (min-width: 1200px) {
   body { max-width: 1360px; }

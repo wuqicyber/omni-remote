@@ -259,7 +259,7 @@ function hideTerminal() {
   closeTermPanePicker();
   hideHistory();
   resetPaneSync();
-  document.getElementById('terminalView').classList.remove('active');
+  setSessionViewVisible(false);
   document.getElementById('agentListView').style.display = '';
 }
 

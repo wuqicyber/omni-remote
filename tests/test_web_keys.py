@@ -84,7 +84,7 @@ class WebKeyPadTests(unittest.TestCase):
     def setUp(self):
         # Show the pad and capture what the page would put on the wire, without a relay.
         self.page.evaluate("""() => {
-          document.getElementById('terminalView').classList.add('active');
+          setSessionViewVisible(true);
           document.getElementById('termKeys').style.display = '';
           window.__sent = [];
           activePane = 'w0:p1';
@@ -320,13 +320,13 @@ class WebPanelLayeringTests(unittest.TestCase):
     def setUp(self):
         self.page.evaluate("""() => {
           hidePanel();
-          document.getElementById('terminalView').classList.remove('active');
+          setSessionViewVisible(false);
           document.getElementById('agentListView').style.display = '';
         }""")
 
     def enter_session(self):
         self.page.evaluate(
-            "() => document.getElementById('terminalView').classList.add('active')")
+            "() => setSessionViewVisible(true)")
 
     def topmost_over(self, panel_id):
         """Which element actually paints at the centre of the panel -- the panel, or its cover."""
@@ -427,7 +427,7 @@ class WebToggleStateTests(unittest.TestCase):
 
     def setUp(self):
         self.page.evaluate("""() => {
-          document.getElementById('terminalView').classList.add('active');
+          setSessionViewVisible(true);
           activePane = 'w0:p1';
           ws = {readyState: 1, send: () => {}};
           hideSearch(); hideHistory(); showDock(null);
@@ -470,7 +470,7 @@ class WebToggleStateTests(unittest.TestCase):
         self.assertEqual(bar.get_by_role("button", name="Esc", exact=True).count(), 0)
         self.assertTrue(bar.get_by_role("button", name="Left arrow").is_visible())
         self.page.reload()
-        self.page.evaluate("document.getElementById('terminalView').classList.add('active')")
+        self.page.evaluate("setSessionViewVisible(true)")
         self.assertEqual(bar.get_by_role("button", name="Esc", exact=True).count(), 0)
         self.assertTrue(bar.get_by_role("button", name="Left arrow").is_visible())
         self.page.evaluate("resetQuickKeys()")
@@ -655,6 +655,35 @@ class WebCompactHeaderTests(unittest.TestCase):
                         self.assertGreaterEqual(history["y"], header["y"] + header["height"] - 1)
                 finally:
                     page.close()
+
+    def test_hiding_the_app_bar_works_without_support_for_parent_selectors(self):
+        page = _open_page({"width": 820, "height": 1180})
+        try:
+            css = (Path(__file__).resolve().parents[1] / "web" / "app.css").read_text(encoding="utf-8")
+            # Model a browser that ignores CSS :has() while using the real app and styles.
+            page.evaluate("""text => {
+              document.querySelector('link[href^="app.css"]').disabled = true;
+              const style = document.createElement('style');
+              style.textContent = text;
+              document.head.appendChild(style);
+              function omitUnsupported(parent) {
+                for (let i = parent.cssRules.length - 1; i >= 0; i--) {
+                  const rule = parent.cssRules[i];
+                  if (rule.selectorText?.includes(':has(')) parent.deleteRule(i);
+                  else if (rule.cssRules) omitUnsupported(rule);
+                }
+              }
+              omitUnsupported(style.sheet);
+            }""", css)
+            bar = page.locator("body > .header")
+            self.open_session(page, False)
+            self.assertFalse(bar.is_visible())
+            page.locator("#terminalView").get_by_role("button", name="Settings").click()
+            self.assertTrue(bar.is_visible())
+            bar.get_by_role("button", name="Settings").click()
+            self.assertFalse(bar.is_visible())
+        finally:
+            page.close()
 
     def test_explicit_off_is_preserved_when_the_page_reloads(self):
         page = _open_page({"width": 1112, "height": 834})

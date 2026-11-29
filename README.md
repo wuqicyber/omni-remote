@@ -4,7 +4,7 @@ Omni Remote is a self-hosted dashboard for coding agents and terminals. Its mobi
 **Herdr TUI**, **Herdr.app / herdr-core**, and **Rex** into one Inbox without merging their sessions.
 It runs in the browser and can open from the home screen on iPhone, iPad, and Android.
 
-[Try the demo](https://herdr-demo.pages.dev) · [Run the relay](#run-the-relay) · [Remote access](REMOTE_ACCESS.md)
+[Try the demo](https://herdr-demo.pages.dev) · [Screenshots](#screenshots) · [Run the relay](#run-the-relay) · [Remote access](REMOTE_ACCESS.md)
 
 ## Mobile dashboard
 
@@ -25,6 +25,20 @@ It runs in the browser and can open from the home screen on iPhone, iPad, and An
   viewport to stay above a docked software keyboard when the browser reports its bounds.
 - **Language and appearance:** choose System, English, or 简体中文. Themes can follow the device or
   use a custom palette. Messages, project names, and terminal output stay in their original form.
+
+### Screenshots
+
+Captured from the current Omni web app with sample projects and terminal output.
+
+**Phone Inbox**
+
+<img src="public/omni-mobile-inbox.png" alt="Phone Inbox showing Herdr TUI, Herdr Core, and Rex agents" width="390">
+
+**Tablet session**
+
+The compact session keeps the project sidebar and session controls without showing the app bar.
+
+<img src="public/omni-tablet-session.png" alt="Tablet terminal session with a project sidebar, session controls, and no global Omni app bar" width="900">
 
 ## Supported runtimes
 
@@ -75,17 +89,6 @@ relay with the mobile web app.
   provide the native menu-bar client. Use the Omni relay and web app for the dashboard described here.
 - **Windows:** [build and run the native tray client](herdi-win/README.md) with the .NET 8 SDK.
 - **Other interfaces:** [Terminal TUI](#terminal-tui), [Telegram](#telegram-bot), and [Iris Chat](#iris-chat).
-
-### Screenshots
-
-| Menu Bar App | Settings |
-|:--:|:--:|
-| ![Menu bar](public/mac_main.png) | ![Settings](public/mac_settings.png) |
-
-| Agent List | Terminal View |
-|:--:|:--:|
-| ![Agent list](public/herdr-remote-menu.png) | ![Terminal](public/herdr-remote-quick-menu.png) |
-
 
 ## Web appearance
 

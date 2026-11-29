@@ -356,7 +356,7 @@ class WebHistoryPanelTests(unittest.TestCase):
         self.page.evaluate("""p => {
           activePane = 'w1:p1';
           ws = {readyState: 1, send: () => {}};
-          document.getElementById('terminalView').classList.add('active');
+          setSessionViewVisible(true);
           if (document.getElementById('termHistory').style.display !== 'none') hideHistory();
           closeHistoryFind();
           resetHistoryDisclosures();

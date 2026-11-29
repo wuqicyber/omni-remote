@@ -543,7 +543,7 @@ function openTerminal(paneId) {
   renderSiblings();
   document.getElementById('agentListView').style.display = 'none';
   if (refreshInterval) clearInterval(refreshInterval);
-  document.getElementById('terminalView').classList.add('active');
+  setSessionViewVisible(true);
   // AFTER the view is displayed: renderSiblings ran while it was still display:none, where every
   // rect is zero, no chip can be found to be off screen, and scrollLeft cannot be written either --
   // so it deliberately left the row unanchored for this call to place. Guarded the same way, since

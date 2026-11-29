@@ -80,6 +80,12 @@ addEventListener('popstate', () => {
 // was reachable-but-hidden in the first place.
 let panelReturn = null;
 
+function setSessionViewVisible(visible) {
+  document.getElementById('terminalView').classList.toggle('active', visible);
+  // The app bar and tablet layout must follow the same state even without CSS :has().
+  document.body.classList.toggle('session-view-open', visible);
+}
+
 function panelIsOpen() {
   return document.getElementById('settingsView').style.display === 'block'
       || document.getElementById('timelineView').style.display === 'block';
@@ -91,7 +97,7 @@ function openPanel(id) {
   if (!panelIsOpen()) {
     const term = document.getElementById('terminalView');
     panelReturn = term.classList.contains('active') ? 'terminal' : 'list';
-    if (panelReturn === 'terminal') term.classList.remove('active');
+    if (panelReturn === 'terminal') setSessionViewVisible(false);
   }
   document.getElementById('settingsView').style.display = id === 'settingsView' ? 'block' : 'none';
   document.getElementById('timelineView').style.display = id === 'timelineView' ? 'block' : 'none';
@@ -124,7 +130,7 @@ function hidePanel() {
   // session view; the session keeps polling while the panel is up, so it comes back current.
   document.getElementById('agentListView').style.display = toSession ? 'none' : '';
   if (toSession) {
-    document.getElementById('terminalView').classList.add('active');
+    setSessionViewVisible(true);
     positionHistoryPanel();  // The app bar preference may have changed while the session was hidden.
   }
 }

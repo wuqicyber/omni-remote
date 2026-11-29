@@ -158,7 +158,7 @@ class WebThemeTests(unittest.TestCase):
           document.getElementById('agents').innerHTML =
             '<button class="chip active">All</button>'
             + '<button class="btn-yes">Yes</button><button class="btn-no">No</button>';
-          document.getElementById('terminalView').classList.add('active');
+          setSessionViewVisible(true);
         }""")
         for scheme in ("dark", "light"):
             self.page.emulate_media(color_scheme=scheme)
@@ -166,7 +166,7 @@ class WebThemeTests(unittest.TestCase):
                 ratio = self.page.evaluate(CONTRAST, sel)
                 self.assertIsNotNone(ratio, f"{sel} is missing")
                 self.assertGreater(ratio, 4.5, f"{sel} in {scheme} mode measures {ratio:.2f}:1")
-        self.page.evaluate("() => { document.getElementById('terminalView').classList.remove('active'); render(); }")
+        self.page.evaluate("() => { setSessionViewVisible(false); render(); }")
 
     # --- the pin ---
 
