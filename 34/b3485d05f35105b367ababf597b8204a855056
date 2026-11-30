@@ -1,0 +1,32 @@
+README.md
+  h_0cc3b7d7475c37 17-18,68,94-98,135-136
+relay/backends.py
+  h_0cc3b7d7475c37 263-264,1003,1459,1475,1899,1903
+relay/herdr_relay.py
+  h_0cc3b7d7475c37 4460,4463
+tests/test_backends.py
+  h_0cc3b7d7475c37 276-277,289,294
+tests/test_herdr_relay.py
+  h_0cc3b7d7475c37 4106,4110,4119
+tests/test_web_connection.py
+  h_0cc3b7d7475c37 330,335
+web/index.html
+  h_0cc3b7d7475c37 18,366
+web/js/i18n.js
+  h_0cc3b7d7475c37 81
+web/js/spaces.js
+  h_0cc3b7d7475c37 636,665
+web/logo.svg
+  h_0cc3b7d7475c37 1-28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "34b3485d05f35105b367ababf597b8204a855056",
+  "prompts": {},
+  "humans": {
+    "h_0cc3b7d7475c37": {
+      "author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
