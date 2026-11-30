@@ -1,0 +1,14 @@
+README.md
+  h_0cc3b7d7475c37 3,5,7,9,11,13,15-36,38-43,45,47-54,56-76,277-285,295-296,302-309
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "b2ab77e60dc510e1eaded706af368e3ac0a96559",
+  "prompts": {},
+  "humans": {
+    "h_0cc3b7d7475c37": {
+      "author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
