@@ -1,50 +1,79 @@
 # Omni Remote
 
-Omni Remote is a self-hosted dashboard for coding agents and terminals. Its mobile web app brings
-**Herdr TUI**, **Herdr.app / herdr-core**, and **Rex** into one Inbox without merging their sessions.
-It runs in the browser and can open from the home screen on iPhone, iPad, and Android.
+Omni Remote is a self-hosted mobile and tablet dashboard for coding agents and terminals. Its web app brings **Herdr TUI (`TUI`)**, **Herdr.app / herdr-core (`CORE`)**, and **Rex (`REX`)** into one unified Inbox — turning running CLI coding agents into a **structured Chat Bubble experience** with inline code diffs, tool cards, and one-tap Terminal fallback, without merging or disturbing your desktop sessions.
 
-[Try the demo](https://herdr-demo.pages.dev) · [Screenshots](#screenshots) · [Run the relay](#run-the-relay) · [Remote access](REMOTE_ACCESS.md)
+It runs in any browser and installs cleanly to the home screen (PWA full-screen) on iPhone, iPad, and Android.
 
-## Mobile dashboard
+[Try the demo](https://herdr-demo.pages.dev) · [Screenshots](#screenshots) · [Chat Bubble Mode](#chat-bubble-mode) · [Supported Runtimes](#supported-runtimes) · [Run the relay](#run-the-relay) · [Remote access](REMOTE_ACCESS.md)
 
-- **Inbox and search:** see which agents need you, pin important panes, mark completed work as read,
-  and search across agents, terminals, projects, hosts, and runtimes.
-- **Projects and panes:** open a project's tabs and panes, or switch within the current tab by
-  swiping the session title. **Tab panes** opens a map where the runtime supplies geometry and a
-  list otherwise. A left-edge swipe goes back.
-- **Chat and Terminal:** switch between them in any open pane. Chat shows recorded messages and
-  tool cards when available; otherwise it shows the same live terminal output with long lines
-  wrapped and the reply box ready. Neither showing live output nor replying needs an agent hook.
-  Switch to Terminal for its saved layout and configurable keys. Structured Chat shows **Working**
-  when the live agent reports it; a send receipt only confirms a write to the terminal.
-- **Weak connections:** unchanged Chat and Terminal updates send short confirmations instead of
-  repeating the content. Background tabs stop requesting these reads. The last visible content
-  stays on screen during a disconnect; the cache notice clears when that view syncs.
-  Reply drafts are kept by destination, and Omni never automatically resends a reply.
-- **Phone and tablet layout:** hide the app bar by default inside sessions, including in the wide
-  two-column layout, with Settings still in the session header. On phones, terminal controls
-  sit above a wider text field. In **⋯ → Terminal layout**, **Auto** wraps ordinary shells and
-  Antigravity CLI panes, keeping the original columns for other agents. Choose
-  **Original layout** to scroll sideways or **Phone reading** to wrap long lines. Core has a one-tap switch and remembers its
-  layout separately from the other runtimes. Neither mode resizes the desktop pane.
-  The editor stays above a docked software keyboard when the browser reports its bounds.
-- **Language and appearance:** choose System, English, or 简体中文. Themes can follow the device or
-  use a custom palette. Messages, project names, and terminal output stay in their original form.
+## Screenshots
 
-### Screenshots
+Captured from the current Omni web app in dark mode using synthetic data (`390 × 844` mobile and `1024 × 740` tablet viewports at 2× DPI).
 
-Captured from the current Omni web app with sample projects and terminal output.
+### Mobile (`390 × 844`)
 
-**Phone Inbox**
+| Unified Inbox (`TUI` · `CORE` · `REX`) | Chat Bubble Mode (Diffs & Working State) | Spaces, Pane Map & Launch |
+|:--:|:--:|:--:|
+| <img src="public/omni-mobile-inbox.png" alt="Phone Inbox showing Herdr TUI, Herdr Core, and Rex agents grouped by Needs You, Ready Unseen, Working, and Recent" width="260"> | <img src="public/omni-mobile-chat.png" alt="Phone Chat Bubble Mode showing user prompt bubble, collapsed tool group, expanded edit_file code diff, assistant markdown reply with code copy header, and live Working indicator" width="260"> | <img src="public/omni-mobile-spaces.png" alt="Phone Spaces view showing Rex project tabs, local New terminal / Start OMP / Run a command buttons, and interactive tiled pane map" width="260"> |
+| Triage **Needs You**, **Ready · Unseen**, **Working**, and **Recent** across all runtimes with source badges and space filter chips. | Switch between **Chat** and **Terminal** on any pane. Read structured bubbles, collapsible tool groups, inline `+`/`−` diffs, and live **Working** status. | Drill into projects by tab, tap panes in the live **Pane map**, and start local terminals, OMP, or custom commands without stealing desktop focus. |
 
-<img src="public/omni-mobile-inbox.png" alt="Phone Inbox showing Herdr TUI, Herdr Core, and Rex agents" width="390">
+### Tablet (`1024 × 740` two-column layout)
 
-**Tablet session**
+The compact session hides the global app bar while keeping the Spaces sidebar, session switcher, and Settings directly accessible.
 
-The compact session keeps the project sidebar and session controls without showing the app bar.
+**Structured Chat Bubbles (Rex `omp` pane with sidebar & inline diff)**
 
-<img src="public/omni-tablet-session.png" alt="Tablet terminal session with a project sidebar, session controls, and no global Omni app bar" width="900">
+<img src="public/omni-tablet-chat.png" alt="Tablet two-column session showing Spaces sidebar on the left and Rex OMP structured chat bubbles with expanded diff on the right" width="900">
+
+**Live Terminal & Quick-Key Controls (Rex shell pane with tab/pane strip)**
+
+<img src="public/omni-tablet-session.png" alt="Tablet two-column session showing Spaces sidebar on the left and live ANSI terminal output with tab strip, Chat/Terminal toggle, and customizable quick-key strip on the right" width="900">
+
+## Features
+
+### Chat Bubble Mode
+
+Omni turns terminal coding agents into a mobile-native chat interface without requiring third-party proxies or spawning duplicate agent processes:
+
+- **Structured bubbles & rich Markdown:** renders user prompts and assistant replies as clean chat bubbles with syntax-labeled code blocks and a sticky top-bar **Copy** button that stays clear of horizontally scrolled code.
+- **Collapsible tool activity & interactive diffs:** routine tool calls (`read_file`, `run_command`, `Bash`, `Grep`, etc.) automatically fold into expandable `{count} tool actions` groups, while file edits (`Edit`, `MultiEdit`, `Write`, `edit_file`, `replace_file_content`, `write_file`) surface directly as expandable inline `+added / −removed` diffs. Failed tool calls highlight their error reason immediately.
+- **Zero-hook local session binding:** on macOS and Linux, Omni verifies the pane's live foreground/same-TTY process and binds directly to that exact process's active session index or open file handles (never guessing a log from the working directory, and never leaking across two agents in the same folder). Switching conversations via `/clear`, `/new`, `/resume`, or `/fork` invalidates the old target automatically.
+- **Local read-only transcript safety:** bubble reading only opens local transcript files on disk (`O_RDONLY`) and inspects local process handles owned by your user. It never reads OAuth tokens or provider credentials, never calls model APIs, and never modifies agent binaries or configs.
+- **Instant Chat ↔ Terminal switching & live fallback:** every pane exposes a top-bar **Chat / Terminal** toggle. Switching views keeps your active session and unsent reply draft intact. If a pane has not saved a transcript yet (for example, before its first prompt or on an unsupported CLI), **Chat** smoothly shows the same pane's wrapped live terminal output with the reply composer ready, and upgrades automatically to structured bubbles once a transcript is bound.
+- **Live Working indicator, search & pagination:** displays a live **Working** indicator when the agent reports active work, supports in-conversation filtering (**Find**), toggling tool rows (**Tools**), and reverse pagination (**Load older turns**) with byte-budgeted pages for mobile links.
+
+#### Chat Bubble Support Matrix
+
+| Agent CLI | Herdr TUI (`TUI`) | Herdr.app / Core (`CORE`) | Rex (`REX`) | How local sessions bind |
+|---|:---:|:---:|:---:|---|
+| **Antigravity CLI (`agy`)** | ✅ | ✅ | ✅ | Herdr TUI integration ID; local Core/Rex bind via live `presence/<uuid>.lock` / conversation handles. Walks subagent `sender=` chains back to the parent conversation. |
+| **Oh My Pi (`omp`)** | ✅ | ✅ | ✅ | Herdr TUI session path; local Core/Rex bind directly from open `.jsonl` / `session-owners` lock (also honors bundled `omp_core_chat.mjs` bridge and trusted Rex resume rules). |
+| **Pi (`pi`)** | ✅ | ✅ | ✅ | Herdr TUI session path; local Core/Rex bind from open `~/.pi/agent/sessions/*.jsonl` handles or trusted Rex resume records. |
+| **Claude Code (`claude`)** | ✅ | ✅ | ✅ | Herdr TUI session ID; local Core/Rex bind automatically via `~/.claude/sessions/<pid>.json` (optional Omni hook also supported). SSH remote transcripts supported in Herdr TUI. |
+| **Codex (`codex`)** | ✅ | ✅\* | ✅\* | Herdr TUI session ID (works with or without daemon); local Core/Rex bind from open `rollout-*.jsonl` handles when running without the shared background daemon (`codex --disable daemon_auto_start`), or via optional hook / trusted Rex resume rules. SSH remote transcripts supported in Herdr TUI. |
+| **Kimi Code (`kimi`)** | ✅ | ✅ | ✅ | Herdr TUI `session_<uuid>` ID; local Core/Rex bind from open `~/.kimi-code/sessions` handles. |
+
+> **\*Note on Codex shared daemon:** newer Codex versions enable `daemon_auto_start` by default (`codex app-server --managed-daemon`), where one background process owns the rollout files for all terminals. Use **Herdr TUI** to get Codex bubbles alongside the daemon, or launch with `codex --disable daemon_auto_start` in Core/Rex for zero-hook per-pane binding.
+
+### Unified Multi-Runtime Inbox & Triage
+
+- **Priority buckets:** surfaces agents in **Needs You** (blocked on approval or question), **Ready · Unseen** (finished work you haven't viewed), **Working**, and **Recent** order.
+- **Runtime clarity:** every card and session header carries a `TUI`, `CORE`, or `REX` source badge so panes from different multiplexers are never confused. Filter by runtime from the **Sources** menu or by project from the **Spaces** chip strip.
+- **Quick actions:** pin important panes (`★`), mark completed runs as read, search across agents, projects, hosts, and runtimes, or swipe a row to reveal **Send Esc** (confirmation-safe — swiping only reveals the button and never interrupts accidentally).
+
+### Spaces, Tiled Pane Map & Local Launch
+
+- **Project directory & tab navigation:** browse all workspaces by project, switch tabs inside a space, or swipe the session title to jump between panes in the current tab.
+- **Interactive Pane Map:** when Herdr TUI or Rex supplies tiled pane coordinates, **Pane map** draws a clickable split-layout mini-map of the active tab; otherwise Omni falls back cleanly to a structured pane list.
+- **Start local sessions remotely:** inside any local Herdr.app/Core Space or Rex project, tap **New terminal**, **Start OMP**, or **Run a command…** (for `claude`, `codex`, `agy`, shell aliases, or custom scripts) without stealing desktop window focus.
+
+### Mobile & Tablet Ergonomics
+
+- **Phone-first session layout:** hides the global app bar inside open sessions by default (including in the wide two-column tablet layout) while keeping Settings one tap away. On phones, terminal controls sit above a wider text composer, and the editor tracks software keyboard bounds on iOS/iPadOS.
+- **Smart terminal wrapping:** in **⋯ → Terminal layout**, **Auto** wraps ordinary shells and Antigravity CLI (`agy`) panes to fit the phone width while keeping original columns for other full-screen TUIs. Switch anytime to **Phone reading** (wrap all lines) or **Original layout** (horizontal scroll). Herdr Core keeps its own one-tap layout toggle and memory. Neither mode resizes the desktop terminal.
+- **Customizable Quick Keys & Multi-line Compose:** Chat view hides terminal keys to maximize reading space; switching to Terminal reveals a customizable quick-key bar (`Esc`, `Tab`, `Ctrl+C`, arrows, `Enter`, `PgUp`/`PgDn`, `Home`/`End`), slash-command drawer, and multi-line Compose drawer.
+- **Weak-connection resilience & draft safety:** unchanged Chat and Terminal polls return compact `not_modified` confirmations instead of re-sending buffers; background tabs pause polling; cached views stay visible during brief disconnects; unsent reply drafts are stored per destination and never auto-resent.
+- **File uploads, i18n & theming:** upload attachments to supported panes, switch language between **System**, **English**, and **简体中文**, and choose **Auto**, **Light**, **Dark**, or a validated 10-color **Custom** palette.
 
 ## Supported runtimes
 
@@ -245,14 +274,15 @@ and remote commands without signup, a phone number or email.
 
 ## Conversation history
 
-The web terminal's **History** panel reads Claude, Codex, Pi and Kimi transcripts.
-Codex history is located by session UUID under `$CODEX_HOME/sessions` (default
-`~/.codex/sessions`), including dated `YYYY/MM/DD/rollout-*.jsonl` files.
-Set `HERDR_CODEX_ROOTS` to override the local session roots (comma-separated).
-For Codex panes on an SSH host, set `HERDR_REMOTE_CODEX_ROOTS` when the remote
-sessions are not under `$HOME/.codex/sessions`; the relay's local `CODEX_HOME`
-is not used on the remote host. Only Claude and Codex currently support SSH
-transcript reads. `HERDR_TRANSCRIPT=0` disables history for every agent.
+The web app's **Chat** panel reads structured local transcripts from **Claude Code**, **Codex**, **Antigravity CLI (`agy`)**, **Oh My Pi (`omp`)**, **Pi**, and **Kimi Code**:
+
+- **Claude Code:** `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), override with `HERDR_CLAUDE_ROOTS` (or `HERDR_REMOTE_CLAUDE_ROOTS` over SSH).
+- **Codex:** `$CODEX_HOME/sessions` (default `~/.codex/sessions`), including dated `YYYY/MM/DD/rollout-*.jsonl` files; override with `HERDR_CODEX_ROOTS` (or `HERDR_REMOTE_CODEX_ROOTS` over SSH).
+- **Antigravity CLI (`agy`):** `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl` (fallback `transcript.jsonl`), override with `HERDR_AGY_ROOTS`.
+- **Oh My Pi (`omp`) & Pi (`pi`):** `~/.omp/agent/sessions` and `~/.pi/agent/sessions`, override with `HERDR_OMP_ROOTS` / `HERDR_PI_ROOTS`.
+- **Kimi Code (`kimi`):** `~/.kimi-code/sessions`, override with `HERDR_KIMI_ROOTS`.
+
+Only Claude Code and Codex currently support SSH remote transcript reads (Herdr TUI). Set `HERDR_TRANSCRIPT=0` to disable transcript reading for every agent.
 
 ## Architecture
 
@@ -262,24 +292,21 @@ transcript reads. `HERDR_TRANSCRIPT=0` disables history for every agent.
                     └──────────────────────────────┘
 
 ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-│  Web App     │  │  Telegram    │  │  TUI         │
-│  (phone)     │  │  Bot         │  │  (terminal)  │
+│  Omni Web    │  │  Telegram    │  │  TUI         │
+│  (phone/iPad)│  │  Bot         │  │  (terminal)  │
 └──────┬───────┘  └──────┬───────┘  └──────┬───────┘
        │                  │                  │
        └───── WebSocket ──┴──────────────────┘
                    │
         ┌──────────┴──────────┐
-        │   relay (:8375)     │  <- Cloudflare tunnel
-        └──────────┬──────────┘
-                   │
-     ┌─────────────┼─────────────┐
-     │ local poll  │ herdr-push  │
-     │ (herdr CLI) │ (HTTP POST) │
-     └──────┬──────┘──────┬──────┘
-         ┌──┴──┐     ┌────┴────┐
-         │herdr│     │herdr    │
-         │local│     │remote   │
-         └─────┘     └─────────┘
+        │   relay (:8375)     │  <- Tunnel / reverse proxy
+        └───┬──────┬──────┬───┘
+            │      │      │
+   ┌────────┴──┐ ┌─┴────┐ └──────────────┐
+   │ Herdr TUI │ │ Core │ ┌──────────┐   │
+   │ + push    │ │ (hc) │ │   Rex    │   │  + read-only local
+   │ local/SSH │ │ App  │ │  (rex)   │   │    transcript reader
+   └───────────┘ └──────┘ └──────────┘   └─────────────────────
 ```
 
 ## Terminal TUI
