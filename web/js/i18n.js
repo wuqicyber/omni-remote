@@ -78,7 +78,7 @@ const ZH_UI = Object.freeze({
   'Loading older…': '加载较早的消息…', 'Load older turns': '加载较早的消息', 'Start of the conversation.': '对话开始',
   'Older turns were not fetched from this host.': '未从此主机获取更早的消息。', 'No loaded turn matches that.': '已加载的消息中没有匹配项。',
   '{shown} in {loaded} loaded': '匹配 {shown} 条，已加载 {loaded} 条', '{loaded} of {total}': '已加载 {loaded} / {total}',
-  'New terminal': '新建终端', 'Start OMP': '启动 OMP',
+  'New terminal': '新建终端',
   'Creating tab…': '正在新建标签页…', 'Waiting for the new pane…': '正在等待新窗格…',
   'Tab created. Open it from the project.': '标签页已创建，可从项目打开。',
   'Could not confirm creation. Check the project before trying again.': '未确认是否创建成功，重试前请先查看项目。',

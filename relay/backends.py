@@ -260,20 +260,8 @@ def _rex_chat_reason(records) -> str:
     return "rex-resume-invalid"
 
 
-def _omp_executable() -> str | None:
-    explicit = os.environ.get("OMNI_OMP_BIN")
-    candidates = (explicit,) if explicit else ("omp", "~/.local/bin/omp", "~/.bun/bin/omp")
-    for candidate in candidates:
-        path = shutil.which(os.path.expanduser(candidate))
-        if path:
-            return os.path.abspath(path)
-    return None
-
-
-def _launch_programs(cwd: str, omp: str | None) -> list[str]:
-    if not os.path.isabs(cwd):
-        return []
-    return ["shell", "omp"] if omp else ["shell"]
+def _launch_programs(cwd: str) -> list[str]:
+    return ["shell"] if os.path.isabs(cwd) else []
 
 
 def _private_chat_record(folder_path: str, id_pattern: re.Pattern, address: str,
@@ -943,7 +931,6 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     ws_map: dict[str, dict] = {}
     tab_map: dict[str, dict] = {}
     launch_spaces: dict[str, dict] = {}
-    omp = _omp_executable() if os.path.isfile(_CORE_CHAT_EXTENSION) else None
     new_pane_meta: dict[str, dict] = {}
 
     for order, t in enumerate(terminals):
@@ -1013,7 +1000,7 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             ws_entry["active_tab_id"] = tab_id
         if loc and host_label == "local":
             folder = loc["folder"]
-            programs = _launch_programs(folder, omp)
+            programs = _launch_programs(folder)
             if programs:
                 ws_entry["launch_programs"] = programs
                 launch_spaces[ws_id] = {
@@ -1293,7 +1280,6 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
 
     global_order = 0
     local_host = _rex_local_host(rex_bin) if block_tasks else ""
-    omp = _omp_executable() if os.path.isfile(_CORE_CHAT_EXTENSION) else None
     for s_idx, sess, sdata in inspected:
         sid = str(sess.get("session_id") or "").strip()
         ws_id = f"rex:{sid}"
@@ -1470,7 +1456,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                 "host": "local",
                 "remote": None,
                 "source": "rex",
-                "launch_programs": _launch_programs(launch_dirs.get(tab_id, ""), omp),
+                "launch_programs": _launch_programs(launch_dirs.get(tab_id, "")),
                 "pane_rects": _rex_tiled_rects(win),
             })
 
@@ -1486,7 +1472,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             "host": "local",
             "remote": None,
             "source": "rex",
-            "launch_programs": _launch_programs(launch_dirs.get(f"rex:{active_win}", ""), omp),
+            "launch_programs": _launch_programs(launch_dirs.get(f"rex:{active_win}", "")),
         })
 
     with _lock:
@@ -1910,14 +1896,11 @@ def rename_pane(pane_id: str, label: str) -> bool:
 
 
 def create_tab(workspace_id: str, label: str = "", *, program: str = "shell", from_tab: str = "") -> dict:
-    """Launch in a published native target and return only IDs from this creation receipt."""
+    """Launch a local shell in a published native target and return only IDs from this creation receipt."""
     meta = get_space_meta(workspace_id)
     if not meta:
         return {"reason": "target-unavailable"}
-    omp = _omp_executable() if program == "omp" else None
-    if program not in ("shell", "omp") or (program == "omp" and not omp):
-        return {"reason": "program-unavailable"}
-    if omp and not os.path.isfile(_CORE_CHAT_EXTENSION):
+    if program != "shell":
         return {"reason": "program-unavailable"}
 
     if meta["backend"] == "hc":
@@ -1927,8 +1910,6 @@ def create_tab(workspace_id: str, label: str = "", *, program: str = "shell", fr
         args = {"space": meta["raw_id"], "folder": meta["folder"], "focus": False}
         if label:
             args["name"] = label
-        if omp:
-            args["argv"] = [omp, "--extension", _CORE_CHAT_EXTENSION]
         data = _run_json([app, "do", "tab.new", json.dumps(args)], timeout=36.0)
         tab, pane = data.get("tab"), data.get("terminal")
         if data.get("space") == meta["raw_id"] and isinstance(tab, str) and tab \
@@ -1944,8 +1925,6 @@ def create_tab(workspace_id: str, label: str = "", *, program: str = "shell", fr
             "--focus=false", "--cwd", cwd, "--json"]
     if label:
         args.append(label)
-    if omp:
-        args += ["--", omp, "--extension", _CORE_CHAT_EXTENSION]
     data = _run_json(args, timeout=12.0)
     tab, blocks = data.get("window_id"), data.get("block_ids")
     pane = blocks[0] if isinstance(blocks, list) and len(blocks) == 1 else None

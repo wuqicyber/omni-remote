@@ -633,10 +633,9 @@ function tabLaunchSource(space) {
 function renderTabLaunch(space) {
   const supported = tabLaunchSource(space)?.launch_programs;
   const pending = tabLaunch?.workspace === activeWorkspace ? tabLaunch : null;
-  if (!supported?.length && !pending) return '';
+  if (!supported?.includes('shell') && !pending) return '';
   return '<div class="space-launch">'
     + (supported?.includes('shell') ? `<button type="button" onclick="launchTab('shell')"${tabLaunch ? ' disabled' : ''}>${tr('New terminal')}</button>` : '')
-    + (supported?.includes('omp') ? `<button type="button" onclick="launchTab('omp')"${tabLaunch ? ' disabled' : ''}>${tr('Start OMP')}</button>` : '')
     + (supported?.includes('shell') ? `<button type="button" onclick="openLaunchCommand()"${tabLaunch ? ' disabled' : ''}>${tr('Run a command…')}</button>` : '')
     + (pending ? `<span class="space-launch-status" role="status">${tr(pending.receipt ? 'Waiting for the new pane…' : 'Creating tab…')}</span>` : '')
     + '</div>';
@@ -663,7 +662,7 @@ function prepareLaunchCommand(event) {
 function launchTab(program, command = '') {
   const space = spaces.workspaces.find(w => spaceKey(w.host, w.workspace_id) === activeWorkspace);
   const source = tabLaunchSource(space);
-  if (!source?.launch_programs?.includes(program) || tabLaunch) return false;
+  if (program !== 'shell' || !source?.launch_programs?.includes(program) || tabLaunch) return false;
   if (ws?.readyState !== WebSocket.OPEN || relayConnection !== 'connected') {
     showOmniToast(tr('Not connected'));
     return false;

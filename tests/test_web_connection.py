@@ -327,11 +327,12 @@ class WebUndeliveredTextTests(unittest.TestCase):
 
     def test_custom_command_is_prefilled_only_in_the_exact_new_shell(self):
         space = {"workspace_id": "hc:ws:example", "label": "Example", "source": "herdr-core",
-                 "host": "local", "launch_programs": ["shell", "omp"]}
+                 "host": "local", "launch_programs": ["shell"]}
         self.page.evaluate("""space => {
           __msg(0,{type:'agents',agents:[],panes:[],spaces:{workspaces:[space],tabs:[]}});
           selectWorkspace('local|hc:ws:example');
         }""", space)
+        self.assertEqual(self.page.get_by_role("button", name="Start OMP").count(), 0)
         self.page.get_by_role("button", name="Run a command…").click()
         dialog = self.page.get_by_role("dialog")
         self.assertTrue(dialog.is_visible())

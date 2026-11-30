@@ -14,8 +14,8 @@ Captured from the current Omni web app in dark mode using synthetic data (`390 �
 
 | Unified Inbox (`TUI` · `CORE` · `REX`) | Chat Bubble Mode (Diffs & Working State) | Spaces, Pane Map & Launch |
 |:--:|:--:|:--:|
-| <img src="public/omni-mobile-inbox.png" alt="Phone Inbox showing Herdr TUI, Herdr Core, and Rex agents grouped by Needs You, Ready Unseen, Working, and Recent" width="260"> | <img src="public/omni-mobile-chat.png" alt="Phone Chat Bubble Mode showing user prompt bubble, collapsed tool group, expanded edit_file code diff, assistant markdown reply with code copy header, and live Working indicator" width="260"> | <img src="public/omni-mobile-spaces.png" alt="Phone Spaces view showing Rex project tabs, local New terminal / Start OMP / Run a command buttons, and interactive tiled pane map" width="260"> |
-| Triage **Needs You**, **Ready · Unseen**, **Working**, and **Recent** across all runtimes with source badges and space filter chips. | Switch between **Chat** and **Terminal** on any pane. Read structured bubbles, collapsible tool groups, inline `+`/`−` diffs, and live **Working** status. | Drill into projects by tab, tap panes in the live **Pane map**, and start local terminals, OMP, or custom commands without stealing desktop focus. |
+| <img src="public/omni-mobile-inbox.png" alt="Phone Inbox showing Herdr TUI, Herdr Core, and Rex agents grouped by Needs You, Ready Unseen, Working, and Recent" width="260"> | <img src="public/omni-mobile-chat.png" alt="Phone Chat Bubble Mode showing user prompt bubble, collapsed tool group, expanded edit_file code diff, assistant markdown reply with code copy header, and live Working indicator" width="260"> | <img src="public/omni-mobile-spaces.png" alt="Phone Spaces view showing Rex project tabs, local New terminal and Run a command buttons, and interactive tiled pane map" width="260"> |
+| Triage **Needs You**, **Ready · Unseen**, **Working**, and **Recent** across all runtimes with source badges and space filter chips. | Switch between **Chat** and **Terminal** on any pane. Read structured bubbles, collapsible tool groups, inline `+`/`−` diffs, and live **Working** status. | Drill into projects by tab, tap panes in the live **Pane map**, and start local terminals or custom commands without stealing desktop focus. |
 
 ### Tablet (`1024 × 740` two-column layout)
 
@@ -65,7 +65,7 @@ Omni turns terminal coding agents into a mobile-native chat interface without re
 
 - **Project directory & tab navigation:** browse all workspaces by project, switch tabs inside a space, or swipe the session title to jump between panes in the current tab.
 - **Interactive Pane Map:** when Herdr TUI or Rex supplies tiled pane coordinates, **Pane map** draws a clickable split-layout mini-map of the active tab; otherwise Omni falls back cleanly to a structured pane list.
-- **Start local sessions remotely:** inside any local Herdr.app/Core Space or Rex project, tap **New terminal**, **Start OMP**, or **Run a command…** (for `claude`, `codex`, `agy`, shell aliases, or custom scripts) without stealing desktop window focus.
+- **Start local sessions remotely:** inside any local Herdr.app/Core Space or Rex project, tap **New terminal** or **Run a command…** (for `claude`, `codex`, `omp`, `agy`, shell aliases, or custom scripts) without stealing desktop window focus.
 
 ### Mobile & Tablet Ergonomics
 
@@ -91,13 +91,11 @@ binary, or set `OMNI_ENABLE_HC=0` or `OMNI_ENABLE_REX=0` to disable an adapter.
 
 ### Start a local session
 
-Open a **Project** from **Spaces**. **New terminal** opens a shell; **Start OMP** launches OMP when
-it is installed on the relay host. **Run a command…** opens a shell with the command in the editor.
-Check it and tap **Send** to run it. This works with commands such as `claude`, `codex`, and your own
-scripts and shell aliases. Omni uses the Core Space folder or the directory of the focused local
-terminal in the selected Rex tab (the active Rex tab when none is selected). It does not guess a
-directory or switch to a different host. The relay looks for `omp` on its PATH and in
-`~/.local/bin` and `~/.bun/bin`; set `OMNI_OMP_BIN` for a different installation.
+Open a **Project** from **Spaces**. **New terminal** opens a shell; **Run a command…** opens a shell
+with the command in the editor. Check it and tap **Send** to run it. This works with commands such
+as `claude`, `codex`, `omp`, `agy`, and your own scripts and shell aliases. Omni uses the Core Space
+folder or the directory of the focused local terminal in the selected Rex tab (the active Rex tab
+when none is selected). It does not guess a directory or switch to a different host.
 
 ### Structured Chat in local Core and Rex panes
 
@@ -134,7 +132,8 @@ Codex app-server cannot reliably identify the pane; it stays in Terminal unless 
 a valid identity. On versions with `daemon_auto_start`, you can opt out for a single launch with
 `codex --disable daemon_auto_start`. Omni never changes or stops the daemon for you.
 
-**OMP:** **Start OMP** loads the bundled bridge automatically. If launching OMP yourself, use
+**OMP (optional bridge):** local Core and Rex panes bind OMP automatically from live process handles.
+If you prefer the explicit bridge extension, launch OMP with
 `omp --extension /path/to/omni-remote/relay/omp_core_chat.mjs`. Chat appears after OMP saves a
 conversation, or when Rex supplies a valid [resume record](https://www.superlogical.com/rex/docs/customize/resume-rules).
 

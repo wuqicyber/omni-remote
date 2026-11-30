@@ -271,52 +271,36 @@ class BackendsUnitTests(unittest.TestCase):
                 self.assertEqual(mod._rex_omp_binding("session:1", "block:a", fg), (None, None, True))
                 self.assertFalse(mod._rex_chat_is_current("rex", meta, token))
 
-    @unittest.skipUnless(os.name == "posix", "POSIX home and executable permissions")
-    def test_omp_from_bun_is_available_to_a_relay_without_shell_path(self):
-        mod = load_backends()
-        with tempfile.TemporaryDirectory() as home:
-            omp = Path(home) / ".bun" / "bin" / "omp"
-            omp.parent.mkdir(parents=True)
-            omp.write_text("#!/bin/sh\n")
-            omp.chmod(0o700)
-            with mock.patch.dict(os.environ, {"HOME": home, "PATH": ""}, clear=True):
-                self.assertEqual(mod._omp_executable(), str(omp))
-                os.environ["OMNI_OMP_BIN"] = str(Path(home) / "configured-but-missing")
-                self.assertIsNone(mod._omp_executable())
-
     def test_native_tab_receipts_name_the_created_terminal_without_changing_focus(self):
         mod = load_backends()
+        self.assertEqual(mod._launch_programs("/repo"), ["shell"])
+        self.assertEqual(mod._launch_programs("relative"), [])
         core = {"backend": "hc", "raw_id": "desk-1", "folder": "/repo"}
         rex = {"backend": "rex", "raw_id": "session:1", "active_tab": "rex:window:2",
                "launch_dirs": {"rex:window:1": "/repo/chosen", "rex:window:2": "/other"}}
         with mock.patch.object(mod, "get_space_meta", side_effect=[core, rex, rex, rex]), \
              mock.patch.object(mod, "find_herdr_app_bin", return_value="herdr-app"), \
              mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
-             mock.patch.object(mod, "_omp_executable", return_value="/tools/omp"), \
              mock.patch.dict(os.environ, {"OMNI_ENABLE_HC": "1", "OMNI_ENABLE_REX": "1"}), \
              mock.patch.object(mod, "_run_json", side_effect=[
                  {"space": "desk-1", "tab": "tb2", "terminal": "t42"},
                  {"window_id": "window:3", "block_ids": ["block:4"]},
-                 {"window_id": "window:4", "block_ids": ["block:5"]},
              ]) as run:
-            self.assertEqual(mod.create_tab("hc:ws:desk-1", program="omp"),
+            self.assertEqual(mod.create_tab("hc:ws:desk-1"),
                              {"tab_id": "hc:tab:tb2", "pane_id": "hc:t42"})
             self.assertEqual(mod.create_tab("rex:session:1", from_tab="rex:window:1"),
                              {"tab_id": "rex:window:3", "pane_id": "rex:block:4"})
             self.assertEqual(mod.create_tab("rex:session:1", program="omp"),
-                             {"tab_id": "rex:window:4", "pane_id": "rex:block:5"})
+                             {"reason": "program-unavailable"})
             self.assertEqual(mod.create_tab("rex:session:1", from_tab="rex:window:elsewhere"),
                              {"reason": "target-unavailable"})
         self.assertEqual(run.call_args_list[0].args[0][:3], ["herdr-app", "do", "tab.new"])
         self.assertEqual(json.loads(run.call_args_list[0].args[0][3]), {
             "space": "desk-1", "folder": "/repo", "focus": False,
-            "argv": ["/tools/omp", "--extension", mod._CORE_CHAT_EXTENSION],
         })
         self.assertEqual(run.call_args_list[1].args[0],
                          ["rex", "--autostart=false", "window", "new", "-s", "session:1",
                           "--focus=false", "--cwd", "/repo/chosen", "--json"])
-        self.assertEqual(run.call_args_list[2].args[0][-4:],
-                         ["--", "/tools/omp", "--extension", mod._CORE_CHAT_EXTENSION])
 
     @unittest.skipUnless(hasattr(os, "getuid") and shutil.which("node"), "POSIX and Node required")
     def test_omp_bridge_tracks_switches_and_core_rejects_an_old_foreground(self):

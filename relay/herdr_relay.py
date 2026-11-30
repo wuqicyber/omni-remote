@@ -4457,10 +4457,10 @@ async def handle_client(ws):
                 backend = backends.backend_of(workspace_id)
                 if (not isinstance(workspace_id, str) or not isinstance(host, str)
                         or not isinstance(from_tab, str) or (from_tab and not valid_id(from_tab))
-                        or program not in ("shell", "omp")
+                        or program != "shell"
                         or (request_id is not None and not correlated)
                         or (correlated and (not backend or host != "local"))
-                        or (not backend and (program != "shell" or from_tab))):
+                        or (not backend and from_tab)):
                     await ws.send(json.dumps({**reply, "reason": "target-unavailable"}))
                     continue
                 ok, remote, error = resolve_space("workspace", workspace_id, host)

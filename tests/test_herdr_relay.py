@@ -4103,11 +4103,11 @@ class RelaySpacesTests(unittest.TestCase):
         with loaded_relay() as relay:
             relay.workspace_remote_map[("local", "hc:ws:work")] = None
             request = {"type": "create_tab", "workspace_id": "hc:ws:work", "host": "local",
-                       "request_id": "omni-tab-1", "program": "omp"}
+                       "request_id": "omni-tab-1", "program": "shell"}
             created = {"tab_id": "hc:tab:next", "pane_id": "hc:t42"}
             with mock.patch.object(relay.backends, "create_tab", return_value=created) as launch:
                 for invalid in ({"workspace_id": "hc:ws:unseen"}, {"host": "remote"},
-                                {"program": "sh -c arbitrary"}):
+                                {"program": "omp"}, {"program": "sh -c arbitrary"}):
                     sent, _ = self._run(relay, {**request, **invalid})
                     self.assertEqual(sent[-1], {"type": "tab_created", "ok": False,
                                                 "request_id": "omni-tab-1", "reason": "target-unavailable"})
@@ -4116,7 +4116,7 @@ class RelaySpacesTests(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertEqual(sent[-1], {"type": "tab_created", "ok": True,
                                             "request_id": "omni-tab-1", **created})
-            launch.assert_called_once_with("hc:ws:work", "", program="omp", from_tab="")
+            launch.assert_called_once_with("hc:ws:work", "", program="shell", from_tab="")
 
     def test_rename_and_close_tab_reach_herdr_at_all(self):
         """Both messages were sent by the web client and handled by nobody."""
