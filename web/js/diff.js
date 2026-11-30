@@ -27,6 +27,7 @@ function diffFragment(diff) {
 function handleMessage(msg) {
   if (handleUploadMessage(msg)) return;
   if (settleReplyMessage(msg)) return;
+  if (settleTabLaunch(msg)) return;
   if (msg.type === 'sessions') {
     if (sessionState && JSON.stringify(sessionState.sources) !== JSON.stringify(msg.sources)) {
       inboxOpenKey = null;
@@ -72,7 +73,7 @@ function handleMessage(msg) {
   }
   if (msg.type === 'agents') {
     const reconnectingPane = relayConnection === 'syncing' ? activePane : null;
-    const oldChatTarget = activePane && paneById(activePane)?.chat_target;
+    const previous = activePane ? paneById(activePane) : null;
     switchingSession = false;
     if (msg.spaces) spaces = msg.spaces;
     if (Array.isArray(msg.panes)) shellPanes = msg.panes;
@@ -106,19 +107,33 @@ function handleMessage(msg) {
       };
     });
     const pane = activePane && paneById(activePane);
-    const chatTarget = pane?.chat_target;
-    if ((oldChatTarget || chatTarget) && chatTarget !== oldChatTarget) {
-      if (oldChatTarget) {
+    let openBoundChat = false;
+    if (previous?.chat_target && pane?.chat_target !== previous.chat_target) {
+      if (followNativeChatTarget(pane)) {
+        openBoundChat = !!pane.chat_target && isConversationView();
+      } else {
         showTerminalMode();
         showSendError(tr('The destination changed. Reopen the pane before sending.'));
       }
-      const available = pane?.has_session === true;
-      document.getElementById('sessionModes').hidden = !available;
-      document.getElementById('historyBtn').style.display = available ? '' : 'none';
+    } else if (pane?.agent !== previous?.agent || (!previous?.chat_target && pane?.chat_target)) {
+      openBoundChat = !!adoptNativeReplyTarget(previous, pane) && !!pane?.chat_target
+        && !terminalViewPinned && (isLiveConversation() || preferChatView);
+    }
+    if (activePane && (pane || previous?.chat_target)) {
+      if (pane?.agent !== previous?.agent) {
+        renderTerminalTitle(pane, activePane);
+        if (pane) refreshForLayoutChange(pane);
+      }
+      renderSessionModes(pane);
     }
     if (relayConnection === 'syncing') setStatus('connected');
+    if (openBoundChat) {
+      resetHistoryDisclosures();
+      openHistory(true);
+    }
     render();
     openPendingPane();
+    openLaunchedPane();
     if (reconnectingPane && activePane === reconnectingPane && pane) mirrorTick();
   }
   else if (msg.type === 'agent_update') {
@@ -133,6 +148,7 @@ function handleMessage(msg) {
       if (timeline.length > 100) timeline.pop();
     }
     prevStatuses[update.pane_id] = update.status;
+    if (update.pane_id === activePane) refreshForLayoutChange(paneById(activePane));
     render();
   }
   else if (msg.type === 'blocked') {

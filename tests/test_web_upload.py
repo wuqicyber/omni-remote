@@ -559,6 +559,14 @@ class _RowMeasure(_UploadPage):
     def test_no_button_in_the_row_is_clipped(self):
         self.assertEqual(self.clipped(), [])
 
+    def test_typing_keeps_half_the_phone_even_with_uploads_enabled(self):
+        width = self.page.locator("#termInput").bounding_box()["width"]
+        self.assertGreater(width, self.viewport["width"] / 2)
+        dock_top = self.page.locator(".term-input").bounding_box()["y"]
+        for button in (".term-cmd", "#quickDockBtn", "#keysDockBtn"):
+            box = self.page.locator(button).bounding_box()
+            self.assertLessEqual(box["y"] + box["height"], dock_top)
+
     def test_no_button_in_the_row_sets_its_own_padding(self):
         offenders = self.page.evaluate(
             """() => [...document.querySelectorAll('.term-input > *')]

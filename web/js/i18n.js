@@ -59,7 +59,9 @@ const ZH_UI = Object.freeze({
   'This tab has no panes.': '此标签页没有窗格。', 'This space has no panes.': '此项目没有窗格。', '(empty tab)': '（空标签页）',
   'Pane map': '窗格地图', 'Hide pane map': '收起窗格地图', 'Loading pane layout…': '正在加载窗格布局…', 'Layout unavailable. Use the pane list.': '布局不可用，请使用窗格列表。',
   'Back to agent list': '返回 Agent 列表', 'Session view': '会话视图', 'Terminal': '终端', 'Chat': '对话', 'Terminal options': '终端选项',
-  'Find in output': '在输出中查找', 'Refresh pane': '刷新窗格', 'Wrap long lines': '长行自动换行', 'Smaller terminal text': '缩小终端字体', 'Larger terminal text': '放大终端字体',
+  'Find in output': '在输出中查找', 'Refresh pane': '刷新窗格', 'Smaller terminal text': '缩小终端字体', 'Larger terminal text': '放大终端字体',
+  'Terminal layout': '终端布局', 'Auto': '自动', 'Original layout': '原始布局', 'Phone reading': '手机阅读',
+  'Lines wrap to fit the screen.': '长行折到屏幕宽度。', 'Swipe sideways to see all columns.': '横滑查看所有列。',
   'Panes in this space, by tab': '当前项目的窗格，按标签页分组', 'Filter loaded turns...': '搜索已加载的消息…', 'Find': '查找', 'Filter loaded turns': '搜索已加载的消息',
   'Tools': '工具', 'Show tool calls': '显示工具记录', 'Find in output...': '在输出中查找…', 'Previous': '上一个', 'Next': '下一个', 'Close': '关闭',
   'Loading…': '加载中…', 'Scroll to bottom': '回到最新', 'Compose prompt': '编辑消息', 'Clear': '清空', 'Close composer': '关闭编辑器',
@@ -71,11 +73,24 @@ const ZH_UI = Object.freeze({
   'Not connected. Your text is still here.': '未连接，输入内容已保留。', 'Answer the current prompt first.': '请先处理当前问题。',
   'prompt changed; refresh and try again': '问题已变化，请刷新后重试。', 'unknown pane_id': '找不到该窗格。', 'text empty or too long': '消息为空或太长。',
   'response empty or too long': '回复为空或太长。', 'free-text response requires a detected question': '未识别到可接收文字的问题，请查看终端。',
-  'Not connected. Chat is unavailable.': '未连接，无法打开对话。', 'Chat unavailable. Showing Terminal.': '对话记录不可用，已打开终端。',
+  'Not connected. History is unavailable.': '未连接，无法读取聊天记录。', 'History unavailable. Showing live output.': '聊天记录不可用，正在显示实时输出。',
   'Conversation history is unavailable.': '对话记录不可用。', 'This conversation has no turns yet.': '这段对话还没有消息。',
   'Loading older…': '加载较早的消息…', 'Load older turns': '加载较早的消息', 'Start of the conversation.': '对话开始',
   'Older turns were not fetched from this host.': '未从此主机获取更早的消息。', 'No loaded turn matches that.': '已加载的消息中没有匹配项。',
   '{shown} in {loaded} loaded': '匹配 {shown} 条，已加载 {loaded} 条', '{loaded} of {total}': '已加载 {loaded} / {total}',
+  'New terminal': '新建终端', 'Start OMP': '启动 OMP',
+  'Creating tab…': '正在新建标签页…', 'Waiting for the new pane…': '正在等待新窗格…',
+  'Tab created. Open it from the project.': '标签页已创建，可从项目打开。',
+  'Could not confirm creation. Check the project before trying again.': '未确认是否创建成功，重试前请先查看项目。',
+  'The target project or tab is unavailable.': '目标项目或标签页不可用。',
+  'Run a command…': '运行自定义命令…', 'Shell command': 'Shell 命令', 'Open terminal': '打开终端',
+  'Omni opens a new shell. Check the command there and tap Send to run it.': 'Omni 会打开新的 Shell。请在终端核对命令，点发送后才执行。',
+  'Command ready. Check it and tap Send to run.': '命令已填好，核对后点发送执行。',
+  'The new pane is not a shell. Your command was not sent.': '新窗格不是 Shell，命令未发送。',
+  'This program is not available on the relay host.': '中继所在主机找不到此程序。',
+  'Live output from the original terminal': '原终端 · 实时输出', 'Chat history': '聊天记录',
+  'Live terminal screen': '实时终端屏幕', 'Terminal output': '终端输出',
+  'The destination changed. The upload stopped.': '目标会话已变化，已停止上传。',
   '{count} tool actions': '{count} 次工具操作', 'Copy': '复制', 'Copy code': '复制代码', 'Copied ✓': '已复制 ✓', 'Copied to clipboard': '已复制到剪贴板',
   'Code': '代码', 'you': '你', 'agent': 'Agent', 'note': '备注', 'tool': '工具', 'now': '刚刚', '{count}m': '{count} 分钟', '{count}h': '{count} 小时', '{count}d': '{count} 天',
   'No activity yet. Status changes appear here.': '暂无动态。状态变化会显示在这里。',
@@ -139,7 +154,9 @@ function refreshAppLanguage() {
   renderQuickKeys();
   renderRelayStatus();
   renderReplyStatus();
-  setChatChrome(document.getElementById('terminalView').classList.contains('chat-view'));
+  if (activePane) renderSessionModes(paneById(activePane));
+  applyTerminalLayout();
+  renderConversationChrome();
   if (document.getElementById('termHistory').style.display !== 'none' && !history_.loading) renderHistory();
   updatePushUI();
 }

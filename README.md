@@ -13,18 +13,22 @@ It runs in the browser and can open from the home screen on iPhone, iPad, and An
 - **Projects and panes:** open a project's tabs and panes, or switch within the current tab by
   swiping the session title. **Tab panes** opens a map where the runtime supplies geometry and a
   list otherwise. A left-edge swipe goes back.
-- **Chat and Terminal:** default to Chat only when the relay can identify the pane's transcript.
-  Use Terminal for raw output and native prompts. The web app supports configurable keys,
-  multi-line replies, and approvals where the current prompt supports them.
-  Chat shows **Working** when the live agent reports it; a send receipt only confirms a write
-  to the terminal.
+- **Chat and Terminal:** switch between them in any open pane. Chat shows recorded messages and
+  tool cards when available; otherwise it shows the same live terminal output with long lines
+  wrapped and the reply box ready. Neither showing live output nor replying needs an agent hook.
+  Switch to Terminal for its saved layout and configurable keys. Structured Chat shows **Working**
+  when the live agent reports it; a send receipt only confirms a write to the terminal.
 - **Weak connections:** unchanged Chat and Terminal updates send short confirmations instead of
   repeating the content. Background tabs stop requesting these reads. The last visible content
   stays on screen during a disconnect; the cache notice clears when that view syncs.
   Reply drafts are kept by destination, and Omni never automatically resends a reply.
 - **Phone and tablet layout:** hide the app bar by default inside sessions, including in the wide
-  two-column layout. The session header keeps a **Settings** button. The editor uses the visible
-  viewport to stay above a docked software keyboard when the browser reports its bounds.
+  two-column layout, with Settings still in the session header. On phones, terminal controls
+  sit above a wider text field. In **⋯ → Terminal layout**, **Auto** wraps ordinary shells and
+  Antigravity CLI panes, keeping the original columns for other agents. Choose
+  **Original layout** to scroll sideways or **Phone reading** to wrap long lines. Core has a one-tap switch and remembers its
+  layout separately from the other runtimes. Neither mode resizes the desktop pane.
+  The editor stays above a docked software keyboard when the browser reports its bounds.
 - **Language and appearance:** choose System, English, or 简体中文. Themes can follow the device or
   use a custom palette. Messages, project names, and terminal output stay in their original form.
 
@@ -49,12 +53,65 @@ never mistaken for a Herdr.app terminal.
 
 | Runtime | What the relay can see and do |
 |---|---|
-| **Herdr TUI (`TUI`)** | Local and configured SSH workspaces, tabs, panes, agent events, terminal access, supported transcripts, and file uploads. [`herdr-push`](https://github.com/dcolinmorgan/herdr-push) is optional. |
-| **Herdr.app / herdr-core (`CORE`)** | Live `hc` terminals and reported agent state. When Herdr.app is running, the relay also reads its Spaces, tabs, and focus. Views without verified layout or transcript data fall back to a pane list or Terminal. |
-| **Rex (`REX`)** | Sessions, windows, and terminal blocks on the running local Rex server, including tiled pane maps, terminal input, and tab management. Chat requires an explicit, verified session binding. The relay does not start Rex for you. |
+| **Herdr TUI (`TUI`)** | Local and configured SSH workspaces, tabs, panes, agent events, terminal access, supported transcripts (Claude Code, Codex, Pi, OMP, Kimi Code, and Antigravity CLI), and file uploads. [`herdr-push`](https://github.com/dcolinmorgan/herdr-push) is optional. |
+| **Herdr.app / herdr-core (`CORE`)** | Live `hc` terminals and agent state. With Herdr.app open, Omni can read its Spaces and tabs and create a terminal in a local Space without stealing desktop focus. Local agent screens use a read-only color snapshot when available. Structured Chat automatically follows local Claude Code, Codex, OMP, Pi, Kimi Code, and Antigravity CLI panes without requiring hooks. |
+| **Rex (`REX`)** | Sessions, tabs, terminal blocks and tiled pane maps. Structured Chat automatically binds local Claude Code, Codex, OMP, Pi, Kimi Code, and Antigravity CLI panes from live process state without requiring hooks, and also honors live hooks, trusted Rex resume records, or the bundled OMP bridge. Omni does not start Rex or change its restore settings. |
 
 The relay discovers `hc` and `rex` automatically. Use `OMNI_HC_BIN` or `OMNI_REX_BIN` to select a
 binary, or set `OMNI_ENABLE_HC=0` or `OMNI_ENABLE_REX=0` to disable an adapter.
+
+### Start a local session
+
+Open a **Project** from **Spaces**. **New terminal** opens a shell; **Start OMP** launches OMP when
+it is installed on the relay host. **Run a command…** opens a shell with the command in the editor.
+Check it and tap **Send** to run it. This works with commands such as `claude`, `codex`, and your own
+scripts and shell aliases. Omni uses the Core Space folder or the directory of the focused local
+terminal in the selected Rex tab (the active Rex tab when none is selected). It does not guess a
+directory or switch to a different host. The relay looks for `omp` on its PATH and in
+`~/.local/bin` and `~/.bun/bin`; set `OMNI_OMP_BIN` for a different installation.
+
+### Structured Chat in local Core and Rex panes
+
+Use Terminal, live Chat, or structured Chat bubbles without installing any plugin or hook. For
+local macOS/Linux panes, Omni verifies the live foreground process and inspects only that exact
+process's active session index or open transcript/lock handles (Claude Code's
+`~/.claude/sessions/<pid>.json`, Antigravity CLI's presence lock/conversation handles, and open
+local session files for OMP, Pi, Codex, and Kimi Code). It never guesses a log from the working
+directory, and re-verifies the live process before reading or sending.
+
+Optional explicit hooks and bridges remain supported and take precedence when present:
+
+**Claude Code and Codex (optional hooks):** On macOS or Linux, generate the settings for the hook
+bundled in this checkout (useful if you run Codex with its shared background app-server daemon).
+These commands only print JSON:
+
+```sh
+python3 relay/agent_chat.py claude --print-config
+python3 relay/agent_chat.py codex --print-config
+```
+
+Merge the desired `hooks` entries into your existing settings. Append to event arrays rather than
+replacing other hooks. For [Claude Code](https://code.claude.com/docs/en/hooks), use
+`~/.claude/settings.json` (or `.claude/settings.local.json` for one project). For
+[Codex](https://developers.openai.com/codex/hooks), use `~/.codex/hooks.json` (or `.codex/hooks.json`
+in a trusted project). Use the respective config directory if you changed it. Review and trust the
+Omni entries in Codex with `/hooks`. Open or resume an Agent in the same terminal as usual;
+shell aliases and scripts do not need to call Omni. If the Agent has not loaded the new settings yet,
+restart that Agent after finishing your turn.
+
+The hook records only local session identity and optional transcript location, never the prompt or
+the message contents. Omni checks the current process before reading or sending. A detached or shared
+Codex app-server cannot reliably identify the pane; it stays in Terminal unless Rex already supplies
+a valid identity. On versions with `daemon_auto_start`, you can opt out for a single launch with
+`codex --disable daemon_auto_start`. Omni never changes or stops the daemon for you.
+
+**OMP:** **Start OMP** loads the bundled bridge automatically. If launching OMP yourself, use
+`omp --extension /path/to/omni-remote/relay/omp_core_chat.mjs`. Chat appears after OMP saves a
+conversation, or when Rex supplies a valid [resume record](https://www.superlogical.com/rex/docs/customize/resume-rules).
+
+Chat follows the conversation in the open pane without opening a second Agent. When the conversation
+changes, Omni doesn't move an unsent draft to the new destination. Without a verifiable ID (including
+other scripts and unconfigured remote hosts), Chat uses the live terminal output, not a guessed log.
 
 ## Run the relay
 

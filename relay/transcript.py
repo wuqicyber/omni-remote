@@ -74,7 +74,8 @@ def _roots_env(name, default):
 
 
 ENABLED = os.environ.get("HERDR_TRANSCRIPT", "1").strip().lower() not in {"0", "false", "no", "off"}
-LOCAL_ROOTS = _roots_env("HERDR_CLAUDE_ROOTS", [os.path.expanduser("~/.claude/projects")])
+LOCAL_ROOTS = _roots_env("HERDR_CLAUDE_ROOTS", [os.path.join(
+    os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"), "projects")])
 CODEX_ROOTS = _roots_env("HERDR_CODEX_ROOTS", [os.path.join(
     os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex"), "sessions")])
 # pi writes one JSONL per session under here; its session ref hands over the absolute path
@@ -85,6 +86,8 @@ OMP_ROOTS = _roots_env("HERDR_OMP_ROOTS", [os.path.expanduser("~/.omp/agent/sess
 # kimi-code writes one directory per session (`<root>/<workspace>/session_<uuid>/agents/main/`);
 # its session ref hands over the `session_<uuid>` leaf (kind "id"), which locate globs for.
 KIMI_ROOTS = _roots_env("HERDR_KIMI_ROOTS", [os.path.expanduser("~/.kimi-code/sessions")])
+# Antigravity CLI writes append-only JSONL logs under `<root>/<uuid>/.system_generated/logs/`.
+AGY_ROOTS = _roots_env("HERDR_AGY_ROOTS", [os.path.expanduser("~/.gemini/antigravity-cli/brain")])
 # Remote roots stay unexpanded: they are shell words for the remote host, whose $HOME is not ours.
 REMOTE_ROOTS = _roots_env("HERDR_REMOTE_CLAUDE_ROOTS", ["$HOME/.claude/projects"])
 REMOTE_CODEX_ROOTS = _roots_env("HERDR_REMOTE_CODEX_ROOTS", ["$HOME/.codex/sessions"])
@@ -173,6 +176,22 @@ def _tool_diff(name, args):
         # A whole new file (or a whole replaced one -- the input does not say which, and claiming
         # either would be a guess). Every line is an addition.
         lines = ["+" + line for line in args["content"].splitlines()]
+    elif name == "edit_file" and isinstance(args.get("Target"), str):
+        lines = _diff_lines(args["Target"], args.get("Replacement") or "")
+    elif name == "replace_file_content" and isinstance(args.get("TargetContent"), str):
+        lines = _diff_lines(args["TargetContent"], args.get("ReplacementContent") or "")
+    elif name == "multi_replace_file_content" and isinstance(args.get("ReplacementChunks"), list):
+        lines = []
+        for chunk in args["ReplacementChunks"]:
+            if not isinstance(chunk, dict) or not isinstance(chunk.get("TargetContent"), str):
+                continue
+            if lines:
+                lines.append(DIFF_GAP)
+            lines.extend(_diff_lines(chunk["TargetContent"], chunk.get("ReplacementContent") or ""))
+    elif name == "write_file" and isinstance(args.get("Content"), str):
+        lines = ["+" + line for line in args["Content"].splitlines()]
+    elif name == "write_to_file" and isinstance(args.get("CodeContent"), str):
+        lines = ["+" + line for line in args["CodeContent"].splitlines()]
     else:
         return None
     if not lines:
@@ -798,6 +817,218 @@ def locate_kimi(session_value, roots=None):
     return None
 
 
+# ---------------------------------------------------------------------------- antigravity (agy) parser
+#
+# Antigravity CLI writes append-only step JSONL under
+# `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`
+# (with a truncated sibling `transcript.jsonl`). Tool calls carry no call_id; results arrive as
+# the immediately following `MODEL`/`GENERIC` rows in positional order. Subagents write their own
+# folder starting with a `SYSTEM_MESSAGE` naming `sender=<parent-uuid>`, so `locate_agy` walks
+# back to the top-level conversation when a hook temporarily reports a subagent id.
+
+AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+AGY_USER_META_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.S,
+)
+AGY_SENDER_RE = re.compile(
+    r"\bsender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b"
+)
+AGY_TARGET_KEYS = (
+    "CommandLine", "Path", "TargetFile", "AbsolutePath", "DirectoryPath",
+    "Query", "Url", "Prompt", "toolSummary", "Description", "Pattern",
+    *TOOL_TARGET_KEYS,
+)
+
+
+def _agy_decode_compact_args(args):
+    """Compact `transcript.jsonl` JSON-encodes every arg value as a string; unwrap those safely."""
+    if not isinstance(args, dict) or not args:
+        return {}
+    if not all(isinstance(v, str) for v in args.values()):
+        return args
+    if not any(len(v) >= 2 and v[0] == '"' and v[-1] == '"' for v in args.values()):
+        return args
+    decoded = {}
+    for key, value in args.items():
+        try:
+            decoded[key] = json.loads(value)
+        except ValueError:
+            decoded[key] = value
+    return decoded
+
+
+def _agy_tool_target(name, args):
+    if not isinstance(args, dict):
+        return ""
+    if name == "ask_question" and isinstance(args.get("questions"), list):
+        for item in args["questions"]:
+            if isinstance(item, dict) and isinstance(item.get("question"), str) and item["question"].strip():
+                return " ".join(item["question"].split())
+    for key in AGY_TARGET_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return _tool_target(args)
+
+
+def _agy_user_text(content):
+    if not isinstance(content, str):
+        return ""
+    match = AGY_USER_REQUEST_RE.search(content)
+    if match:
+        return match.group(1).strip()
+    return AGY_USER_META_RE.sub("", content).strip()
+
+
+def _agy_generic_head(content):
+    if not isinstance(content, str):
+        return ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(("Created At:", "Completed At:")):
+            continue
+        return stripped
+    return ""
+
+
+def parse_agy(lines):
+    """(turns, title) from Antigravity CLI's transcript_full.jsonl (or transcript.jsonl)."""
+    turns = []
+    pending_tools = []
+    seen_steps = set()
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue  # torn tail line while appending
+        if not isinstance(row, dict):
+            continue
+        step = row.get("step_index")
+        if type(step) is int:
+            if step in seen_steps:
+                continue
+            seen_steps.add(step)
+            row_id = f"step-{step}"
+        else:
+            row_id = hashlib.sha256(raw.encode()).hexdigest()[:16]
+        turn_row = {"uuid": row_id, "timestamp": row.get("created_at") or ""}
+        row_type = row.get("type")
+        source = row.get("source")
+        if row_type == "USER_INPUT":
+            pending_tools.clear()
+            text = _agy_user_text(row.get("content"))
+            if text:
+                turns.append(_turn(turn_row, "user", text, 0))
+        elif row_type == "PLANNER_RESPONSE":
+            pending_tools.clear()
+            content = row.get("content")
+            if isinstance(content, str) and content.strip():
+                turns.append(_turn(turn_row, "assistant", content, 0))
+            for index, call in enumerate(row.get("tool_calls") or [], start=1):
+                if not isinstance(call, dict):
+                    continue
+                name = call.get("name")
+                name = name if isinstance(name, str) and name else "tool"
+                args = _agy_decode_compact_args(call.get("args"))
+                detail = _agy_tool_target(name, args)
+                summary = f"{name}({detail})" if detail else name
+                turn = _turn(turn_row, "tool", summary, index, limit=TOOL_TEXT_LIMIT)
+                turn["tool"] = name
+                if detail:
+                    turn["target"] = detail[:TOOL_TEXT_LIMIT]
+                diff = _tool_diff(name, args)
+                if diff:
+                    turn["diff"], turn["added"], turn["removed"], clipped = diff
+                    if clipped:
+                        turn["diff_clipped"] = True
+                turns.append(turn)
+                pending_tools.append(turn)
+        elif row_type == "GENERIC" and source == "MODEL":
+            if not pending_tools:
+                continue
+            turn = pending_tools.pop(0)
+            err_field = row.get("error") if isinstance(row.get("error"), str) else ""
+            is_error = row.get("status") == "ERROR" or bool(err_field)
+            head = _agy_generic_head(row.get("content"))
+            if is_error:
+                reason = _first_line(err_field) or head or "error"
+                turn["error"] = True
+                turn["result"] = reason[:TOOL_TEXT_LIMIT]
+                turn["text"], turn["truncated"] = clip(f"{turn['text']} ! {reason}", TOOL_TEXT_LIMIT)
+            elif head:
+                turn["text"], turn["truncated"] = clip(f"{turn['text']} \u2192 {head}", TOOL_TEXT_LIMIT)
+        elif row_type == "ERROR_MESSAGE":
+            err = row.get("error") or row.get("content") or ""
+            if isinstance(err, str) and err.strip():
+                turns.append(_turn(turn_row, "note", err, 0))
+        elif row_type == "CHECKPOINT":
+            turns.append(_turn(turn_row, "note", "Compacted conversation", 0))
+    return turns, ""
+
+
+def _agy_transcript_file(session_value, roots):
+    cid = session_value.lower()
+    for root in roots:
+        root_real = os.path.realpath(os.path.expanduser(root))
+        for filename in ("transcript_full.jsonl", "transcript.jsonl"):
+            candidate = os.path.join(root_real, cid, ".system_generated", "logs", filename)
+            real = os.path.realpath(candidate)
+            if os.path.commonpath([root_real, real]) == root_real and os.path.isfile(real):
+                return real
+    return None
+
+
+def _agy_subagent_parent(path):
+    """Return parent conversation UUID if `path` starts as a subagent transcript, else None."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(32 * 1024)
+    except OSError:
+        return None
+    parent = None
+    for raw in head.decode("utf-8", "replace").splitlines()[:4]:
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "USER_INPUT":
+            return None
+        if row.get("type") == "SYSTEM_MESSAGE" and parent is None:
+            match = AGY_SENDER_RE.search(row.get("content") or "")
+            if match:
+                parent = match.group(1).lower()
+    return parent
+
+
+def locate_agy(session_value, roots=None):
+    """Locate an Antigravity CLI transcript, walking subagent sender chains to the parent."""
+    active_roots = roots if roots is not None else AGY_ROOTS
+    current = session_value.lower()
+    visited = set()
+    resolved = None
+    for _ in range(8):
+        if current in visited:
+            break
+        visited.add(current)
+        path = _agy_transcript_file(current, active_roots)
+        if not path:
+            break
+        resolved = path
+        parent = _agy_subagent_parent(path)
+        if not parent:
+            break
+        current = parent
+    return resolved
+
+
 # ---------------------------------------------------------------------------- locating
 
 
@@ -814,6 +1045,27 @@ def locate_claude(session_value, roots=None):
         if matches:
             return matches[0]
     return None
+
+def _locate_reported_transcript(session, path, agent):
+    """A live hook's path is explicit, not permission to read outside agent state."""
+    if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
+        return None
+    real = os.path.realpath(path)
+    name = os.path.basename(real)
+    if agent == "claude":
+        if name != f"{session}.jsonl":
+            return None
+        roots = LOCAL_ROOTS
+    else:
+        if not name.startswith("rollout-") or not name.endswith(f"-{session}.jsonl"):
+            return None
+        roots = CODEX_ROOTS
+    for root in roots:
+        root = os.path.realpath(os.path.expanduser(root))
+        if os.path.commonpath([root, real]) == root and os.path.isfile(real):
+            return real
+    return None
+
 
 
 # A remote root has to reach the far shell unquoted -- `$HOME/.claude/projects` is the default and
@@ -981,7 +1233,7 @@ def _unavailable(reason, agent=""):
 # claude, codex and kimi use "id" (a value we glob for), pi uses "path" (an absolute file it hands over).
 HARNESSES = {"claude": (locate_claude, parse_claude), "codex": (locate_codex, parse_codex),
              "pi": (locate_pi, parse_pi), "omp": (locate_omp, parse_pi),
-             "kimi": (locate_kimi, parse_kimi)}
+             "kimi": (locate_kimi, parse_kimi), "agy": (locate_agy, parse_agy)}
 PATH_HARNESSES = {"pi", "omp"}
 # The shape an "id" value must take, per harness. Anything absent defaults to a bare uuid, so an
 # unlisted harness keeps the tightest rule until somebody writes its reader.
@@ -1027,6 +1279,9 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
             log.info("transcript: no reader for harness %r", harness)
         return _unavailable("unsupported", harness)
     locate, parse = entry
+    if not remote and harness in {"claude", "codex"} and "transcript_path" in session:
+        reported_path = session["transcript_path"]
+        locate = lambda sid: _locate_reported_transcript(sid, reported_path, harness)
     # Remote lookup needs a harness-specific path, not another harness's glob (or a raw path ref).
     if remote and harness not in {"claude", "codex"}:
         return _unavailable("unsupported", harness)

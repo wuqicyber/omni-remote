@@ -296,7 +296,7 @@ class WebCustomThemeTests(unittest.TestCase):
           activePane = 'fixture:p1';
           ws = {readyState: 1, send: () => {}};
           setSessionViewVisible(true);
-          toggleHistory();
+          openHistory();
           receiveHistory({title: 'Theme fixture', total: 3, messages: [
             {uuid: 'u', role: 'user', text: 'Does this work?'},
             {uuid: 'a', role: 'assistant', text: 'Yes, **it does**. See [docs](https://example.test).'},

@@ -4,6 +4,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -216,6 +220,185 @@ class BackendsUnitTests(unittest.TestCase):
                 self.assertEqual(mod._rex_chat_binding("omp", "s1", "b1", [process],
                                                       [{**record, **changed}]), (None, None))
 
+    def test_rex_untrusted_record_never_supplies_a_target_or_private_data(self):
+        mod = load_backends()
+        record = {"owner": {"pid": 42}, "program": "omp",
+                  "command": ["omp", "--resume", "/private/example.jsonl"],
+                  "chosen": True, "trusted": False, "untrusted_reason": "no_rule"}
+        self.assertEqual(mod._rex_chat_binding("omp", "s1", "b1", [{"name": "omp", "pid": 42}], [record]),
+                         (None, None))
+        self.assertEqual(mod._rex_chat_reason([record]), "rex-no-rule")
+
+    def test_rex_trusted_claude_with_a_model_flag_still_binds_the_same_session(self):
+        mod = load_backends()
+        ref = "4394937c-b07a-4bd5-b6d0-034e7091ff1f"
+        owner = {"pid": 42, "name": "2.1.332", "invoked_path": "/bin/claude"}
+        record = {"owner": {"pid": 42}, "program": "claude", "chosen": True, "trusted": True}
+        prefix = ["claude", "--resume", ref]
+        record["command"] = prefix + ["--model", "opus", "--permission-mode=default"]
+        self.assertEqual(mod._rex_chat_binding("claude", "s1", "b1", [owner], [record])[0],
+                         {"agent": "claude", "kind": "id", "value": ref})
+        for suffix in (["--fork-session"], ["--resume", ref], ["--model", "--continue"]):
+            with self.subTest(suffix=suffix):
+                record["command"] = prefix + suffix
+                self.assertEqual(mod._rex_chat_binding("claude", "s1", "b1", [owner], [record]), (None, None))
+
+    def test_rex_bridge_rejects_remote_or_changed_owners_and_keeps_pending_identity(self):
+        mod = load_backends()
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root) / "session.jsonl"
+            file.touch()
+            record = {"pid": 42, "nonce": "4394937c-b07a-4bd5-b6d0-034e7091ff1f", "path": str(file)}
+            fg = {"pid": 42, "invoked_path": "/fixture/omp", "name": "bun"}
+            block = {"block_id": "block:a", "host_id": "host:local"}
+            view = {"windows": [{"layers": [{"blocks": [block]}]}]}
+            meta = {"chat_binding": "omp-bridge", "session_id": "session:1", "raw_id": "block:a",
+                    "host_id": "host:local"}
+            with mock.patch.object(mod, "_private_chat_record", return_value=record), \
+                 mock.patch.object(mod, "_run_json", return_value=view), \
+                 mock.patch.object(mod, "_rex_block_call", return_value={"foreground": fg}):
+                ref, token, opted_in = mod._rex_omp_binding("session:1", "block:a", fg)
+                self.assertTrue(opted_in)
+                self.assertEqual(ref, {"agent": "omp", "kind": "path", "value": str(file)})
+                self.assertTrue(mod._rex_chat_is_current("rex", meta, token))
+                block["host_id"] = "host:remote"
+                self.assertFalse(mod._rex_chat_is_current("rex", meta, token))
+                block["host_id"] = "host:local"
+                fg["pid"] = 43
+                self.assertFalse(mod._rex_chat_is_current("rex", meta, token))
+                fg["pid"] = 42
+                record["path"] = None  # `/new` must not reveal the previous saved session.
+                self.assertEqual(mod._rex_omp_binding("session:1", "block:a", fg), (None, None, True))
+                self.assertFalse(mod._rex_chat_is_current("rex", meta, token))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX home and executable permissions")
+    def test_omp_from_bun_is_available_to_a_relay_without_shell_path(self):
+        mod = load_backends()
+        with tempfile.TemporaryDirectory() as home:
+            omp = Path(home) / ".bun" / "bin" / "omp"
+            omp.parent.mkdir(parents=True)
+            omp.write_text("#!/bin/sh\n")
+            omp.chmod(0o700)
+            with mock.patch.dict(os.environ, {"HOME": home, "PATH": ""}, clear=True):
+                self.assertEqual(mod._omp_executable(), str(omp))
+                os.environ["OMNI_OMP_BIN"] = str(Path(home) / "configured-but-missing")
+                self.assertIsNone(mod._omp_executable())
+
+    def test_native_tab_receipts_name_the_created_terminal_without_changing_focus(self):
+        mod = load_backends()
+        core = {"backend": "hc", "raw_id": "desk-1", "folder": "/repo"}
+        rex = {"backend": "rex", "raw_id": "session:1", "active_tab": "rex:window:2",
+               "launch_dirs": {"rex:window:1": "/repo/chosen", "rex:window:2": "/other"}}
+        with mock.patch.object(mod, "get_space_meta", side_effect=[core, rex, rex, rex]), \
+             mock.patch.object(mod, "find_herdr_app_bin", return_value="herdr-app"), \
+             mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+             mock.patch.object(mod, "_omp_executable", return_value="/tools/omp"), \
+             mock.patch.dict(os.environ, {"OMNI_ENABLE_HC": "1", "OMNI_ENABLE_REX": "1"}), \
+             mock.patch.object(mod, "_run_json", side_effect=[
+                 {"space": "desk-1", "tab": "tb2", "terminal": "t42"},
+                 {"window_id": "window:3", "block_ids": ["block:4"]},
+                 {"window_id": "window:4", "block_ids": ["block:5"]},
+             ]) as run:
+            self.assertEqual(mod.create_tab("hc:ws:desk-1", program="omp"),
+                             {"tab_id": "hc:tab:tb2", "pane_id": "hc:t42"})
+            self.assertEqual(mod.create_tab("rex:session:1", from_tab="rex:window:1"),
+                             {"tab_id": "rex:window:3", "pane_id": "rex:block:4"})
+            self.assertEqual(mod.create_tab("rex:session:1", program="omp"),
+                             {"tab_id": "rex:window:4", "pane_id": "rex:block:5"})
+            self.assertEqual(mod.create_tab("rex:session:1", from_tab="rex:window:elsewhere"),
+                             {"reason": "target-unavailable"})
+        self.assertEqual(run.call_args_list[0].args[0][:3], ["herdr-app", "do", "tab.new"])
+        self.assertEqual(json.loads(run.call_args_list[0].args[0][3]), {
+            "space": "desk-1", "folder": "/repo", "focus": False,
+            "argv": ["/tools/omp", "--extension", mod._CORE_CHAT_EXTENSION],
+        })
+        self.assertEqual(run.call_args_list[1].args[0],
+                         ["rex", "--autostart=false", "window", "new", "-s", "session:1",
+                          "--focus=false", "--cwd", "/repo/chosen", "--json"])
+        self.assertEqual(run.call_args_list[2].args[0][-4:],
+                         ["--", "/tools/omp", "--extension", mod._CORE_CHAT_EXTENSION])
+
+    @unittest.skipUnless(hasattr(os, "getuid") and shutil.which("node"), "POSIX and Node required")
+    def test_omp_bridge_tracks_switches_and_core_rejects_an_old_foreground(self):
+        mod = load_backends()
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / ".cache" / "omni-remote" / "core-chat"
+            first, next_session = Path(root) / "first.jsonl", Path(root) / "second.jsonl"
+            first.touch()
+            next_session.touch()
+            node = subprocess.run(["node", "--input-type=module", "-", Path(mod._CORE_CHAT_EXTENSION).as_uri(),
+                                   str(first), str(next_session)],
+                                  input="""
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [uri, first, second] = process.argv.slice(2);
+const bridge = (await import(uri)).default;
+const hooks = new Map();
+let path = first;
+const context = {hasUI: true, sessionManager: {getSessionFile: () => path}};
+const f = join(process.env.HOME, '.cache', 'omni-remote', 'core-chat', 't42.json');
+bridge({on: (name, handler) => hooks.set(name, handler)});
+hooks.get('session_start')({}, context);
+const initial = JSON.parse(readFileSync(f, 'utf8'));
+hooks.get('session_before_switch')();
+const cleared = !existsSync(f);
+path = second;
+hooks.get('session_switch')({}, context);
+const latest = JSON.parse(readFileSync(f, 'utf8'));
+hooks.get('session_shutdown')();
+console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)}));
+""", env={**os.environ, "HOME": root, "HC_TERMINAL_ID": "t42", "REX_BLOCK": ""},
+                                  capture_output=True, text=True,
+                                  check=True, timeout=4)
+            result = json.loads(node.stdout)
+            self.assertTrue(result["cleared"] and result["shutdown"])
+            self.assertEqual(result["initial"]["path"], str(first))
+            self.assertEqual(result["latest"]["path"], str(next_session))
+            record = directory / "t42.json"
+            record.write_text(json.dumps(result["latest"]))
+            record.chmod(0o600)
+            live = {"address": "t42", "state": "live", "foreground": {
+                "pid": result["latest"]["pid"], "argv": ["/tools/omp"], "name": "bun"}}
+            with mock.patch.object(mod, "_CORE_CHAT_DIR", str(directory)), \
+                 mock.patch.object(mod, "_run_json", return_value=live) as hc:
+                ref, token = mod._hc_chat_binding("hc", "t42")
+                self.assertEqual(ref, {"agent": "omp", "kind": "path", "value": str(next_session)})
+                record.write_text(json.dumps(result["initial"]))
+                self.assertNotEqual(mod._hc_chat_binding("hc", "t42")[1], token)
+                live["foreground"]["pid"] += 1
+                self.assertEqual(mod._hc_chat_binding("hc", "t42"), (None, None))
+                self.assertGreater(hc.call_count, 0)
+                old = time.time() - 120
+                os.utime(record, (old, old))
+                hc.reset_mock()
+                self.assertEqual(mod._hc_chat_binding("hc", "t42"), (None, None))
+                hc.assert_not_called()
+
+    def test_core_snapshot_preserves_color_and_omits_the_hidden_primary_screen(self):
+        mod = load_backends()
+        start = b"\x18\x1b[!p\x1b[H\x1b[2J\x1b[3g\x1b[9G\x1bH\x1b[H"
+        body = b"  \x1b[32mOK\x1b[0m\r\n  second row"
+        trailer = b"\x1b[2;1H\x1b]2;private title\x1b\\\x1b[?9001l"
+        self.assertEqual(mod._core_paint_rows(start + body + trailer), "  \x1b[32mOK\x1b[0m\n  second row")
+        self.assertEqual(mod._core_paint_rows(
+            start + b"hidden primary\x1b[?1049h\x1b[!p\x1b[H" + body + trailer),
+            "  \x1b[32mOK\x1b[0m\n  second row")
+        self.assertIsNone(mod._core_paint_rows(start + b"ABC\x1b[2D!" + trailer))
+        self.assertIsNone(mod._core_paint_rows(start + body))
+
+    def test_core_agent_view_never_requests_stitched_history_even_on_color_fallback(self):
+        mod = load_backends()
+        with mock.patch.object(mod, "get_pane_meta", return_value={
+            "backend": "hc", "raw_id": "t1", "pane_kind": "agent",
+        }), mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+             mock.patch.object(mod, "_hc_observer_screen", side_effect=["\x1b[32mOK", None]) as observe, \
+             mock.patch.object(mod, "_run_cmd", return_value=_proc("screen only\n")) as run:
+            self.assertEqual(mod.read_pane_output("hc:t1", 200, "ansi"), "\x1b[32mOK")
+            run.assert_not_called()
+            self.assertEqual(mod.read_pane_output("hc:t1", 200, "ansi"), "screen only")
+            run.assert_called_once_with(["hc", "read", "--lines", "0", "t1"], timeout=8.0)
+            self.assertEqual(observe.call_args_list, [mock.call("hc", "t1")] * 2)
+
     def test_rex_workspace_is_not_a_focus_target_and_capture_obeys_wrap(self):
         mod = load_backends()
         meta = {"backend": "rex", "raw_id": "block:1", "session_id": "session:1"}
@@ -281,6 +464,36 @@ class BackendsUnitTests(unittest.TestCase):
                           mod.Delivery.UNAVAILABLE)
         run.assert_not_called()
 
+    def test_core_chat_write_requires_the_same_current_bridge_binding(self):
+        mod = load_backends()
+        meta = {"backend": "hc", "raw_id": "t9", "pane_kind": "agent", "chat_target": "old"}
+        with mock.patch.object(mod, "get_pane_meta", return_value=meta), \
+             mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+             mock.patch.object(mod, "_hc_chat_binding", return_value=({"agent": "omp"}, "new")), \
+             mock.patch.object(mod, "_run_cmd") as send:
+            self.assertIs(mod.send_text_result("hc:t9", "hi", True, pane_kind="agent", chat_target="old"),
+                          mod.Delivery.UNAVAILABLE)
+            self.assertIs(mod.send_keys_result("hc:t9", ["Enter"], pane_kind="agent", chat_target="old"),
+                          mod.Delivery.UNAVAILABLE)
+            send.assert_not_called()
+
+    def test_a_prefilled_custom_command_is_never_submitted_to_a_replaced_shell(self):
+        mod = load_backends()
+        meta = {"backend": "rex", "raw_id": "block:1", "session_id": "session:1", "pane_kind": "shell"}
+        with mock.patch.object(mod, "get_pane_meta", return_value=meta), \
+             mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+             mock.patch.object(mod, "_rex_block_call", side_effect=[
+                 {"foreground": {"name": "claude"}}, {"foreground": {"name": "-zsh"}},
+                 {"foreground": {"name": "codex"}},
+             ]), mock.patch.object(mod, "_run_cmd", return_value=_proc()) as send:
+            self.assertIs(mod.send_text_result("rex:block:1", "do something", True,
+                                              pane_kind="shell", require_shell=True), mod.Delivery.UNAVAILABLE)
+            send.assert_not_called()
+            self.assertIs(mod.send_text_result("rex:block:1", "do something", True,
+                                              pane_kind="shell", require_shell=True), mod.Delivery.UNCONFIRMED)
+            send.assert_called_once_with(["rex", "--autostart=false", "send", "-s", "session:1", "-b",
+                                          "block:1", "do something"], timeout=8.0)
+
     def test_rex_submit_enter_failure_keeps_delivery_unconfirmed(self):
         mod = load_backends()
         meta = {"backend": "rex", "raw_id": "block:1", "session_id": "session:1", "pane_kind": "shell"}
@@ -311,6 +524,155 @@ class BackendsUnitTests(unittest.TestCase):
                                               chat_target="first"), mod.Delivery.UNCONFIRMED)
         run.assert_called_once_with(["rex", "--autostart=false", "send", "-s", "session:1", "-b",
                                      "block:1", "reply"], timeout=8.0)
+
+    def test_live_proc_binds_core_agy_and_omp_without_hooks_and_invalidates_on_change(self):
+        mod = load_backends()
+        cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        other_cid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        with tempfile.TemporaryDirectory() as root:
+            agy_dir = Path(root) / "agy"
+            transcript_file = agy_dir / "brain" / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+            transcript_file.parent.mkdir(parents=True)
+            transcript_file.write_text('{"step_index":0,"type":"USER_INPUT","content":"hi"}\n')
+            lock_file = agy_dir / "presence" / f"{cid}.lock"
+            lock_file.parent.mkdir(parents=True)
+            lock_file.touch()
+            other_lock = agy_dir / "presence" / f"{other_cid}.lock"
+            other_lock.touch()
+
+            omp_dir = Path(root) / "omp"
+            omp_jsonl = omp_dir / "agent" / "sessions" / "proj" / f"2026-11-29_{cid}.jsonl"
+            omp_jsonl.parent.mkdir(parents=True)
+            omp_jsonl.write_text('{"type":"message"}\n')
+
+            procs = {
+                101: {"pid": 101, "ppid": 100, "pgid": 101, "tty": "ttys001", "interactive": True,
+                      "started": "Sun Nov 29 01:00:00 2026", "agent": "agy"},
+                102: {"pid": 102, "ppid": 100, "pgid": 102, "tty": "ttys002", "interactive": True,
+                      "started": "Sun Nov 29 01:00:00 2026", "agent": "omp"},
+            }
+            open_map = {101: [str(lock_file)], 102: [str(omp_jsonl)]}
+
+            def fake_hc(argv, timeout=8.0):
+                if argv[1] == "ls":
+                    # Compact hc ls omits foreground and even omits agent for agy.
+                    return _proc(json.dumps({"terminals": [
+                        {"address": "t1", "state": "live", "cwd": "/repo/one"},
+                        {"address": "t2", "state": "live", "agent": "omp", "cwd": "/repo/one"},
+                    ]}))
+                if argv[1] == "get" and argv[2] == "t1":
+                    return _proc(json.dumps({
+                        "address": "t1", "state": "live", "rows": 40, "title": "Antigravity",
+                        "foreground": {"pid": 101, "name": "agy", "argv": ["agy"], "cwd": "/repo/one"},
+                    }))
+                if argv[1] == "get" and argv[2] == "t2":
+                    return _proc(json.dumps({
+                        "address": "t2", "state": "live", "rows": 40, "title": "π > one",
+                        "foreground": {"pid": 102, "name": "omp", "argv": ["omp"], "cwd": "/repo/one"},
+                    }))
+                return _proc("", returncode=1)
+
+            with mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+                 mock.patch.object(mod, "_AGY_DATA_DIR", str(agy_dir)), \
+                 mock.patch.object(mod, "_OMP_DIR", str(omp_dir)), \
+                 mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", str(Path(root) / "no-hooks")), \
+                 mock.patch.object(mod, "_CORE_CHAT_DIR", str(Path(root) / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=fake_hc), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_open_files_for_pids", side_effect=lambda ps: [f for p in ps for f in open_map.get(p, [])]):
+                agents, shells, _, _ = mod.poll_hc()
+                self.assertEqual(shells, [])
+                by_id = {a["pane_id"]: a for a in agents}
+                self.assertEqual(by_id["hc:t1"]["agent"], "agy")
+                self.assertTrue(by_id["hc:t1"]["has_session"])
+                self.assertEqual(mod.get_pane_meta("hc:t1")["session_ref"], {"agent": "agy", "kind": "id", "value": cid})
+                self.assertNotIn(cid, json.dumps(by_id["hc:t1"]))
+                self.assertTrue(mod.core_chat_current(mod.get_pane_meta("hc:t1"), by_id["hc:t1"]["chat_target"]))
+
+                self.assertEqual(by_id["hc:t2"]["agent"], "omp")
+                self.assertTrue(by_id["hc:t2"]["has_session"])
+                self.assertEqual(mod.get_pane_meta("hc:t2")["session_ref"],
+                                 {"agent": "omp", "kind": "path", "value": str(omp_jsonl.resolve())})
+                self.assertTrue(mod.core_chat_current(mod.get_pane_meta("hc:t2"), by_id["hc:t2"]["chat_target"]))
+
+                # After /clear in agy (lock points to new UUID with no transcript yet) -> invalidates cleanly.
+                open_map[101] = [str(other_lock)]
+                self.assertFalse(mod.core_chat_current(mod.get_pane_meta("hc:t1"), by_id["hc:t1"]["chat_target"]))
+                # Ambiguous multi-lock -> never guesses.
+                open_map[101] = [str(lock_file), str(other_lock)]
+                self.assertEqual(mod._probe_live_session("agy", [101]), None)
+
+    def test_live_proc_binds_rex_without_resume_rule_and_verifies_host_and_claude_codex(self):
+        mod = load_backends()
+        cid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        codex_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        with tempfile.TemporaryDirectory() as root:
+            claude_sessions = Path(root) / "claude-sessions"
+            claude_sessions.mkdir()
+            (claude_sessions / "201.json").write_text(json.dumps({"pid": 201, "sessionId": cid}))
+
+            codex_sessions = Path(root) / "codex-sessions" / "2026" / "11" / "29"
+            codex_sessions.mkdir(parents=True)
+            rollout = codex_sessions / f"rollout-2026-11-29-{codex_id}.jsonl"
+            rollout.write_text('{"type":"response_item"}\n')
+
+            procs = {
+                201: {"pid": 201, "ppid": 200, "pgid": 201, "tty": "ttys010", "interactive": True,
+                      "started": "Sun Nov 29 02:00:00 2026", "agent": "claude"},
+                202: {"pid": 202, "ppid": 200, "pgid": 202, "tty": "ttys011", "interactive": True,
+                      "started": "Sun Nov 29 02:00:00 2026", "agent": "codex"},
+                203: {"pid": 203, "ppid": 1, "pgid": 203, "tty": "??", "interactive": False,
+                      "started": "Sun Nov 29 02:00:00 2026", "agent": "codex"},
+            }
+            block_host = {"host_id": "host:local"}
+            sid, wid, bid1, bid2 = "session:1", "window:1", "block:c1", "block:c2"
+            view = {"windows": [{"window_id": wid, "layers": [{"kind": "tiled", "blocks": [
+                {"block_id": bid1, "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+                {"block_id": bid2, "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            ]}]}]}
+            details = {
+                bid1: {"process": {"foreground": {"pid": 201, "name": "claude", "cwd": "/same"}},
+                       "status_records": [], "resume_records": [], "title": ""},
+                bid2: {"process": {"foreground": {"pid": 202, "name": "codex", "cwd": "/same"}},
+                       "status_records": [], "resume_records": [], "title": ""},
+            }
+
+            def fake_rex(argv, timeout=8.0):
+                if "ls" in argv:
+                    return _proc(json.dumps({"sessions": [{"session_id": sid}]}))
+                if "inspect" in argv:
+                    view["windows"][0]["layers"][0]["blocks"][0]["host_id"] = block_host["host_id"]
+                    return _proc(json.dumps(view))
+                return _proc("", returncode=1)
+
+            with mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+                 mock.patch.object(mod, "_CLAUDE_SESSIONS_DIR", str(claude_sessions)), \
+                 mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(Path(root) / "codex-sessions")), \
+                 mock.patch.object(mod, "_REX_AGENT_CHAT_DIR", str(Path(root) / "no-hooks")), \
+                 mock.patch.object(mod, "_REX_CHAT_DIR", str(Path(root) / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=fake_rex), \
+                 mock.patch.object(mod, "_rex_local_host", return_value="host:local"), \
+                 mock.patch.object(mod, "_rex_block_details", side_effect=lambda _b, _s, bid: details[bid]), \
+                 mock.patch.object(mod, "_rex_block_call", side_effect=lambda _b, _s, bid, _m: details[bid]["process"]), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_open_files_for_pids", side_effect=lambda ps: [str(rollout)] if 202 in ps else []):
+                agents, _, _, _ = mod.poll_rex()
+                by_id = {a["pane_id"]: a for a in agents}
+                self.assertTrue(by_id[f"rex:{bid1}"]["has_session"])
+                self.assertTrue(by_id[f"rex:{bid2}"]["has_session"])
+                meta1 = mod.get_pane_meta(f"rex:{bid1}")
+                meta2 = mod.get_pane_meta(f"rex:{bid2}")
+                self.assertEqual(meta1["chat_binding"], "live-proc")
+                self.assertEqual(meta1["session_ref"], {"agent": "claude", "kind": "id", "value": cid})
+                self.assertEqual(meta2["session_ref"]["value"], codex_id)
+                self.assertTrue(mod.rex_bridge_chat_current(meta1, by_id[f"rex:{bid1}"]["chat_target"]))
+                # Moving block off local host invalidates live-proc immediately.
+                block_host["host_id"] = "host:remote"
+                self.assertFalse(mod.rex_bridge_chat_current(meta1, by_id[f"rex:{bid1}"]["chat_target"]))
+                # Detached daemon PID (tty=??) never binds.
+                self.assertEqual(mod._live_proc_chat_binding("rex", bid2, {"pid": 203, "name": "codex"}, "codex"),
+                                 (None, None))
 
 
 if __name__ == "__main__":

@@ -3526,6 +3526,14 @@ class RelayPaneReadSourceTests(unittest.TestCase):
                  "--source", "recent-unwrapped", "--format", "ansi"),
             )
 
+    def test_ansi_capture_keeps_leading_and_trailing_terminal_columns(self):
+        with loaded_relay() as relay:
+            output = "  \x1b[32m│\x1b[0m  \n  │    \n"
+            with mock.patch.object(relay, "_invoke_herdr",
+                                   return_value=subprocess.CompletedProcess([], 0, stdout=output)):
+                self.assertEqual(relay.run_herdr("pane", "read", "w0:p1", "--format", "ansi"),
+                                 output[:-1])
+
     def test_client_read_refuses_an_unknown_source(self):
         pane_id = "w0:p1"
         with loaded_relay() as relay:
@@ -3785,6 +3793,37 @@ class RelayPaneFieldTests(unittest.TestCase):
             self.assertEqual(json.loads(ws.sent[-1]),
                              {"type": "history", "pane_id": pane_id, "request_id": 1,
                               "unavailable": "target-changed"})
+
+    def test_bridge_history_never_returns_the_previous_conversation_after_a_switch(self):
+        for pane_id, check, binding in (
+            ("hc:t42", "core_chat_current", "agent-hook"),
+            ("rex:block:test", "rex_bridge_chat_current", "omp-bridge"),
+            ("rex:block:test", "rex_bridge_chat_current", "agent-hook"),
+        ):
+            with self.subTest(pane_id=pane_id, binding=binding):
+                self.check_bridge_history(pane_id, check, binding)
+
+    def check_bridge_history(self, pane_id, check, binding):
+        with loaded_relay() as relay:
+            relay.known_panes.add(pane_id)
+            def request(target):
+                ws = _FakeWebSocket([json.dumps({"type": "get_history", "pane_id": pane_id,
+                                                "request_id": 10, "chat_target": target})])
+                asyncio.run(relay.handle_client(ws))
+                return json.loads(ws.sent[-1])
+            ref = {"agent": "omp", "kind": "path", "value": "/fixture/current.jsonl"}
+            body = {"messages": [{"text": "verified history"}]}
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.backends, "get_pane_meta",
+                                   return_value={"chat_target": "live", "session_ref": ref,
+                                                 "chat_binding": binding}), \
+                 mock.patch.object(relay.backends, check, side_effect=[True, True, True, False]), \
+                 mock.patch.object(relay.transcript, "history", return_value=body) as history:
+                self.assertEqual(request("stale")["unavailable"], "target-changed")
+                history.assert_not_called()
+                self.assertEqual(request("live")["messages"], body["messages"])
+                self.assertEqual(request("live")["unavailable"], "target-changed")
+                self.assertEqual(history.call_args.args, (ref,))
 
     def test_get_history_reads_codex_rollouts_locally_and_over_ssh(self):
         pane_id = "w0:p1"
@@ -4059,6 +4098,25 @@ class RelaySpacesTests(unittest.TestCase):
                 asyncio.run(relay.handle_client(ws))
             self.assertEqual(run.call_args.kwargs["remote"], "build-box")
             self.assertEqual(json.loads(ws.sent[-1]), {"type": "tab_created", "ok": True})
+
+    def test_native_launch_has_a_correlated_result_and_rejects_unpublished_targets(self):
+        with loaded_relay() as relay:
+            relay.workspace_remote_map[("local", "hc:ws:work")] = None
+            request = {"type": "create_tab", "workspace_id": "hc:ws:work", "host": "local",
+                       "request_id": "omni-tab-1", "program": "omp"}
+            created = {"tab_id": "hc:tab:next", "pane_id": "hc:t42"}
+            with mock.patch.object(relay.backends, "create_tab", return_value=created) as launch:
+                for invalid in ({"workspace_id": "hc:ws:unseen"}, {"host": "remote"},
+                                {"program": "sh -c arbitrary"}):
+                    sent, _ = self._run(relay, {**request, **invalid})
+                    self.assertEqual(sent[-1], {"type": "tab_created", "ok": False,
+                                                "request_id": "omni-tab-1", "reason": "target-unavailable"})
+                launch.assert_not_called()
+                sent, calls = self._run(relay, request)
+                self.assertEqual(calls, [])
+                self.assertEqual(sent[-1], {"type": "tab_created", "ok": True,
+                                            "request_id": "omni-tab-1", **created})
+            launch.assert_called_once_with("hc:ws:work", "", program="omp", from_tab="")
 
     def test_rename_and_close_tab_reach_herdr_at_all(self):
         """Both messages were sent by the web client and handled by nobody."""

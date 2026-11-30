@@ -209,7 +209,7 @@ function renderUploadBusy() {
     input.placeholder = tr('Uploading {done} of {total}…', uploadBatch);
   } else {
     btn.removeAttribute('aria-busy');
-    input.placeholder = tr(document.getElementById('terminalView').classList.contains('chat-view') ? 'Reply…' : UPLOAD_IDLE_PLACEHOLDER);
+    input.placeholder = tr(isConversationView() ? 'Reply…' : UPLOAD_IDLE_PLACEHOLDER);
   }
 }
 

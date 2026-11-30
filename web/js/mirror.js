@@ -26,14 +26,17 @@
 // `el.textContent` is byte-identical to the old flat render -- doSearch counts offsets in it.
 
 const TERM_RULE_LINE_RE = /^(?=.*[─━═\-=_])[ \t\u2500-\u257f+\-=_]{4,}$/;
-const TERM_TITLED_RULE_RE = /^([ \t]*[╭╰┌└├╞╟╔╚╠]?[─━═]{3,}[ \t]*)(\S.*?)([ \t]*[─━═]+[╮╯┐┘┤╡╢╗╝╣]?[ \t]*)$/;
-const TERM_FRAME_PAD_RE = /^([ \t]*[│┃║](?:.*?\S)?)([ \t]{3,}[│┃║][ \t]*)$/;
-const TERM_TITLE_PARTS = ['term-rule-lead', 'term-rule-title', 'term-rule-tail'];
-const TERM_FRAME_PARTS = ['term-frame-body', 'term-frame-pad'];
+const TERM_BOX_RULE_RE = /^([ \t]*[╭╰┌└├╞╟╔╚╠][─━═]{2,})([╮╯┐┘┤╡╢╗╝╣][ \t]*)$/;
+const TERM_TITLED_RULE_RE = /^([ \t]*[╭╰┌└├╞╟╔╚╠]?[─━═]{3,}[ \t]*)(\S.*?)([ \t]*[─━═]+)([╮╯┐┘┤╡╢╗╝╣]?[ \t]*)$/;
+const TERM_FRAME_PAD_RE = /^([ \t]*[│┃║](?:.*?\S)?)([ \t]{3,})([│┃║][ \t]*)$/;
+const TERM_BOX_PARTS = ['term-rule-tail', 'term-right-rail'];
+const TERM_TITLE_PARTS = ['term-rule-lead', 'term-rule-title', ...TERM_BOX_PARTS];
+const TERM_FRAME_PARTS = ['term-frame-body', 'term-frame-pad', 'term-right-rail'];
 
 // Split at display boundaries, not ANSI boundaries. Preserve all text (including the rails)
 // for search and copying, and keep the original ANSI styles on both sides of each split.
 function segmentTermLine(line, parts, classes) {
+  line.classList.add('term-segmented');
   const segments = parts.map((_, i) => {
     const span = document.createElement('span');
     span.className = classes[i];
@@ -63,6 +66,11 @@ function tagTermLine(line) {
   const text = line.textContent;
   if (TERM_RULE_LINE_RE.test(text)) {
     line.classList.add('term-rule');
+    const box = TERM_BOX_RULE_RE.exec(text);
+    if (box) {
+      line.classList.add('term-box-rule');
+      segmentTermLine(line, box.slice(1), TERM_BOX_PARTS);
+    }
   } else {
     const title = TERM_TITLED_RULE_RE.exec(text);
     if (title) {
@@ -118,14 +126,14 @@ function mirrorTextNode(node) {
   return node.childNodes.length === 1 && node.firstChild.nodeType === 3 ? node.firstChild : null;
 }
 
-// Keep a title's text nodes when only its decorative rails change.
+// Keep text nodes in individual segments when padding or rails change.
 function mirrorPatchLine(line, want) {
   if (line.className !== want.className) {
     line.className = want.className;
     line.replaceChildren(...want.childNodes);
     return true;
   }
-  if (!line.classList.contains('term-titled-rule') && !line.classList.contains('term-framed-line')) {
+  if (!line.classList.contains('term-segmented')) {
     return mirrorPatchRuns(line, want);
   }
   let changed = false;
@@ -257,6 +265,7 @@ function hideTerminal() {
   if (typeof hideComposeDrawer === 'function') hideComposeDrawer();
   closeTermDisplay();
   closeTermPanePicker();
+  document.getElementById('terminalView').classList.remove('live-conversation');
   hideHistory();
   resetPaneSync();
   setSessionViewVisible(false);
@@ -310,11 +319,11 @@ function displayedPaneRevision(el) {
 function refreshPane() {
   if (!ws || ws.readyState !== WebSocket.OPEN || !activePane
       || relayConnection === 'syncing' || switchingSession) return;
-  // `visible` loses scrollback on every tick. Both recent modes keep it; Wrap uses logical lines
-  // so the phone doesn't wrap Herdr's existing soft breaks a second time. Without Wrap, keep the
-  // original terminal rows for column-aligned output.
-  // A follow read stays at PANE_LINES_BASE: loadMore stops the tick before asking for more.
-  const source = termWrapEnabled ? 'recent-unwrapped' : 'recent';
+  // Core agents use a non-interactive screen capture; text history may make the
+  // native app scroll. Other panes can keep their ordinary scrollback read.
+  const pane = paneById(activePane);
+  const source = pane?.agent && sourceOf(pane) === 'herdr-core' ? 'visible'
+    : terminalShouldWrap(pane) ? 'recent-unwrapped' : 'recent';
   const view = `${activePane}|${source}|${paneLines}`;
   if (view !== paneReadView) {
     resetPaneReadWindow();
@@ -450,30 +459,58 @@ function positionHistoryPanel() {
   }
 }
 
-function showTerminalMode() {
-  if (document.getElementById('termHistory').style.display === 'none') return;
-  navClose('history', hideHistory);
+function showTerminalMode(explicit = false) {
+  if (explicit) terminalViewPinned = true;
+  if (!isConversationView()) return;
+  if (isLiveConversation()) {
+    closeTermDisplay();
+    hideSearch();
+    document.getElementById('terminalView').classList.remove('live-conversation');
+    renderConversationChrome();
+  } else {
+    navClose('history', hideHistory);
+  }
+  applyTerminalLayout();
   if (paneFollowing) refreshPane();
 }
 
+function showLiveConversation() {
+  if (!activePane || isLiveConversation()) return;
+  if (paneContentMode() === 'chat') navClose('history', hideHistory);
+  closeTermDisplay();
+  hideSearch();
+  showDock(null);
+  document.getElementById('terminalView').classList.add('live-conversation');
+  renderConversationChrome();
+  applyTerminalLayout();
+  followPane();
+}
+
 function toggleHistory() {
-  if (document.getElementById('termHistory').style.display !== 'none') showTerminalMode();
-  else openHistory();
+  if (isConversationView()) {
+    showTerminalMode(true);
+  } else {
+    terminalViewPinned = false;
+    if (paneHasConversationHistory(paneById(activePane)) && ws?.readyState === WebSocket.OPEN) openHistory();
+    else showLiveConversation();
+  }
 }
 
 let autoHistoryPending = false;
 
 function openHistory(automatic = false) {
   if (!activePane || ws?.readyState !== WebSocket.OPEN) {
-    if (!automatic) showOmniToast(tr('Not connected. Chat is unavailable.'));
+    if (!automatic) showOmniToast(tr('Not connected. History is unavailable.'));
     return;
   }
   closeTermDisplay();
   hideSearch();
   showDock(null);
   document.getElementById('historyTitle').textContent = document.getElementById('termTitle').textContent;
+  document.getElementById('terminalView').classList.remove('live-conversation');
   document.getElementById('termHistory').style.display = 'flex';
-  setChatChrome(true);
+  renderConversationChrome();
+  applyTerminalLayout();
   paneCached.chat = false;
   waitForPaneSync();
   positionHistoryPanel();
@@ -489,25 +526,31 @@ function hideHistory() {
   history_.loading = false;
   history_.requestId = null;
   document.getElementById('termHistory').style.display = 'none';
-  setChatChrome(false);
+  renderConversationChrome();
   waitForPaneSync();
 }
 
-function setChatChrome(on) {
-  document.getElementById('terminalView').classList.toggle('chat-view', on);
+function renderConversationChrome() {
+  document.getElementById('terminalView').classList.toggle('chat-view', paneContentMode() === 'chat');
+  const conversation = isConversationView();
   renderUploadBusy();
-  setPressed('historyBtn', on);
-  setPressed('terminalModeBtn', !on);
+  setPressed('historyBtn', conversation);
+  setPressed('terminalModeBtn', !conversation);
   renderChatActivity();
   updateScrollFab();
 }
 
 function renderChatActivity() {
   const indicator = document.getElementById('historyWorking');
-  if (!indicator) return;
-  // A reply receipt confirms delivery to the terminal, not that the agent is working.
-  indicator.hidden = !(relayConnection === 'connected' && ws?.readyState === WebSocket.OPEN
-    && paneById(activePane)?.status === 'working');
+  const visible = Boolean(activePane && paneContentMode() === 'chat' && relayConnection === 'connected'
+    && ws?.readyState === WebSocket.OPEN && paneById(activePane)?.status === 'working');
+  if (visible === !indicator.hidden) return;
+  const scroller = document.getElementById('historyContent');
+  // Do not pull people away from older messages just because the agent starts working.
+  const atTail = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 96;
+  indicator.hidden = !visible;
+  if (atTail) scroller.scrollTop = scroller.scrollHeight;
+  updateScrollFab();
 }
 
 function sameHistoryTurn(a, b) {
@@ -541,7 +584,7 @@ function loadHistory(before, silent = false) {
     history_ = { turns: [], total: 0, hasMore: false, fileTruncated: false,
                  tools: history_.tools, loading: true, silent: false, unavailable: null };
     closeHistoryFind();
-    document.getElementById('historyContent').replaceChildren(histEdge(tr('Loading…')));
+    document.getElementById('historyTurns').replaceChildren(histEdge(tr('Loading…')));
   } else if (silent) {
     history_.loading = true;
     history_.silent = true;
@@ -602,17 +645,16 @@ function receiveHistory(msg) {
     return;
   }
   if (msg.unavailable === 'target-changed') {
-    showTerminalMode();
-    showSendError(tr('The destination changed. Reopen the pane before sending.'));
+    showLiveConversation();
+    if (!paneById(activePane)?.chat_target) showSendError(tr('The destination changed. Reopen the pane before sending.'));
     return;
   }
-  if (autoHistoryPending) {
-    autoHistoryPending = false;
-    if (msg.unavailable) {
-      showTerminalMode();
-      showOmniToast(tr('Chat unavailable. Showing Terminal.'));
-      return;
-    }
+  const initial = autoHistoryPending;
+  autoHistoryPending = false;
+  if (msg.unavailable && (initial || msg.unavailable !== 'error')) {
+    showLiveConversation();
+    showOmniToast(tr('History unavailable. Showing live output.'));
+    return;
   }
   const silent = !!history_.silent;
   if (silent && msg.unavailable === 'error' && paneCached.chat) {
@@ -671,6 +713,7 @@ function receiveHistory(msg) {
 const HISTORY_UNAVAILABLE = {
   'no-session': 'This pane names no agent session, so there is no transcript to read.',
   'no-log': 'No transcript file was found for this pane\'s session yet.',
+  'target-changed': 'Waiting for the terminal to report the current conversation.',
   'unsupported': 'This relay cannot read this agent\'s transcript format yet.',
   'disabled': 'Transcript history is switched off on this relay.',
   'error': 'Could not read the transcript. Pull back and try again.',
@@ -874,7 +917,7 @@ function historyTurnNode(turn) {
 }
 
 function renderHistory() {
-  const el = document.getElementById('historyContent');
+  const el = document.getElementById('historyTurns');
   const count = document.getElementById('historyCount');
   if (history_.unavailable) {
     const copy = tr(HISTORY_UNAVAILABLE[history_.unavailable] || 'Conversation history is unavailable.');

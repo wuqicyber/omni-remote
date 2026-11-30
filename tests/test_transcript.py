@@ -873,5 +873,133 @@ class KimiTests(unittest.TestCase):
         self.assertEqual(body["unavailable"], "no-log")
 
 
+def write_agy_transcript(root, session_id, rows, filename="transcript_full.jsonl"):
+    path = os.path.join(root, session_id.lower(), ".system_generated", "logs", filename)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row) + "\n")
+    return path
+
+
+class AgyTests(unittest.TestCase):
+    PARENT_ID = "11111111-1111-4111-8111-111111111111"
+    CHILD_ID = "22222222-2222-4222-8222-222222222222"
+
+    def test_user_prompt_strips_envelopes_and_assistant_drops_thinking(self):
+        rows = [
+            {
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "status": "DONE", "created_at": "2026-11-30T07:47:23Z",
+                "content": "<USER_REQUEST>\nFix the chat bubbles\n</USER_REQUEST>\n"
+                           "<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>\n"
+                           "<USER_SETTINGS_CHANGE>\nmodel\n</USER_SETTINGS_CHANGE>",
+            },
+            {
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": "2026-11-30T07:47:24Z",
+                "thinking": "private chain of thought",
+                "content": "Done — bubbles are enabled.",
+            },
+        ]
+        turns, title = transcript.parse_agy([json.dumps(r) for r in rows])
+        self.assertEqual(title, "")
+        self.assertEqual([(t["role"], t["text"]) for t in turns], [
+            ("user", "Fix the chat bubbles"),
+            ("assistant", "Done — bubbles are enabled."),
+        ])
+        self.assertEqual([t["uuid"] for t in turns], ["step-0", "step-1"])
+
+    def test_tool_calls_pair_positionally_and_attach_diffs_and_errors(self):
+        rows = [
+            {
+                "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": "2026-11-30T07:48:00Z",
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": "/repo/app.py", "Target": "a = 1", "Replacement": "a = 2"}},
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                ],
+            },
+            {
+                "step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                "content": "Created At: 2026-11-29T21:48:00-10:00\nCompleted At: 2026-11-29T21:48:01-10:00\nMade 1 replacement in /repo/app.py.",
+            },
+            {
+                "step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+                "error": "command exited 1",
+                "content": "Created At: 2026-11-29T21:48:01-10:00\nEncountered error in step execution: command exited 1",
+            },
+            {
+                "step_index": 5, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+                "content": "# Resuming from a compaction",
+            },
+            {
+                "step_index": 6, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error: EOF",
+            },
+            {
+                "step_index": 7, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "content": "<SYSTEM_MESSAGE>internal</SYSTEM_MESSAGE>",
+            },
+        ]
+        turns, _ = transcript.parse_agy([json.dumps(r) for r in rows])
+        self.assertEqual([t["role"] for t in turns], ["tool", "tool", "note", "note"])
+        self.assertEqual(turns[0]["tool"], "edit_file")
+        self.assertEqual(turns[0]["target"], "/repo/app.py")
+        self.assertEqual(turns[0]["added"], 1)
+        self.assertEqual(turns[0]["removed"], 1)
+        self.assertIn("-a = 1", turns[0]["diff"])
+        self.assertIn("+a = 2", turns[0]["diff"])
+        self.assertIn("→ Made 1 replacement", turns[0]["text"])
+        self.assertTrue(turns[1]["error"])
+        self.assertEqual(turns[1]["result"], "command exited 1")
+        self.assertEqual(turns[2]["text"], "Compacted conversation")
+        self.assertEqual(turns[3]["text"], "API error: EOF")
+
+    def test_compact_transcript_fallback_decodes_json_string_args(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_agy_transcript(root, self.PARENT_ID, [
+                {
+                    "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                    "status": "DONE", "created_at": "2026-11-30T07:48:00Z",
+                    "tool_calls": [{"name": "read_file", "args": {"Path": '"/repo/README.md"'}}],
+                },
+            ], filename="transcript.jsonl")
+            mod = load_transcript({"HERDR_AGY_ROOTS": root})
+            body = mod.history({"agent": "agy", "kind": "id", "value": self.PARENT_ID},
+                               include_tools=True, agent="agy")
+        self.assertIsNone(body["unavailable"])
+        self.assertEqual(body["messages"][0]["target"], "/repo/README.md")
+
+    def test_subagent_id_resolves_to_parent_conversation(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_agy_transcript(root, self.PARENT_ID, [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                 "status": "DONE", "content": "<USER_REQUEST>\ntop-level ask\n</USER_REQUEST>"},
+            ])
+            write_agy_transcript(root, self.CHILD_ID, [
+                {"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                 "status": "DONE",
+                 "content": f"[Message] timestamp=2026-11-30 sender={self.PARENT_ID} subagent task"},
+            ])
+            mod = load_transcript({"HERDR_AGY_ROOTS": root})
+            body = mod.history({"agent": "agy", "kind": "id", "value": self.CHILD_ID}, agent="agy")
+        self.assertIsNone(body["unavailable"])
+        self.assertEqual(body["messages"][0]["text"], "top-level ask")
+
+    def test_invalid_id_missing_file_and_symlink_escape_are_rejected(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            secret = os.path.join(outside, "transcript_full.jsonl")
+            with open(secret, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "secret"}) + "\n")
+            logs_dir = os.path.join(root, self.PARENT_ID, ".system_generated", "logs")
+            os.makedirs(logs_dir)
+            os.symlink(secret, os.path.join(logs_dir, "transcript_full.jsonl"))
+            mod = load_transcript({"HERDR_AGY_ROOTS": root})
+            self.assertEqual(mod.history({"agent": "agy", "kind": "id", "value": self.PARENT_ID})["unavailable"], "no-log")
+            self.assertEqual(mod.history({"agent": "agy", "kind": "id", "value": "../bad"})["unavailable"], "no-session")
+            self.assertEqual(mod.history({"agent": "agy", "kind": "id", "value": self.CHILD_ID})["unavailable"], "no-log")
+
+
 if __name__ == "__main__":
     unittest.main()

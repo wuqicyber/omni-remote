@@ -492,6 +492,23 @@ function clearDockIfAnswered() {
   if (textFieldFocusedFor === activePane) textFieldFocusedFor = null;
 }
 
+function renderSessionModes(pane) {
+  document.getElementById('sessionModes').hidden = !pane;
+  const history = paneHasConversationHistory(pane);
+  document.getElementById('historyRetryBtn').hidden = !history;
+  if (!history && paneContentMode() === 'chat') {
+    if (pane) showLiveConversation(); else showTerminalMode();
+  }
+}
+
+function renderTerminalTitle(pane, paneId) {
+  const name = pane?.label || (pane?.agent && pane.workspace_label) || pane?.project || paneId;
+  const kind = pane?.agent || (pane && (paneProcess[paneId]?.name || paneId));
+  document.getElementById('termTitle').textContent = kind ? `${name} · ${kind}` : name;
+  document.getElementById('terminalView').dataset.runtime = sourceOf(pane);
+  updateTermSourceBadge(pane);
+}
+
 function openTerminal(paneId) {
   // Re-entered on every blocked event for the pane already open, so only a real switch closes these
   // -- the history panel belongs to one conversation, and the search holds the OTHER pane's output
@@ -502,6 +519,8 @@ function openTerminal(paneId) {
   // their agent asked a question -- the one moment they are most likely to be reading.
   const entering = activePane !== paneId;
   if (entering) {
+    terminalViewPinned = false;
+    document.getElementById('terminalView').classList.remove('live-conversation');
     navClose('history', hideHistory);
     resetHistoryDisclosures();
     hideSearch(); clearPaneMirror(); hideSendError();
@@ -526,20 +545,9 @@ function openTerminal(paneId) {
   }
   const a = agents.find(x => x.pane_id===paneId);
   const shell = shellPane(paneId);
-  // A terminal is named by its id, because its directory usually is not unique on the host. The
-  // process name lands here once the read comes back (see paneTitle).
-  document.getElementById('termTitle').textContent = a
-    ? `${a.label||a.workspace_label||a.project} · ${a.agent}`
-    : shell ? `${shell.label||shell.project||shell.pane_id} · ${shell.pane_id}` : paneId;
-  if (typeof updateTermSourceBadge === 'function') updateTermSourceBadge(a || shell);
-  // A pane that names no agent session has no transcript to show. `false` only -- undefined means
-  // the relay doesn't report it, and the button stays. A terminal never has one.
-  const noHistory = !!(shell || (a && a.has_session === false));
-  document.getElementById('sessionModes').hidden = noHistory;
-  document.getElementById('historyBtn').style.display = noHistory ? 'none' : '';
-  if (noHistory && document.getElementById('terminalView').classList.contains('chat-view')) {
-    showTerminalMode();
-  }
+  renderTerminalTitle(a || shell, paneId);
+  applyTerminalLayout(a || shell);
+  renderSessionModes(a || shell);
   renderSiblings();
   document.getElementById('agentListView').style.display = 'none';
   if (refreshInterval) clearInterval(refreshInterval);

@@ -15,7 +15,7 @@
 <meta name="theme-color" content="#f5f5f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <!-- Blocking, before the stylesheet: restore a saved appearance before the first paint. -->
-<script src="js/i18n.js"></script>
+<script src="js/i18n.js?v=live-conversation-1"></script>
 <script src="js/theme.js?v=themes-1"></script>
 <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
@@ -27,7 +27,7 @@ import { play, bind } from './js/cuelume.js';
 window.cue = play;
 document.addEventListener('DOMContentLoaded', () => bind());
 </script>
-<link rel="stylesheet" href="app.css?v=chat-status-1">
+<link rel="stylesheet" href="app.css?v=agy-wrap-1">
 </head>
 <body>
 
@@ -174,7 +174,7 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <span class="title" id="termTitle"></span><span class="title" id="historyTitle"></span>
     </span>
     <span class="session-modes" id="sessionModes" role="group" aria-label="Session view">
-      <button type="button" id="terminalModeBtn" aria-pressed="true" onclick="showTerminalMode()" data-i18n="Terminal">Terminal</button>
+      <button type="button" id="terminalModeBtn" aria-pressed="true" onclick="showTerminalMode(true)" data-i18n="Terminal">Terminal</button>
       <button type="button" class="history-btn" id="historyBtn" aria-pressed="false" onclick="if (this.getAttribute('aria-pressed') !== 'true') toggleHistory()" data-i18n="Chat">Chat</button>
     </span>
     <details id="termPanePicker" class="term-pane-picker" hidden>
@@ -182,12 +182,18 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <div id="termPaneChoices" class="term-pane-sheet" role="group" aria-label="Tab panes"></div>
     </details>
     <button type="button" class="term-settings" aria-label="Settings" title="Settings" aria-controls="settingsView" onclick="toggleSettings()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h5m4 0h7M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="11" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg></button>
-    <details id="termDisplay" class="term-display">
+    <details id="termDisplay" class="term-display" ontoggle="if (this.open) applyTermDisplayPrefs()">
       <summary aria-label="Terminal options" title="Terminal options">⋯</summary>
       <div class="term-display-options">
         <button type="button" class="icon-toggle" id="searchBtn" aria-pressed="false" onclick="toggleSearch()" data-i18n="Find in output">Find in output</button>
         <button type="button" onclick="closeTermDisplay(); followPane()" data-i18n="Refresh pane">Refresh pane</button>
-        <button type="button" id="wrapToggleBtn" aria-pressed="true" onclick="toggleTermWrap()" data-i18n="Wrap long lines">Wrap long lines</button>
+        <div class="term-layout-choice" role="group" aria-labelledby="termLayoutLabel">
+          <span id="termLayoutLabel" data-i18n="Terminal layout">Terminal layout</span>
+          <button type="button" data-term-layout="auto" aria-pressed="true" onclick="setTerminalLayout('auto')" data-i18n="Auto">Auto</button>
+          <button type="button" data-term-layout="original" aria-pressed="false" onclick="setTerminalLayout('original')" data-i18n="Original layout">Original layout</button>
+          <button type="button" data-term-layout="reading" aria-pressed="false" onclick="setTerminalLayout('reading')" data-i18n="Phone reading">Phone reading</button>
+          <p id="termLayoutHint"></p>
+        </div>
         <div class="term-font-option">
           <button type="button" onclick="stepTermFontSize(-1)" aria-label="Smaller terminal text">A−</button>
           <span id="termFontValue"></span>
@@ -195,6 +201,10 @@ document.addEventListener('DOMContentLoaded', () => bind());
         </div>
       </div>
     </details>
+  </div>
+  <div class="session-live-note" id="sessionLiveNote">
+    <span data-i18n="Live output from the original terminal">Live output from the original terminal</span>
+    <button type="button" id="historyRetryBtn" onclick="openHistory()" data-i18n="Chat history" hidden>Chat history</button>
   </div>
   <!-- space > tab > pane, the same three levels herdr itself has. ONE row says the lower two, read
        left to right the way a multiplexer's status line is: every pane in this space, in herdr's
@@ -207,15 +217,21 @@ document.addEventListener('DOMContentLoaded', () => bind());
   <div class="term-sibs" id="termSibs" style="display:none">
     <div class="term-siblings" id="termSiblings" aria-label="Panes in this space, by tab"></div>
   </div>
+  <div class="core-screen-bar" id="coreScreenBar" hidden>
+    <span id="coreScreenLabel"></span>
+    <button type="button" id="coreScreenLayout" onclick="setTerminalLayout(this.dataset.nextLayout)"></button>
+  </div>
   <div class="term-history" id="termHistory" style="display:none">
     <div class="hist-bar">
-      <span id="historyWorking" class="hist-working" role="status" data-i18n="Working" hidden>Working</span>
       <input class="hist-find" id="historyFind" type="text" placeholder="Filter loaded turns..." autocomplete="off" oninput="renderHistory()" style="display:none" />
       <span class="hist-count" id="historyCount"></span>
       <button class="hist-toggle" id="historyFindBtn" aria-pressed="false" onclick="toggleHistoryFind()" title="Filter loaded turns" data-i18n="Find">Find</button>
       <button class="hist-toggle" id="historyToolsBtn" aria-pressed="true" onclick="toggleHistoryTools()" title="Show tool calls" data-i18n="Tools">Tools</button>
     </div>
-    <div class="hist-body" id="historyContent"></div>
+    <div class="hist-body" id="historyContent">
+      <div id="historyTurns"></div>
+      <div id="historyWorking" class="hist-working" role="status" data-i18n="Working" hidden>Working</div>
+    </div>
   </div>
   <div class="term-search" id="termSearch" style="display:none">
     <input id="searchInput" type="text" placeholder="Find in output..." autocomplete="off" oninput="doSearch()" />
@@ -242,9 +258,15 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <button type="button" id="composeSendBtn" class="compose-send" onclick="sendComposedText()" data-i18n="Send Prompt">Send Prompt</button>
     </div>
   </div>
-  <div class="quick-key-strip" id="quickKeyStrip" role="group" aria-label="Quick terminal keys"></div>
+  <div class="term-accessory">
+    <div class="quick-key-strip" id="quickKeyStrip" role="group" aria-label="Quick terminal keys"></div>
+    <div class="term-tools">
+      <button type="button" class="term-cmd" onclick="openCommandPalette()" aria-label="Commands">/</button>
+      <button type="button" class="dock-toggle dock-quick" id="quickDockBtn" aria-pressed="false" onclick="toggleQuickDock()" aria-label="Quick actions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></button>
+      <button type="button" class="dock-toggle dock-keys" id="keysDockBtn" aria-pressed="false" onclick="toggleKeysDock()" aria-label="Keys"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h10"/></svg></button>
+    </div>
+  </div>
   <div class="term-input">
-    <button class="term-cmd" onclick="openCommandPalette()" aria-label="Commands">/</button>
     <!-- Shown only when the relay advertises upload_max_bytes (upload.js). No `accept`: every
          type is allowed, and Android then offers photos, camera and files in one picker. -->
     <button class="term-attach" id="attachBtn" hidden onclick="pickFiles()" aria-label="Attach files"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
@@ -253,8 +275,6 @@ document.addEventListener('DOMContentLoaded', () => bind());
          relay token), and password managers ignore autocomplete="off" and offer to fill this. -->
     <input id="termInput" type="text" name="message" placeholder="Type…" aria-label="Message" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" />
     <button type="button" class="dock-toggle compose-toggle" id="composeToggleBtn" aria-pressed="false" onclick="toggleComposeDrawer()" aria-label="Multi-line compose" title="Multi-line compose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20H4V4h10m8 4-9 9H9v-4l9-9z"/></svg></button>
-    <button class="dock-toggle dock-quick" id="quickDockBtn" aria-pressed="false" onclick="toggleQuickDock()" aria-label="Quick actions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></button>
-    <button class="dock-toggle dock-keys" id="keysDockBtn" aria-pressed="false" onclick="toggleKeysDock()" aria-label="Keys"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h.001M12 12h.001M16 12h.001M7 16h10"/></svg></button>
     <button id="termSendBtn" class="term-send" onclick="sendText()" aria-label="Send"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
   </div>
   <div class="term-keys" id="termKeys" style="display:none">
@@ -306,6 +326,19 @@ document.addEventListener('DOMContentLoaded', () => bind());
   </div>
 </div>
 
+<dialog id="launchCommandDialog" aria-labelledby="launchCommandTitle">
+  <form onsubmit="prepareLaunchCommand(event)">
+    <h2 id="launchCommandTitle" data-i18n="Run a command…">Run a command…</h2>
+    <label for="launchCommandInput" data-i18n="Shell command">Shell command</label>
+    <input id="launchCommandInput" type="text" name="command" placeholder="claude --help" required maxlength="1000" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+    <p data-i18n="Omni opens a new shell. Check the command there and tap Send to run it.">Omni opens a new shell. Check the command there and tap Send to run it.</p>
+    <div class="launch-command-actions">
+      <button type="button" onclick="closeLaunchCommand()" data-i18n="Cancel">Cancel</button>
+      <button type="submit" data-i18n="Open terminal">Open terminal</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- Command palette -->
 <!-- Context Menu -->
 <div id="contextMenu" style="display:none;position:fixed;z-index:200;background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.3);min-width:160px;padding:4px;">
@@ -325,17 +358,17 @@ document.addEventListener('DOMContentLoaded', () => bind());
 </div>
 <div id="omniToast" class="omni-toast" role="status" aria-live="polite" style="display:none"></div>
 
-<script src="js/state.js?v=chat-status-1"></script>
+<script src="js/state.js?v=live-conversation-1"></script>
 <script src="js/markdown.js"></script>
-<script src="js/diff.js"></script>
+<script src="js/diff.js?v=agy-wrap-1"></script>
 <script src="js/triage.js"></script>
-<script src="js/omni.js"></script>
-<script src="js/spaces.js?v=chat-status-1"></script>
-<script src="js/cards.js?v=session-layout-1"></script>
+<script src="js/omni.js?v=agy-wrap-1"></script>
+<script src="js/spaces.js?v=native-tabs-1"></script>
+<script src="js/cards.js?v=live-conversation-1"></script>
 <script src="js/pane-search.js"></script>
-<script src="js/mirror.js?v=chat-status-1"></script>
-<script src="js/upload.js"></script>
-<script src="js/replies.js"></script>
+<script src="js/mirror.js?v=live-conversation-1"></script>
+<script src="js/upload.js?v=live-conversation-1"></script>
+<script src="js/replies.js?v=native-tabs-1"></script>
 <script src="js/nav.js"></script>
 <script src="js/palette.js"></script>
 <script src="js/push.js"></script>

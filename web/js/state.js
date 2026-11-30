@@ -232,9 +232,22 @@ let wsRelayUrl = null;  // the relay the socket belongs to, so a reconnect is to
 let relayConnection = '';
 let paneSyncPending = false;
 const paneCached = {terminal: false, chat: false};
+let terminalViewPinned = false;  // An explicit Terminal choice lasts for this pane visit.
 
 function paneContentMode() {
   return document.getElementById('termHistory').style.display === 'none' ? 'terminal' : 'chat';
+}
+
+function isLiveConversation() {
+  return document.getElementById('terminalView').classList.contains('live-conversation');
+}
+
+function isConversationView() {
+  return isLiveConversation() || paneContentMode() === 'chat';
+}
+
+function paneHasConversationHistory(pane) {
+  return Boolean(pane?.agent && pane.has_session !== false);
 }
 
 function resetPaneSync() {
@@ -307,6 +320,7 @@ document.addEventListener('visibilitychange', () => {
 function setStatus(status) {
   relayConnection = status;
   if (status !== 'connected') {
+    cancelTabLaunch();
     paneSyncPending = Boolean(activePane);
     resetPaneReadWindow();
   }

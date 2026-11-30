@@ -429,6 +429,7 @@ class WebToggleStateTests(unittest.TestCase):
         self.page.evaluate("""() => {
           setSessionViewVisible(true);
           activePane = 'w0:p1';
+          agents = [{pane_id: activePane, agent: 'claude', has_session: true}];
           ws = {readyState: 1, send: () => {}};
           hideSearch(); hideHistory(); showDock(null);
         }""")

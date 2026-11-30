@@ -240,6 +240,125 @@ class WebUndeliveredTextTests(unittest.TestCase):
                   "ok": True, "delivery": "written", **fields}
         self.page.evaluate("message => __msg(0, message)", result)
 
+    def test_rex_shell_becomes_an_agent_and_then_chat_without_reopening(self):
+        pane = {"pane_id": "rex:block:one", "label": "Example", "host": "local", "source": "rex"}
+        def snapshot(agents=(), shells=()):
+            self.page.evaluate("m => __msg(0, m)", {"type": "agents", "agents": list(agents),
+                                                    "panes": list(shells)})
+        snapshot(shells=[pane])
+        self.page.evaluate("openTerminal('rex:block:one'); clearInterval(refreshInterval)")
+        self.type_and_send("omp")
+        old_request = self.sent()[-1]
+        self.assertEqual(old_request["pane_kind"], "shell")
+        self.page.fill("#termInput", "draft for the original shell")
+
+        agent = {**pane, "agent": "omp", "status": "idle", "has_session": False,
+                 "chat_unavailable": "rex-no-rule"}
+        snapshot(agents=[agent])
+        self.assertEqual(self.box(), "")
+        self.page.locator("#historyBtn").click()
+        self.assertTrue(self.page.locator("#sessionLiveNote").is_visible())
+        self.assertFalse(self.page.locator("#historyRetryBtn").is_visible())
+        self.assertFalse(any(m["type"] == "get_history" for m in self.sent()))
+        self.type_and_send("hello from live Chat")
+        self.assertEqual((self.sent()[-1]["pane_kind"], self.sent()[-1]["pane_id"]),
+                         ("agent", pane["pane_id"]))
+
+        snapshot(agents=[{**agent, "has_session": True, "chat_target": "verified-one"}])
+        self.assertTrue(self.page.locator("#historyBtn").is_visible())
+        self.assertFalse(self.page.locator("#sessionLiveNote").is_visible())
+        self.assertTrue(self.page.locator("#termHistory").is_visible())
+        request = self.sent()[-1]
+        self.assertEqual((request["type"], request["chat_target"]), ("get_history", "verified-one"))
+        self.page.fill("#termInput", "draft for the real conversation")
+        self.page.evaluate("m => __msg(0, m)", {"type": "command_result", "command": "respond",
+                                                "ok": True, "delivery": "written",
+                                                "request_id": old_request["request_id"]})
+        self.assertEqual(self.box(), "draft for the real conversation")
+        self.page.locator("#termSendBtn").click()
+        self.assertEqual((self.sent()[-1]["type"], self.sent()[-1]["chat_target"]),
+                         ("agent_prompt", "verified-one"))
+
+        snapshot(agents=[{**agent, "has_session": True, "chat_target": "verified-two"}])
+        self.assertFalse(self.page.locator("#termHistory").is_visible())
+        sent = len([m for m in self.sent() if m["type"] == "agent_prompt"])
+        self.type_and_send("must not be redirected")
+        self.assertEqual(len([m for m in self.sent() if m["type"] == "agent_prompt"]), sent)
+        self.assertIn("Reopen the pane", self.notice())
+
+    def test_core_live_screen_keeps_real_color_and_switches_reading_layout(self):
+        self.page.evaluate("""() => {
+          const p = {pane_id:'hc:t2', source:'herdr-core', agent:'omp', status:'idle', has_session:false,
+                     scrollback:0};
+          __msg(0,{type:'agents',agents:[p],panes:[]});
+          openTerminal(p.pane_id); clearInterval(refreshInterval);
+        }""")
+        first = self.sent()[-1]
+        self.assertEqual((first["source"], first["format"]), ("visible", "ansi"))
+        line = "\x1b[32m" + "native color " * 15 + "\x1b[0m"
+        self.page.evaluate("m => __msg(0,m)", {"type": "pane_content", "pane_id": "hc:t2",
+                                                "read_id": first["read_id"], "content": line})
+        self.assertEqual(self.page.inner_text("#coreScreenLabel"), "Live terminal screen")
+        box = self.page.locator("#termContent")
+        self.assertTrue(box.evaluate("e => e.scrollWidth > e.clientWidth"))
+        self.assertEqual(box.locator("span[style]").first.evaluate("e => getComputedStyle(e).color"),
+                         "rgb(13, 188, 121)")
+        self.page.locator("#historyBtn").click()
+        self.assertTrue(self.page.locator("#sessionLiveNote").is_visible())
+        self.assertFalse(self.page.locator("#quickKeyStrip").is_visible())
+        self.assertFalse(box.evaluate("e => e.scrollWidth > e.clientWidth"))
+        self.assertIn("native color", box.inner_text())
+        self.page.fill("#termInput", "unfinished reply")
+        self.page.locator("#terminalModeBtn").click()
+        self.assertTrue(box.evaluate("e => e.scrollWidth > e.clientWidth"))
+        self.assertTrue(self.page.locator("#quickKeyStrip").is_visible())
+        self.assertEqual(self.box(), "unfinished reply")
+        self.page.get_by_role("button", name="Phone reading", exact=True).click()
+        self.assertFalse(box.evaluate("e => e.scrollWidth > e.clientWidth"))
+        self.assertEqual(self.sent()[-1]["source"], "visible")
+        self.assertFalse(self.page.evaluate("canLoadMore()"))
+        self.page.evaluate("""() => {
+          __msg(0,{type:'agents',agents:[...agents,{pane_id:'w1:p2',agent:'omp',status:'idle',has_session:false}]});
+          openTerminal('w1:p2'); clearInterval(refreshInterval);
+        }""")
+        self.assertEqual(self.sent()[-1]["source"], "recent")
+        self.assertFalse(self.page.locator("#coreScreenBar").is_visible())
+        self.assertFalse(box.evaluate("e => e.classList.contains('wrapped')"))
+
+    def test_custom_command_is_prefilled_only_in_the_exact_new_shell(self):
+        space = {"workspace_id": "hc:ws:example", "label": "Example", "source": "herdr-core",
+                 "host": "local", "launch_programs": ["shell", "omp"]}
+        self.page.evaluate("""space => {
+          __msg(0,{type:'agents',agents:[],panes:[],spaces:{workspaces:[space],tabs:[]}});
+          selectWorkspace('local|hc:ws:example');
+        }""", space)
+        self.page.get_by_role("button", name="Run a command…").click()
+        dialog = self.page.get_by_role("dialog")
+        self.assertTrue(dialog.is_visible())
+        command = "codex --profile local"
+        dialog.get_by_label("Shell command").fill(command)
+        dialog.get_by_role("button", name="Open terminal").click()
+        request = self.sent()[-1]
+        self.assertEqual(request["type"], "create_tab")
+        self.assertEqual(request["program"], "shell")
+        self.assertNotIn(command, json.dumps(request))
+        self.page.evaluate("""id => __msg(0,{type:'tab_created',ok:true,request_id:id,
+          pane_id:'hc:t42',tab_id:'hc:tab:created'})""", request["request_id"])
+        self.assertIn("Waiting for the new pane", self.page.inner_text(".space-launch-status"))
+        self.page.evaluate("""() => __msg(0,{type:'agents',agents:[],panes:[
+          {pane_id:'hc:t41',tab_id:'hc:tab:created',workspace_id:'hc:ws:example'}]})""")
+        self.assertFalse(self.page.locator("#terminalView").is_visible())
+        self.page.evaluate("""() => __msg(0,{type:'agents',agents:[],panes:[
+          {pane_id:'hc:t42',tab_id:'hc:tab:created',workspace_id:'hc:ws:example'}]})""")
+        self.assertTrue(self.page.locator("#terminalView").is_visible())
+        self.assertEqual(self.box(), command)
+        self.assertFalse(any(m["type"] in ("respond", "agent_prompt") for m in self.sent()))
+        self.page.locator("#termSendBtn").click()
+        request = self.sent()[-1]
+        self.assertEqual((request["type"], request["pane_id"], request["text"]),
+                         ("respond", "hc:t42", command))
+        self.assertTrue(request["require_shell"])
+
     def test_a_correlated_delivery_clears_the_exact_draft(self):
         self.open_pane("idle")
         self.type_and_send("你好，请检查一下")
@@ -296,10 +415,13 @@ class WebUndeliveredTextTests(unittest.TestCase):
           openTerminal('w1:p1');
           clearInterval(refreshInterval);
           const req = JSON.parse(__sock(0).sent.at(-1));
-          __msg(0,{type:'history', pane_id:'w1:p1', request_id:req.request_id, messages:[], total:0});
+          const messages = Array.from({length:40}, (_, i) =>
+            ({uuid:`u${i}`, role:'user', text:`Example request ${i}`}));
+          __msg(0,{type:'history', pane_id:'w1:p1', request_id:req.request_id, messages, total:messages.length});
         }""")
         chat = self.page.locator("#termHistory")
-        working = chat.locator("#historyWorking")
+        scroller = chat.locator("#historyContent")
+        working = scroller.get_by_role("status", include_hidden=True)
         receipt = self.page.locator("#replyStatus")
         self.assertTrue(chat.is_visible())
         self.assertFalse(working.is_visible())
@@ -318,9 +440,17 @@ class WebUndeliveredTextTests(unittest.TestCase):
         agent_status("working")
         self.assertTrue(working.is_visible())
         self.assertEqual(working.inner_text(), "Working")
+        badge = working.bounding_box()
+        last = scroller.locator(".msg").last.bounding_box()
+        scroll_box = scroller.bounding_box()
+        self.assertGreaterEqual(badge["y"], last["y"] + last["height"])
+        self.assertLessEqual(badge["y"] + badge["height"], scroll_box["y"] + scroll_box["height"])
+        scroller.evaluate("e => e.scrollTop = 100")
         agent_status("done")
+        self.assertEqual(scroller.evaluate("e => e.scrollTop"), 100)
         self.assertFalse(working.is_visible())
         agent_status("working")
+        self.assertEqual(scroller.evaluate("e => e.scrollTop"), 100)
         self.page.evaluate("__drop(0)")
         self.assertFalse(working.is_visible())
 

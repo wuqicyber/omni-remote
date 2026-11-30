@@ -176,7 +176,7 @@ function renderSpaceView() {
   let html = `<nav class="space-location" aria-label="${tr('Project location')}">`
     + `<button type="button" onclick="setNavMode('spaces')"><span aria-hidden="true">‹</span> ${tr('Spaces')}</button>`
     + `<span class="space-location-title" aria-current="page">${sourceBadgeHtml(place)}${escapeHtml(name)}</span></nav>`
-    + tabStrip();
+    + tabStrip(place) + renderTabLaunch(place);
   const groups = groupPanesByTab(activeWorkspace);
   const shown = activeTab ? groups.filter(g => g.key === activeTab) : groups;
   for (const g of shown) {
@@ -418,7 +418,7 @@ function spaceStrip(rows) {
   return html + `</div>`;
 }
 
-function tabStrip() {
+function tabStrip(space) {
   const wsTabs = tabRows(activeWorkspace);
   let html = `<div class="chip-strip" data-strip="tabs"><span class="chip-label">${tr('Tabs')}</span>`;
   if (wsTabs.length > 1) {
@@ -432,7 +432,7 @@ function tabStrip() {
       + (bucket ? `<span class="dot chip-dot" style="background:${TRIAGE_COLOR[bucket]}"></span>` : '')
       + `${escapeHtml(t.name)}</button>`;
   }
-  if (allowsSpaceAction('workspace', activeWorkspace, 'manage')) {
+  if (allowsSpaceAction('workspace', activeWorkspace, 'manage') && !space?.launch_programs) {
     html += `<button type="button" class="chip chip-add" onclick="createTab()" aria-label="${tr('New tab here')}" title="${tr('New tab here')}">+</button>`;
   }
   return html + `</div>`;
@@ -619,6 +619,124 @@ function createTab() {
   if (ws?.readyState !== WebSocket.OPEN || !allowsSpaceAction('workspace', activeWorkspace, 'manage')) return;
   const {host, id} = splitKey(activeWorkspace);
   ws.send(JSON.stringify({type:'create_tab', workspace_id: id, host}));
+}
+
+let tabLaunch = null;
+let tabLaunchSequence = 0;
+
+function tabLaunchSource(space) {
+  if (sourceOf(space) !== 'rex' || !activeTab) return space;
+  return spaces.tabs.find(t => spaceKey(t.host, t.tab_id) === activeTab
+    && spaceKey(t.host, t.workspace_id) === activeWorkspace);
+}
+
+function renderTabLaunch(space) {
+  const supported = tabLaunchSource(space)?.launch_programs;
+  const pending = tabLaunch?.workspace === activeWorkspace ? tabLaunch : null;
+  if (!supported?.length && !pending) return '';
+  return '<div class="space-launch">'
+    + (supported?.includes('shell') ? `<button type="button" onclick="launchTab('shell')"${tabLaunch ? ' disabled' : ''}>${tr('New terminal')}</button>` : '')
+    + (supported?.includes('omp') ? `<button type="button" onclick="launchTab('omp')"${tabLaunch ? ' disabled' : ''}>${tr('Start OMP')}</button>` : '')
+    + (supported?.includes('shell') ? `<button type="button" onclick="openLaunchCommand()"${tabLaunch ? ' disabled' : ''}>${tr('Run a command…')}</button>` : '')
+    + (pending ? `<span class="space-launch-status" role="status">${tr(pending.receipt ? 'Waiting for the new pane…' : 'Creating tab…')}</span>` : '')
+    + '</div>';
+}
+
+function openLaunchCommand() {
+  const dialog = document.getElementById('launchCommandDialog');
+  if (dialog.open) return;
+  if (dialog.showModal) dialog.showModal(); else dialog.setAttribute('open', '');
+  document.getElementById('launchCommandInput').focus();
+}
+
+function closeLaunchCommand() {
+  const dialog = document.getElementById('launchCommandDialog');
+  if (dialog.close) dialog.close(); else dialog.removeAttribute('open');
+}
+
+function prepareLaunchCommand(event) {
+  event.preventDefault();
+  const input = document.getElementById('launchCommandInput');
+  if (input.value.trim() && launchTab('shell', input.value)) closeLaunchCommand();
+}
+
+function launchTab(program, command = '') {
+  const space = spaces.workspaces.find(w => spaceKey(w.host, w.workspace_id) === activeWorkspace);
+  const source = tabLaunchSource(space);
+  if (!source?.launch_programs?.includes(program) || tabLaunch) return false;
+  if (ws?.readyState !== WebSocket.OPEN || relayConnection !== 'connected') {
+    showOmniToast(tr('Not connected'));
+    return false;
+  }
+  const request_id = `omni-tab-${Date.now()}-${++tabLaunchSequence}`;
+  const intent = {request_id, workspace: activeWorkspace, tab: activeTab, pane: activePane, command, receipt: null};
+  tabLaunch = intent;
+  intent.timer = setTimeout(() => cancelTabLaunch(), 45_000);
+  render();
+  try {
+    ws.send(JSON.stringify({type: 'create_tab', request_id, workspace_id: space.workspace_id,
+      host: space.host || 'local', tab_id: source.tab_id || '', program}));
+    return true;
+  } catch {
+    cancelTabLaunch();
+    return false;
+  }
+}
+
+function cancelTabLaunch(label) {
+  if (!tabLaunch) return;
+  const receipt = tabLaunch.receipt;
+  clearTimeout(tabLaunch.timer);
+  tabLaunch = null;
+  render();
+  showOmniToast(tr(label || (receipt ? 'Tab created. Open it from the project.'
+    : 'Could not confirm creation. Check the project before trying again.')));
+}
+
+function settleTabLaunch(msg) {
+  if (msg.type !== 'tab_created' || typeof msg.request_id !== 'string'
+      || !msg.request_id.startsWith('omni-tab-')) return false;
+  if (msg.request_id !== tabLaunch?.request_id || tabLaunch.receipt) return true;
+  if (msg.ok === true && msg.pane_id && msg.tab_id) {
+    tabLaunch.receipt = msg;
+    if (!openLaunchedPane()) render();
+  } else {
+    const label = {'target-unavailable': 'The target project or tab is unavailable.',
+      'program-unavailable': 'This program is not available on the relay host.'}[msg.reason];
+    cancelTabLaunch(label);
+  }
+  return true;
+}
+
+function openLaunchedPane() {
+  const launch = tabLaunch;
+  if (!launch?.receipt) return false;
+  if (activeWorkspace !== launch.workspace || activeTab !== launch.tab
+      || activePane !== launch.pane || panelIsOpen()) {
+    cancelTabLaunch();
+    return true;
+  }
+  const {tab_id, pane_id} = launch.receipt;
+  const pane = paneById(pane_id);
+  if (!pane || pane.tab_id !== tab_id || agentWorkspaceKey(pane) !== launch.workspace) return false;
+  if (launch.command && pane.agent) {
+    cancelTabLaunch('The new pane is not a shell. Your command was not sent.');
+    return true;
+  }
+  clearTimeout(launch.timer);
+  tabLaunch = null;
+  selectTab(agentTabKey(pane));
+  if (openTabPane(pane) && launch.command) {
+    const input = replyEditor('inline');
+    if (!input.value) {
+      input.value = launch.command;
+      rememberReplyDraft('inline', true);
+      const original = document.getElementById('launchCommandInput');
+      if (original.value === launch.command) original.value = '';
+      showOmniToast(tr('Command ready. Check it and tap Send to run.'));
+    }
+  }
+  return true;
 }
 
 // Move herdr's own focus to whatever was long-pressed. Which id field is sent tells the relay what

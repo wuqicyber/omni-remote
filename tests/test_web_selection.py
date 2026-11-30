@@ -451,6 +451,7 @@ class WebMirrorPatchTests(unittest.TestCase, _Selecting):
           handleMessage(s);
           ws = {readyState: 1, send: () => {}};
           openTerminal('wB:pH');
+          setTerminalLayout('reading');
           clearInterval(refreshInterval);
         }""", SNAPSHOT)
 
@@ -520,6 +521,49 @@ class WebMirrorPatchTests(unittest.TestCase, _Selecting):
         self.assertEqual((got["lines"]["h"], got["lines"]["w"]),
                          (got["flat"]["h"], got["flat"]["w"]))
         self.assertEqual(got["count"], 50)
+
+    def test_phone_wrap_keeps_the_right_side_of_terminal_boxes(self):
+        rails = ["╮", "│", "╯", "┐"]
+        rows = ["╭─── Session " + "─" * 100,
+                "│ View the output ".ljust(112),
+                "╰" + "─" * 112,
+                "┌" + "─" * 112]
+        plain = "\n".join(row + rail + "  " for row, rail in zip(rows, rails))
+        painted = "\n".join(row + "\x1b[32m" + rail + "\x1b[0m  " for row, rail in zip(rows, rails))
+        self.patch(painted)
+        result = self.page.eval_on_selector("#termContent", """el => {
+          const layout = () => ({
+            width: el.clientWidth, overflow: el.scrollWidth - el.clientWidth, text: el.textContent,
+            sides: [...el.children].map(line => {
+              const range = document.createRange();
+              const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+              let text, at = line.textContent.trimEnd().length - 1;
+              while ((text = walker.nextNode()) && at >= text.length) at -= text.length;
+              range.setStart(text, at);
+              range.setEnd(text, at + 1);
+              const r = range.getBoundingClientRect();
+              const paint = getComputedStyle(text.parentElement);
+              return {x:r.right - el.getBoundingClientRect().left, w:r.width,
+                      color:paint.color, font:parseFloat(paint.fontSize)};
+            })
+          });
+          const wrapped = layout();
+          el.classList.remove('wrapped');
+          try { return {wrapped, raw:layout()}; }
+          finally { el.classList.add('wrapped'); }
+        }""")
+        wrapped, raw = result["wrapped"], result["raw"]
+        self.assertEqual(wrapped["text"], plain)
+        self.assertEqual(raw["text"], plain)
+        self.assertEqual(wrapped["overflow"], 0)
+        self.assertGreater(raw["overflow"], 100)
+        for side, original in zip(wrapped["sides"], raw["sides"]):
+            self.assertGreater(side["x"], wrapped["width"] - 20)
+            self.assertLessEqual(side["x"], wrapped["width"])
+            self.assertGreater(original["x"], raw["width"])
+            self.assertGreater(side["w"], 0)
+            self.assertGreater(side["font"], 0)
+            self.assertEqual(side["color"], original["color"])
 
     def test_an_unchanged_tick_touches_no_dom_at_all(self):
         """Most ticks. An idle pane returns the same bytes every 3s, and the old code rebuilt the
@@ -609,13 +653,12 @@ class WebMirrorPatchTests(unittest.TestCase, _Selecting):
         self.assertTrue(result["captionFits"])
         self.assertFalse(result["overflows"])
         self.page.locator("#termDisplay summary").click()
-        wrap = self.page.locator("#wrapToggleBtn")
-        wrap.click()
+        self.page.get_by_role("button", name="Original layout").click()
         try:
             self.assertTrue(self.page.eval_on_selector(
                 "#termContent", "e => e.scrollWidth > e.clientWidth"))
         finally:
-            wrap.click()
+            self.page.get_by_role("button", name="Phone reading").click()
             self.page.locator("#termDisplay summary").click()
 
     def test_an_unchanged_tick_does_not_yank_the_scroll_either(self):

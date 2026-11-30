@@ -32,24 +32,63 @@ function getReplyTarget(id) {
   const pane = paneById(id);
   if (!pane) return null;
   const chatTarget = pane.chat_target;
-  const key = inboxKey(pane);
-  return {id, key: chatTarget ? JSON.stringify([key, chatTarget]) : key,
-    host: pane.host || 'local', session: inboxSession(pane), chatTarget,
-    kind: pane.agent ? 'agent' : 'shell'};
+  const scope = inboxKey(pane);
+  const kind = pane.agent ? 'agent' : 'shell';
+  const native = sourceOf(pane) !== 'herdr';
+  return {id, scope, key: chatTarget ? JSON.stringify([scope, chatTarget])
+    : native ? JSON.stringify([scope, kind]) : scope,
+    host: pane.host || 'local', session: inboxSession(pane), chatTarget, kind};
 }
 
-function activateReplyPane(id) {
+function activateReplyPane(id, migrateLegacy = true) {
   replyTarget = getReplyTarget(id);
+  // An explicit open can import an old unbound draft; a role change must never
+  // copy the old program's draft or receipt to the new one.
+  if (migrateLegacy && replyTarget && !replyTarget.chatTarget && replyTarget.key !== replyTarget.scope
+      && !replyDrafts.has(replyTarget.key) && replyDrafts.has(replyTarget.scope)) {
+    const legacy = replyDrafts.get(replyTarget.scope);
+    replyDrafts.delete(replyTarget.scope);
+    storeReplyDraft(replyTarget.key, legacy);
+  }
   const draft = replyTarget ? replyDraft(replyTarget.key) : {inline: '', compose: ''};
   replyEditor('inline').value = draft.inline;
   replyEditor('compose').value = draft.compose;
   renderReplyStatus();
 }
 
-function rememberReplyDraft(kind) {
+function adoptNativeReplyTarget(previous, pane) {
+  // Scope is the same terminal on the same runtime and host. Never replace an established
+  // chat destination; separate shell and agent drafts even before a transcript is available.
+  if (!previous || !pane || !replyTarget || replyTarget.chatTarget || sourceOf(pane) === 'herdr'
+      || inboxKey(previous) !== replyTarget.scope || inboxKey(pane) !== replyTarget.scope) return;
+  const firstBinding = pane.chat_target && pane.has_session === true
+    && (!previous.agent || previous.agent === pane.agent);
+  if (pane.chat_target ? !firstBinding : Boolean(pane.agent) === (replyTarget.kind === 'agent')) return;
+  hideComposeDrawer();
+  hideSendError();
+  cancelUploads(tr('The destination changed. The upload stopped.'));
+  activateReplyPane(pane.pane_id, false);
+  return true;
+}
+
+function followNativeChatTarget(pane) {
+  if (!pane || !replyTarget?.chatTarget || inboxKey(pane) !== replyTarget.scope
+      || !pane.agent || sourceOf(pane) === 'herdr') return false;
+  const draft = replyDraft(replyTarget.key);
+  if (draft.inline || draft.compose || draft.unconfirmed
+      || replyEditor('inline').value || replyEditor('compose').value) return false;
+  hideComposeDrawer();
+  hideSendError();
+  cancelUploads(tr('The destination changed. The upload stopped.'));
+  activateReplyPane(pane.pane_id, false);
+  return true;
+}
+
+function rememberReplyDraft(kind, requireShell = false) {
   if (!replyTarget) return;
   const draft = replyDraft(replyTarget.key);
   draft[kind] = replyEditor(kind).value;
+  if (requireShell) draft.requireShell = true;
   storeReplyDraft(replyTarget.key, draft);
 }
 
@@ -78,6 +117,7 @@ function finishReply(request, phase) {
   draft.unconfirmed = phase === 'unconfirmed';
   const clearEditor = phase === 'sent' && request.editor && draft[request.editor] === request.text;
   if (clearEditor) draft[request.editor] = '';
+  if (phase === 'sent' && request.requireShell) delete draft.requireShell;
   storeReplyDraft(request.target.key, draft);
   if (replyTarget?.key !== request.target.key) return;
   if (clearEditor && replyEditor(request.editor).value === request.text) {
@@ -140,8 +180,9 @@ function sendReply(editor, text = replyEditor(editor).value) {
   hideSendError();
   const id = `omni-reply-${Date.now()}-${++replySequence}`;
   const command = blocked || target.kind === 'shell' ? 'respond' : 'agent_prompt';
-  const request = {id, command, target, editor, text, socket: ws};
   const draft = replyDraft(target.key);
+  const requireShell = !!(editor && target.kind === 'shell' && draft.requireShell);
+  const request = {id, command, target, editor, text, socket: ws, requireShell};
   draft.unconfirmed = true; // a reload cannot tell whether the pending request reached the relay
   storeReplyDraft(target.key, draft);
   replyReceipts.set(target.key, {phase: 'sending'});
@@ -151,6 +192,7 @@ function sendReply(editor, text = replyEditor(editor).value) {
   try {
     ws.send(JSON.stringify({type: command, pane_id: target.id, text, request_id: id, host: target.host,
       session: target.session, chat_target: target.chatTarget, pane_kind: target.kind,
+      require_shell: requireShell || undefined,
       prompt_id: blocked ? pane.prompt_id : undefined}));
   } catch (e) {
     finishReply(request, 'rejected');

@@ -1213,7 +1213,11 @@ def run_herdr_result(*args, remote=None, **kwargs):
 
 def run_herdr(*args, remote=None, **routing):
     try:
-        return _invoke_herdr(*args, remote=remote, **routing).stdout.strip()
+        output = _invoke_herdr(*args, remote=remote, **routing).stdout
+        if args[:2] == ("pane", "read") and args[-2:] == ("--format", "ansi"):
+            # Do not trim the first/last row's columns off a rendered terminal snapshot.
+            return output.removesuffix("\n")
+        return output.strip()
     except Exception:
         return ""
 
@@ -2015,8 +2019,10 @@ MAX_READ_LINES = 1000
 
 
 def read_pane(pane_id, remote=None, **routing):
-    if backends.backend_of(pane_id):
-        raw = backends.read_pane_output(pane_id, lines=100, read_format="text")
+    backend = backends.backend_of(pane_id)
+    if backend:
+        raw = backends.read_pane_output(pane_id, lines=100, read_format="text",
+                                        source="visible" if backend == "hc" else "recent-unwrapped")
     else:
         raw = run_herdr(
             "pane", "read", pane_id, "--lines", "100", "--source", PROMPT_READ_SOURCE,
@@ -3849,6 +3855,9 @@ async def handle_pane_reply(msg, ip, device):
         remote, session, kind, pane = target
         routing = {"remote": remote, **({"session": session} if not backend else {})}
         activity_note_seen(pane_id, host=msg["host"])
+    require_shell = msg.get("require_shell") is True
+    if require_shell and (not targeted or not backend or kind != "shell" or command != "respond"):
+        return error(REPLY_TARGET_CHANGED)
 
     if command == "agent_prompt":
         if targeted and pane.get("status") == "blocked":
@@ -3875,6 +3884,7 @@ async def handle_pane_reply(msg, ip, device):
             return delivery_reply(await asyncio.to_thread(
                 backends.send_text_result, pane_id, text, True, pane_kind=kind,
                 chat_target=pane.get("chat_target"),
+                **({"require_shell": True} if require_shell else {}),
             ))
         delivered = await (
             asyncio.to_thread(backends.send_text, pane_id, text, True) if backend else
@@ -4208,6 +4218,14 @@ async def handle_client(ws):
                 if extra and correlated and msg.get("chat_target") != target:
                     await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
                     continue
+                live_check = (backends.core_chat_current if extra == "hc" else
+                              backends.rex_bridge_chat_current
+                              if meta.get("chat_binding") in {"omp-bridge", "agent-hook", "live-proc"} else None)
+                if live_check and target and (
+                    not correlated or not await asyncio.to_thread(live_check, meta, target)
+                ):
+                    await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
+                    continue
                 # Off the event loop: local parsing and remote SSH reads must not hold up input.
                 body = await asyncio.to_thread(
                     transcript.history,
@@ -4221,6 +4239,9 @@ async def handle_client(ws):
                     remote_runner=transcript_ssh,
                     log=log,
                 )
+                if live_check and target and not await asyncio.to_thread(live_check, meta, target):
+                    await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
+                    continue
                 if target and (pane_id not in known_panes
                                or (backends.get_pane_meta(pane_id) or {}).get("chat_target") != target):
                     await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
@@ -4426,25 +4447,41 @@ async def handle_client(ws):
                 mark_spaces_dirty()
                 await ws.send(json.dumps({"type": "command_result", "command": "focus", "ok": moved}))
             elif msg_type == "create_tab":
-                workspace_id = msg.get("workspace_id", "")
-                ok, remote, error = resolve_space("workspace", workspace_id, msg.get("host", ""))
+                workspace_id, host = msg.get("workspace_id", ""), msg.get("host", "")
+                request_id = msg.get("request_id")
+                correlated = isinstance(request_id, str) and valid_id(request_id)
+                reply = {"type": "tab_created", "ok": False}
+                if correlated:
+                    reply["request_id"] = request_id
+                program, from_tab = msg.get("program", "shell"), msg.get("tab_id", "")
+                backend = backends.backend_of(workspace_id)
+                if (not isinstance(workspace_id, str) or not isinstance(host, str)
+                        or not isinstance(from_tab, str) or (from_tab and not valid_id(from_tab))
+                        or program not in ("shell", "omp")
+                        or (request_id is not None and not correlated)
+                        or (correlated and (not backend or host != "local"))
+                        or (not backend and (program != "shell" or from_tab))):
+                    await ws.send(json.dumps({**reply, "reason": "target-unavailable"}))
+                    continue
+                ok, remote, error = resolve_space("workspace", workspace_id, host)
                 if not ok:
-                    await ws.send(json.dumps({"type": "error", "message": error}))
+                    await ws.send(json.dumps({**reply, "reason": "target-unavailable"} if correlated
+                                             else {"type": "error", "message": error}))
                     continue
                 label = clean_label(msg.get("label", ""))
-                log.info("Create tab from %s (%s): workspace=%s", ip, device, workspace_id)
-                audit("create_tab", ip, device, "", f"workspace={workspace_id}")
-                if backends.backend_of(workspace_id):
-                    created = await asyncio.to_thread(backends.create_tab, workspace_id, label)
+                log.info("Create tab from %s (%s): workspace=%s program=%s", ip, device, workspace_id, program)
+                audit("create_tab", ip, device, "", f"workspace={workspace_id} program={program}")
+                if backend:
+                    created = await asyncio.to_thread(backends.create_tab, workspace_id, label,
+                                                      program=program, from_tab=from_tab)
+                    reply.update(created, ok="pane_id" in created)
                 else:
                     args = ["tab", "create", "--workspace", workspace_id, "--focus"]
                     if label:
                         args += ["--label", label]
-                    created = await asyncio.to_thread(
-                        _mutate_herdr, *args, remote=remote
-                    )
+                    reply["ok"] = await asyncio.to_thread(_mutate_herdr, *args, remote=remote)
                 mark_spaces_dirty()
-                await ws.send(json.dumps({"type": "tab_created", "ok": created}))
+                await ws.send(json.dumps(reply))
             elif msg_type == "rename_tab":
                 tab_id = msg.get("tab_id", "")
                 ok, remote, error = resolve_space("tab", tab_id, msg.get("host", ""))

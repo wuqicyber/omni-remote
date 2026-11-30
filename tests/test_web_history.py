@@ -360,7 +360,7 @@ class WebHistoryPanelTests(unittest.TestCase):
           if (document.getElementById('termHistory').style.display !== 'none') hideHistory();
           closeHistoryFind();
           resetHistoryDisclosures();
-          toggleHistory();
+          openHistory();
           receiveHistory({messages: p.turns, total: p.turns.length, title: p.title});
         }""", {"turns": list(turns), "title": title})
 
@@ -448,7 +448,9 @@ class WebHistoryPanelTests(unittest.TestCase):
             })""")
             self.assertFalse(chat.is_visible())
             self.assertEqual(page.evaluate("window.sent.at(-1).type"), "read_pane")
-            page.locator("#historyBtn").click()
+            self.assertTrue(page.locator("#sessionLiveNote").is_visible())
+            self.assertEqual(page.locator("#historyBtn").get_attribute("aria-pressed"), "true")
+            page.locator("#historyRetryBtn").click()
             self.assertTrue(chat.is_visible())
             page.locator("#terminalModeBtn").click()
             page.evaluate("openTerminal('w1:p1'); clearInterval(refreshInterval)")
@@ -497,6 +499,58 @@ class WebHistoryPanelTests(unittest.TestCase):
             self.assertEqual(result["refresh"]["chat_target"], "current")
             self.assertTrue(result["retained"])
             self.assertFalse(result["loading"])
+        finally:
+            page.close()
+
+    def test_open_phone_pane_follows_the_reported_chat_without_reopening(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              const pane = {pane_id: 'hc:t1', source: 'herdr-core', agent: 'claude', status: 'idle',
+                            has_session: false, chat_unavailable: 'agent-hook-needed'};
+              agents = [pane];
+              openTerminal(pane.pane_id);
+              clearInterval(refreshInterval);
+              window.bindChat = target => handleMessage({type: 'agents', panes: [], agents: [
+                {...pane, has_session: true, chat_target: target},
+              ]});
+              window.historyReply = fields => handleMessage({
+                type: 'history', pane_id: pane.pane_id, request_id: sent.findLast(m => m.type === 'get_history').request_id,
+                total: 0, messages: [], ...fields,
+              });
+            }""")
+            chat = page.locator("#termHistory")
+            self.assertFalse(chat.is_visible())
+            page.locator("#historyBtn").click()
+            self.assertTrue(page.locator("#sessionLiveNote").is_visible())
+            page.evaluate("bindChat('first')")
+            self.assertTrue(chat.is_visible())
+            page.evaluate("historyReply({unavailable: 'no-log'})")
+            self.assertFalse(chat.is_visible())
+            self.assertTrue(page.locator("#sessionLiveNote").is_visible())
+            page.locator("#historyRetryBtn").click()
+            page.evaluate("historyReply({total: 1, messages: [{uuid: 'a', role: 'assistant', text: 'first conversation'}]})")
+            self.assertIn("first conversation", chat.inner_text())
+            page.evaluate("""() => {
+              mirrorTick();
+              window.oldRequest = sent.findLast(m => m.type === 'get_history').request_id;
+              historyReply({unavailable: 'target-changed'});
+              bindChat('next');
+              historyReply({request_id: oldRequest, total: 1,
+                            messages: [{uuid: 'stale', role: 'assistant', text: 'wrong conversation'}]});
+              historyReply({total: 1, messages: [{uuid: 'b', role: 'assistant', text: 'next conversation'}]});
+            }""")
+            self.assertTrue(chat.is_visible())
+            for text in ("first conversation", "wrong conversation"):
+                self.assertNotIn(text, chat.inner_text())
+            self.assertIn("next conversation", chat.inner_text())
+            self.assertEqual(page.evaluate("replyTarget.chatTarget"), "next")
+            page.locator("#terminalModeBtn").click()
+            page.evaluate("bindChat('third')")
+            self.assertFalse(chat.is_visible())
         finally:
             page.close()
 
