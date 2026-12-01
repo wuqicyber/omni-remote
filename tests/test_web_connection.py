@@ -257,8 +257,10 @@ class WebUndeliveredTextTests(unittest.TestCase):
         snapshot(agents=[agent])
         self.assertEqual(self.box(), "")
         self.page.locator("#historyBtn").click()
-        self.assertTrue(self.page.locator("#sessionLiveNote").is_visible())
-        self.assertFalse(self.page.locator("#historyRetryBtn").is_visible())
+        notice = self.page.locator("#termHistory .hist-unsupported")
+        self.assertTrue(notice.is_visible())
+        self.assertIn("not supported yet", notice.inner_text())
+        self.assertEqual(notice.get_by_role("button", name="Retry").count(), 0)
         self.assertFalse(any(m["type"] == "get_history" for m in self.sent()))
         self.type_and_send("hello from live Chat")
         self.assertEqual((self.sent()[-1]["pane_kind"], self.sent()[-1]["pane_id"]),
@@ -266,7 +268,7 @@ class WebUndeliveredTextTests(unittest.TestCase):
 
         snapshot(agents=[{**agent, "has_session": True, "chat_target": "verified-one"}])
         self.assertTrue(self.page.locator("#historyBtn").is_visible())
-        self.assertFalse(self.page.locator("#sessionLiveNote").is_visible())
+        self.assertEqual(notice.count(), 0)
         self.assertTrue(self.page.locator("#termHistory").is_visible())
         request = self.sent()[-1]
         self.assertEqual((request["type"], request["chat_target"]), ("get_history", "verified-one"))
@@ -286,7 +288,7 @@ class WebUndeliveredTextTests(unittest.TestCase):
         self.assertEqual(len([m for m in self.sent() if m["type"] == "agent_prompt"]), sent)
         self.assertIn("Reopen the pane", self.notice())
 
-    def test_core_live_screen_keeps_real_color_and_switches_reading_layout(self):
+    def test_core_live_screen_keeps_real_color_and_wraps_without_horizontal_scroll(self):
         self.page.evaluate("""() => {
           const p = {pane_id:'hc:t2', source:'herdr-core', agent:'omp', status:'idle', has_session:false,
                      scrollback:0};
@@ -300,30 +302,30 @@ class WebUndeliveredTextTests(unittest.TestCase):
                                                 "read_id": first["read_id"], "content": line})
         self.assertEqual(self.page.inner_text("#coreScreenLabel"), "Live terminal screen")
         box = self.page.locator("#termContent")
-        self.assertTrue(box.evaluate("e => e.scrollWidth > e.clientWidth"))
+        self.assertEqual(box.evaluate("e => getComputedStyle(e).overflowX"), "hidden")
+        self.assertFalse(box.evaluate("e => e.scrollWidth > e.clientWidth"))
         self.assertEqual(box.locator("span[style]").first.evaluate("e => getComputedStyle(e).color"),
                          "rgb(13, 188, 121)")
         self.page.locator("#historyBtn").click()
-        self.assertTrue(self.page.locator("#sessionLiveNote").is_visible())
+        notice = self.page.locator("#termHistory .hist-unsupported")
+        self.assertTrue(notice.is_visible())
+        self.assertIn("not supported yet", notice.inner_text())
         self.assertFalse(self.page.locator("#quickKeyStrip").is_visible())
-        self.assertFalse(box.evaluate("e => e.scrollWidth > e.clientWidth"))
-        self.assertIn("native color", box.inner_text())
         self.page.fill("#termInput", "unfinished reply")
-        self.page.locator("#terminalModeBtn").click()
-        self.assertTrue(box.evaluate("e => e.scrollWidth > e.clientWidth"))
+        notice.get_by_role("button", name="Switch to Terminal").click()
+        self.assertFalse(self.page.locator("#termHistory").is_visible())
+        self.assertFalse(box.evaluate("e => e.scrollWidth > e.clientWidth"))
         self.assertTrue(self.page.locator("#quickKeyStrip").is_visible())
         self.assertEqual(self.box(), "unfinished reply")
-        self.page.get_by_role("button", name="Phone reading", exact=True).click()
-        self.assertFalse(box.evaluate("e => e.scrollWidth > e.clientWidth"))
         self.assertEqual(self.sent()[-1]["source"], "visible")
         self.assertFalse(self.page.evaluate("canLoadMore()"))
         self.page.evaluate("""() => {
           __msg(0,{type:'agents',agents:[...agents,{pane_id:'w1:p2',agent:'omp',status:'idle',has_session:false}]});
           openTerminal('w1:p2'); clearInterval(refreshInterval);
         }""")
-        self.assertEqual(self.sent()[-1]["source"], "recent")
+        self.assertEqual(self.sent()[-1]["source"], "recent-unwrapped")
         self.assertFalse(self.page.locator("#coreScreenBar").is_visible())
-        self.assertFalse(box.evaluate("e => e.classList.contains('wrapped')"))
+        self.assertTrue(box.evaluate("e => e.classList.contains('wrapped')"))
 
     def test_custom_command_is_prefilled_only_in_the_exact_new_shell(self):
         space = {"workspace_id": "hc:ws:example", "label": "Example", "source": "herdr-core",

@@ -3,8 +3,74 @@ const REPLY_DRAFT_KEY = 'omni_reply_drafts';
 const replyDrafts = new Map();
 const replyReceipts = new Map();
 const replyRequests = new Map();
+const pendingQueuedTurns = new Map();
 let replyTarget = null;
 let replySequence = 0;
+
+function normPromptText(text) {
+  return String(text || '').trim().replace(/\s+/g, ' ');
+}
+
+function recordLocalQueuedTurn(request) {
+  if (!request || request.command !== 'agent_prompt') return;
+  const text = String(request.text || '').trim();
+  if (!text) return;
+  const key = request.target?.key;
+  if (!key) return;
+  const baselineUuids = request.baselineUuids
+    || (replyTarget?.key === key && typeof history_ !== 'undefined' && Array.isArray(history_.turns)
+        && paneContentMode() === 'chat' && !history_.unsupportedPanel && !history_.unavailable
+      ? new Set(history_.turns.filter(t => t && t.role === 'user' && !t.queued && t.uuid).map(t => t.uuid))
+      : null);
+  const list = (pendingQueuedTurns.get(key) || []).slice(-19);
+  list.push({
+    uuid: `pending-${request.id}`,
+    role: 'user',
+    text,
+    norm: normPromptText(text),
+    ts: new Date().toISOString(),
+    baselineUuids,
+    queued: true,
+    dismissible: true,
+  });
+  pendingQueuedTurns.set(key, list);
+}
+
+function dismissQueuedTurn(uuid) {
+  if (!uuid) return;
+  const key = replyTarget?.key;
+  let dismissedNorm = '';
+  if (typeof history_ !== 'undefined' && Array.isArray(history_.turns)) {
+    const hit = history_.turns.find(t => t && t.uuid === uuid);
+    if (hit) dismissedNorm = normPromptText(hit.text);
+    const before = history_.turns.length;
+    history_.turns = history_.turns.filter(t => t.uuid !== uuid);
+    if (history_.turns.length !== before && history_.total > 0) history_.total -= 1;
+  }
+  if (key && pendingQueuedTurns.has(key)) {
+    const list = pendingQueuedTurns.get(key);
+    let removed = false;
+    const next = list.filter(item => {
+      if (item.uuid === uuid) {
+        removed = true;
+        return false;
+      }
+      return true;
+    });
+    if (!removed && dismissedNorm) {
+      const idx = next.findIndex(item => item.norm === dismissedNorm);
+      if (idx >= 0) next.splice(idx, 1);
+    }
+    if (next.length) pendingQueuedTurns.set(key, next);
+    else pendingQueuedTurns.delete(key);
+  }
+  if (ws?.readyState === WebSocket.OPEN && activePane) {
+    ws.send(JSON.stringify({type: 'dismiss_queued', pane_id: activePane, uuid}));
+  }
+  if (typeof renderHistory === 'function' && document.getElementById('termHistory')?.style.display !== 'none') {
+    renderHistory();
+  }
+}
 try {
   for (const [key, draft] of JSON.parse(localStorage.getItem(REPLY_DRAFT_KEY) || '[]')) {
     if (typeof key === 'string' && draft && typeof draft.inline === 'string' && typeof draft.compose === 'string') {
@@ -119,6 +185,7 @@ function finishReply(request, phase) {
   if (clearEditor) draft[request.editor] = '';
   if (phase === 'sent' && request.requireShell) delete draft.requireShell;
   storeReplyDraft(request.target.key, draft);
+  if (phase === 'sent' && request.command === 'agent_prompt') recordLocalQueuedTurn(request);
   if (replyTarget?.key !== request.target.key) return;
   if (clearEditor && replyEditor(request.editor).value === request.text) {
     replyEditor(request.editor).value = '';
@@ -126,8 +193,22 @@ function finishReply(request, phase) {
   }
   renderReplyStatus();
   if (phase === 'sent') {
-    if (document.getElementById('termHistory').style.display === 'none') refreshPane();
-    else loadHistory(null, true);
+    if (document.getElementById('termHistory').style.display === 'none') {
+      refreshPane();
+    } else if (!history_.unsupportedPanel) {
+      const el = document.getElementById('historyContent');
+      const nearBottom = el ? (el.scrollHeight - el.scrollTop - el.clientHeight < 96) : true;
+      renderHistory();
+      if (el && nearBottom) el.scrollTop = el.scrollHeight;
+      if (typeof updateScrollFab === 'function') updateScrollFab();
+      loadHistory(null, true);
+      const paneId = request.target.id;
+      setTimeout(() => {
+        if (activePane === paneId && paneContentMode() === 'chat' && !history_.unsupportedPanel) {
+          loadHistory(null, true);
+        }
+      }, 900);
+    }
   }
 }
 
@@ -182,7 +263,12 @@ function sendReply(editor, text = replyEditor(editor).value) {
   const command = blocked || target.kind === 'shell' ? 'respond' : 'agent_prompt';
   const draft = replyDraft(target.key);
   const requireShell = !!(editor && target.kind === 'shell' && draft.requireShell);
-  const request = {id, command, target, editor, text, socket: ws, requireShell};
+  const baselineUuids = command === 'agent_prompt'
+    && typeof history_ !== 'undefined' && Array.isArray(history_.turns)
+    && paneContentMode() === 'chat' && !history_.unsupportedPanel && !history_.unavailable
+    ? new Set(history_.turns.filter(t => t && t.role === 'user' && !t.queued && t.uuid).map(t => t.uuid))
+    : null;
+  const request = {id, command, target, editor, text, socket: ws, requireShell, baselineUuids};
   draft.unconfirmed = true; // a reload cannot tell whether the pending request reached the relay
   storeReplyDraft(target.key, draft);
   replyReceipts.set(target.key, {phase: 'sending'});

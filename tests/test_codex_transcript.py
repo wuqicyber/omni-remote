@@ -5,6 +5,7 @@ conversation text, reasoning or credentials are copied from local sessions.
 """
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -142,6 +143,79 @@ class CodexParseTests(unittest.TestCase):
         self.assertNotIn("\x1b", turns[0]["text"])
         self.assertLessEqual(len(turns[1]["text"]), transcript.TOOL_TEXT_LIMIT)
         self.assertLessEqual(len(turns[1]["target"]), transcript.TOOL_TEXT_LIMIT)
+
+    def test_injected_boilerplate_aborted_and_question_reply_are_cleaned(self):
+        turns = self.parse([
+            codex_message("user", "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>rules</INSTRUCTIONS>"),
+            codex_message("user", "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"),
+            codex_message("user", "<permissions instructions>sandbox</permissions instructions>"),
+            codex_message("user", "<collaboration_mode>default</collaboration_mode>"),
+            codex_message("user", "<skill>internal</skill>"),
+            codex_message("user", "<image>\n</image>"),
+            codex_message("user", "Fix the mobile layout"),
+            codex_message("user", "<turn_aborted>\nThe user interrupted the previous turn.\n</turn_aborted>"),
+            codex_message("user", "<send_user_message_question_reply>\nUse option A\n</send_user_message_question_reply>"),
+        ])
+        self.assertEqual([(t["role"], t["text"]) for t in turns], [
+            ("user", "Fix the mobile layout"),
+            ("note", "Turn interrupted"),
+            ("user", "Use option A"),
+        ])
+
+    def test_apply_patch_custom_tool_produces_structured_diff_and_file_target(self):
+        patch = "\n".join([
+            "*** Begin Patch",
+            "*** Update File: relay/transcript.py",
+            "@@ -10,3 +10,3 @@",
+            " keep",
+            "-old_line = 1",
+            "+new_line = 2",
+            "*** Add File: relay/new_mod.py",
+            "+print('hi')",
+            "*** Delete File: relay/old_mod.py",
+            "-dead = True",
+            "*** End Patch",
+        ])
+        turns = self.parse([
+            codex_item("custom_tool_call", name="apply_patch", call_id="call_patch", input=patch),
+            codex_item("custom_tool_call_output", call_id="call_patch", output=json.dumps({
+                "output": "Success. Updated the following files:\nM relay/transcript.py\n",
+                "metadata": {"exit_code": 0},
+            })),
+        ])
+        self.assertEqual(len(turns), 1)
+        turn = turns[0]
+        self.assertEqual(turn["tool"], "apply_patch")
+        self.assertEqual(turn["target"], "relay/transcript.py, relay/new_mod.py, relay/old_mod.py")
+        self.assertEqual(turn["added"], 2)
+        self.assertEqual(turn["removed"], 2)
+        self.assertIn("-old_line = 1", turn["diff"])
+        self.assertIn("+new_line = 2", turn["diff"])
+        self.assertIn("+print('hi')", turn["diff"])
+        self.assertIn("-dead = True", turn["diff"])
+        self.assertFalse(turn.get("error", False))
+
+    def test_modern_tool_targets_exit_codes_and_noise_stripping(self):
+        turns = self.parse([
+            codex_item("function_call", name="shell", call_id="c1",
+                       arguments=json.dumps({"command": ["bash", "-lc", "pytest -q"]})),
+            codex_item("function_call_output", call_id="c1", output=(
+                "Chunk ID: 12ab34\nWall time: 0.42 seconds\nProcess exited with code 1\n"
+                "Original token count: 99\nOutput:\nAssertionError: boom\nstack trace"
+            )),
+            codex_item("function_call", name="request_user_input_async", call_id="c2",
+                       arguments=json.dumps({"questions": [{"question": "Deploy now?"}]})),
+            codex_item("local_shell_call", call_id="c3", action={"command": ["git", "status", "-s"]}),
+            codex_item("web_search_call", action={"query": "codex rollout format"}),
+            {"timestamp": "2026-10-23T12:01:00.000Z", "type": "compacted", "payload": {}},
+        ])
+        self.assertEqual(turns[0]["target"], "pytest -q")
+        self.assertTrue(turns[0]["error"])
+        self.assertEqual(turns[0]["result"], "AssertionError: boom")
+        self.assertEqual(turns[1]["target"], "Deploy now?")
+        self.assertEqual((turns[2]["tool"], turns[2]["target"]), ("shell", "git status -s"))
+        self.assertEqual((turns[3]["tool"], turns[3]["target"]), ("web_search", "codex rollout format"))
+        self.assertEqual((turns[4]["role"], turns[4]["text"]), ("note", "Compacted conversation"))
 
 
 class CodexHistoryTests(unittest.TestCase):
@@ -293,6 +367,94 @@ class CodexHistoryTests(unittest.TestCase):
             header, _, body = result.stdout.partition(b"\n")
             self.assertEqual(header, f"SIZE {path.stat().st_size}".encode())
             self.assertEqual(body, path.read_bytes())
+
+    def test_codex_title_archived_sessions_queue_sqlite_and_thread_history_fallback(self):
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            sessions_dir = home_path / "sessions"
+            archived_dir = home_path / "archived_sessions"
+            sessions_dir.mkdir()
+            archived_dir.mkdir()
+            # 1. Archived session rollout + title from session_index.jsonl + queue_1.sqlite pending follow-up
+            write_rollout(archived_dir, [
+                codex_message("user", "Initial question"),
+                codex_message("assistant", "Working on it"),
+            ], dated=False)
+            (home_path / "session_index.jsonl").write_text(
+                json.dumps({"id": SESSION, "thread_name": "Mobile Codex Polish"}) + "\n",
+                encoding="utf-8",
+            )
+            qdb = sqlite3.connect(home_path / "queue_1.sqlite")
+            qdb.execute(
+                "CREATE TABLE queued_items (id TEXT, thread_id TEXT, payload_json TEXT, "
+                "queue_order INTEGER, created_at_ms INTEGER, updated_at_ms INTEGER)"
+            )
+            qdb.execute(
+                "INSERT INTO queued_items VALUES (?, ?, ?, ?, ?, ?)",
+                ("q1", SESSION, json.dumps({"input": [{"type": "text", "text": "Initial question"}]}), 1, 1761220800000, 1761220800000),
+            )
+            qdb.execute(
+                "INSERT INTO queued_items VALUES (?, ?, ?, ?, ?, ?)",
+                ("q2", SESSION, json.dumps({"input": [{"type": "text", "text": "Wait, also check iOS Safari"}]}), 2, 1761220860000, 1761220860000),
+            )
+            qdb.commit()
+            qdb.close()
+
+            module = load_transcript({"CODEX_HOME": home, "HERDR_CODEX_ROOTS": ""})
+            body = module.history(self.session, agent="codex")
+            self.assertIsNone(body["unavailable"])
+            self.assertEqual(body["title"], "Mobile Codex Polish")
+            self.assertEqual([(m["role"], m["text"], bool(m.get("queued"))) for m in body["messages"]], [
+                ("user", "Initial question", False),
+                ("assistant", "Working on it", False),
+                ("user", "Wait, also check iOS Safari", True),
+            ])
+
+            # 2. thread_history_1.sqlite fallback + state_5.sqlite title when rollout .jsonl is absent
+            fallback_id = "2b4d9f8a-2c4e-4a6b-8d0f-112233445577"
+            sdb = sqlite3.connect(home_path / "state_5.sqlite")
+            sdb.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT)")
+            sdb.execute("INSERT INTO threads VALUES (?, ?, ?, ?)", (fallback_id, "", "SQLite Thread Title", "/repo"))
+            sdb.commit()
+            sdb.close()
+            tdb = sqlite3.connect(home_path / "thread_history_1.sqlite")
+            tdb.execute(
+                "CREATE TABLE thread_items (thread_id TEXT, item_id TEXT, item_type TEXT, "
+                "rollout_ordinal INTEGER, created_at_ms INTEGER, item_json TEXT)"
+            )
+            tdb.executemany(
+                "INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (fallback_id, "i1", "userMessage", 1, 1761220800000, json.dumps({
+                        "type": "userMessage",
+                        "content": [{"type": "text", "text": "Check sqlite fallback"}],
+                    })),
+                    (fallback_id, "i2", "commandExecution", 2, 1761220801000, json.dumps({
+                        "type": "commandExecution",
+                        "command": "pytest -q",
+                        "status": "failed",
+                        "exitCode": 1,
+                        "aggregatedOutput": "1 failed\ndetails",
+                    })),
+                    (fallback_id, "i3", "agentMessage", 3, 1761220802000, json.dumps({
+                        "type": "agentMessage",
+                        "text": "Found one failing test.",
+                    })),
+                ],
+            )
+            tdb.commit()
+            tdb.close()
+
+            fb = module.history({"agent": "codex", "kind": "id", "value": fallback_id},
+                                include_tools=True, agent="codex")
+            self.assertIsNone(fb["unavailable"])
+            self.assertEqual(fb["title"], "SQLite Thread Title")
+            self.assertEqual([(m["role"], m.get("tool"), m["text"]) for m in fb["messages"]], [
+                ("user", None, "Check sqlite fallback"),
+                ("tool", "exec", "exec(pytest -q) ! 1 failed"),
+                ("assistant", None, "Found one failing test."),
+            ])
+            self.assertTrue(fb["messages"][1]["error"])
 
 
 if __name__ == "__main__":

@@ -190,6 +190,25 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(turns[0]["text"]), transcript.TEXT_LIMIT)
         self.assertTrue(turns[0]["truncated"])
 
+    def test_long_assistant_reply_is_preserved_and_multiline_tool_output_survives(self):
+        long_reply = "段落总结：\n" + ("这是一段完整的输出内容，不能被 4000 字截断。" * 500)
+        self.assertGreater(len(long_reply), 10000)
+        turns, _ = parse([
+            assistant_row([
+                {"type": "text", "text": long_reply},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest -q"}},
+            ], uuid="a1"),
+            user_row([
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": True,
+                 "content": "FAILED test_a.py::test_one\nAssertionError: expected 1 == 2\nline 3"},
+            ], uuid="u2"),
+        ])
+        self.assertEqual(turns[0]["text"], long_reply.strip())
+        self.assertFalse(turns[0]["truncated"])
+        self.assertEqual(turns[1]["result"], "FAILED test_a.py::test_one")
+        self.assertIn("AssertionError: expected 1 == 2", turns[1]["output"])
+        self.assertIn("line 3", turns[1]["output"])
+
     def test_ansi_escapes_never_reach_a_turn(self):
         turns, _ = parse([user_row("<local-command-stdout>\x1b[2mCompacted\x1b[22m</local-command-stdout>")])
         self.assertEqual(turns[0]["text"], "Compacted")
@@ -299,6 +318,36 @@ class ToolCallTests(unittest.TestCase):
             user_row([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}], uuid="u2"),
         ])
         self.assertNotIn("error", turns[0])
+
+    def test_claude_queue_operations_emit_pending_and_reconcile_materialized(self):
+        rows = [
+            user_row("first turn", uuid="u1"),
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-08-21T00:00:02Z",
+             "content": "<task-notification><status>completed</status></task-notification>"},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-08-21T00:00:03Z",
+             "content": "removed prompt"},
+            {"type": "queue-operation", "operation": "remove", "timestamp": "2026-08-21T00:00:04Z",
+             "content": "removed prompt"},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-08-21T00:00:05Z",
+             "content": "already delivered"},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-08-21T00:00:06Z",
+             "content": "still waiting"},
+            user_row("already delivered", uuid="u2"),
+        ]
+        turns, _ = parse(rows)
+        self.assertEqual([(t["role"], t["text"], bool(t.get("queued"))) for t in turns], [
+            ("user", "first turn", False),
+            ("user", "already delivered", False),
+            ("user", "still waiting", True),
+        ])
+        # Once the queued prompt is dequeued, it stops appearing as queued.
+        rows.append({"type": "queue-operation", "operation": "dequeue",
+                     "timestamp": "2026-08-21T00:00:07Z", "content": "still waiting"})
+        turns_after, _ = parse(rows)
+        self.assertEqual([(t["role"], t["text"], bool(t.get("queued"))) for t in turns_after], [
+            ("user", "first turn", False),
+            ("user", "already delivered", False),
+        ])
 
 
 class PaginationTests(unittest.TestCase):

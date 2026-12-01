@@ -255,14 +255,17 @@ class WebShellPaneSessionTests(unittest.TestCase):
     def sent(self):
         return self.page.evaluate("window.__sent")
 
-    def test_shell_can_switch_to_chat_without_requesting_a_transcript(self):
+    def test_shell_chat_tab_explicitly_reports_unsupported_without_requesting_a_transcript(self):
         self.page.evaluate("openTerminal('wE:p2')")
         self.page.locator("#historyBtn").click()
-        self.assertTrue(self.page.locator("#sessionLiveNote").is_visible())
+        notice = self.page.locator("#termHistory .hist-unsupported")
+        self.assertTrue(notice.is_visible())
+        self.assertIn("not supported yet", notice.inner_text())
         self.assertTrue(self.page.locator("#termInput").is_visible())
-        self.assertFalse(self.page.locator("#historyRetryBtn").is_visible())
+        self.assertEqual(notice.get_by_role("button", name="Retry").count(), 0)
         self.assertFalse(any(m["type"] == "get_history" for m in self.sent()))
-        self.page.locator("#terminalModeBtn").click()
+        notice.get_by_role("button", name="Switch to Terminal").click()
+        self.assertFalse(self.page.locator("#termHistory").is_visible())
         self.assertTrue(self.page.locator("#quickKeyStrip").is_visible())
 
     def test_scrollback_is_offered_where_there_is_a_ring_and_not_where_there_is_none(self):
@@ -278,40 +281,40 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.page.evaluate("openTerminal('wE:pH')")
         self.assertFalse(self.page.evaluate("canLoadMore()"))
 
-    def test_auto_keeps_agent_columns_and_wraps_shells_regardless_of_scrollback(self):
-        for pane, ring, source in (("wE:pH", 1662, "recent"), ("wE:pH", 0, "recent"),
-                                   ("wE:p2", 693, "recent-unwrapped"), ("wE:p5", 0, "recent-unwrapped")):
+    def test_all_panes_wrap_without_horizontal_scroll_regardless_of_scrollback(self):
+        for pane, ring in (("wE:pH", 1662), ("wE:pH", 0), ("wE:p2", 693), ("wE:p5", 0)):
             with self.subTest(pane=pane, ring=ring):
                 self.page.evaluate("""([p, r]) => {
                   paneById(p).scrollback = r;
                   openTerminal(p); window.__sent = []; refreshPane();
                 }""", [pane, ring])
-                self.assertEqual(self.sent()[0]["source"], source)
+                self.assertEqual(self.sent()[0]["source"], "recent-unwrapped")
                 self.assertEqual(self.sent()[0]["lines"], 200)
-                self.assertEqual(self.page.locator("#termContent").evaluate("e => e.classList.contains('wrapped')"),
-                                 source == "recent-unwrapped")
+                self.assertTrue(self.page.locator("#termContent").evaluate("e => e.classList.contains('wrapped')"))
+                self.assertEqual(self.page.locator("#termContent").evaluate("e => getComputedStyle(e).overflowX"), "hidden")
 
-    def test_tui_agy_wraps_on_a_phone_but_original_columns_are_still_available(self):
-        line = "  " + "很长的终端输出" * 45 + " tail"
-        self.page.evaluate("""content => {
-          openTerminal('wE:pH');
-          clearInterval(refreshInterval);
-          handleMessage({type:'agents', agents:agents.map(p =>
-            p.pane_id === activePane ? {...p, agent:'agy'} : p)});
-          handleMessage({type:'pane_content', pane_id:activePane,
-                         content, read_id:__sent.at(-1).read_id});
-        }""", line)
-        box = self.page.locator("#termContent")
-        self.assertEqual(self.sent()[-1]["source"], "recent-unwrapped")
-        self.assertEqual(box.evaluate("e => getComputedStyle(e).overflowX"), "hidden")
-        self.assertTrue(box.evaluate("e => e.scrollWidth === e.clientWidth"))
-        self.assertEqual(box.text_content(), line)
+    def test_tui_agents_wrap_without_horizontal_scroll_and_no_original_layout_toggle(self):
+        for agent, line in (
+            ("agy", "  " + "很长的终端输出" * 45 + " tail"),
+            ("codex", "• Ran pytest" + " " * 40 + "│ " + "x" * 120 + " " * 30),
+        ):
+            with self.subTest(agent=agent):
+                self.page.evaluate("""([ag, content]) => {
+                  openTerminal('wE:pH');
+                  clearInterval(refreshInterval);
+                  handleMessage({type:'agents', agents:agents.map(p =>
+                    p.pane_id === activePane ? {...p, agent:ag} : p)});
+                  handleMessage({type:'pane_content', pane_id:activePane,
+                                 content, read_id:__sent.at(-1).read_id});
+                }""", [agent, line])
+                box = self.page.locator("#termContent")
+                self.assertEqual(self.sent()[-1]["source"], "recent-unwrapped")
+                self.assertEqual(box.evaluate("e => getComputedStyle(e).overflowX"), "hidden")
+                self.assertLessEqual(box.evaluate("e => e.scrollWidth - e.clientWidth"), 0)
+                self.assertEqual(box.text_content(), line)
         self.page.locator("#termDisplay summary").click()
-        self.page.get_by_role("button", name="Original layout").click()
-        self.assertEqual(self.sent()[-1]["source"], "recent")
-        self.assertTrue(box.evaluate("e => e.scrollWidth > e.clientWidth"))
-        self.page.get_by_role("button", name="Auto", exact=True).click()
-        self.assertTrue(box.evaluate("e => e.scrollWidth === e.clientWidth"))
+        self.assertEqual(self.page.get_by_role("button", name="Original layout").count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name="Phone reading").count(), 0)
         self.page.locator("#termDisplay summary").click()
 
     def test_paging_back_also_requests_logical_lines_and_stops_the_tick(self):
@@ -324,17 +327,7 @@ class WebShellPaneSessionTests(unittest.TestCase):
         self.page.evaluate("window.__sent = []; mirrorTick()")
         self.assertEqual(self.sent(), [], "the tick replaced the page the reader had paged back to")
 
-    def test_layout_menu_can_wrap_an_agent_and_return_to_its_original_rows(self):
-        self.page.evaluate("openTerminal('wE:pH'); window.__sent = []")
-        self.page.locator("#termDisplay summary").click()
-        self.page.get_by_role("button", name="Phone reading").click()
-        self.assertEqual(self.sent()[-1]["source"], "recent-unwrapped")
-        self.assertEqual(self.page.get_by_role("button", name="Phone reading").get_attribute("aria-pressed"), "true")
-        self.page.get_by_role("button", name="Auto", exact=True).click()
-        self.assertEqual(self.sent()[-1]["source"], "recent")
-        self.page.locator("#termDisplay summary").click()
-
-    def test_a_shell_becoming_an_agent_switches_auto_layout_without_reopening(self):
+    def test_a_shell_becoming_an_agent_stays_wrapped_without_reopening(self):
         result = self.page.evaluate("""() => {
           openTerminal('wE:p2');
           clearInterval(refreshInterval);
@@ -344,13 +337,13 @@ class WebShellPaneSessionTests(unittest.TestCase):
           handleMessage({type:'agents', agents:[{...shell, agent:'omp', status:'idle'}],
                          panes:[]});
           const next = __sent.at(-1);
-          handleMessage({type:'pane_content', pane_id:activePane, content:'old layout', read_id:prior.read_id});
           const box = document.getElementById('termContent');
-          return [activePane, prior.source, next.source, box.classList.contains('wrapped'), box.textContent];
+          return [activePane, prior.source, next.source, box.classList.contains('wrapped'),
+                  getComputedStyle(box).overflowX, box.textContent];
         }""")
-        self.assertEqual(result, ["wE:p2", "recent-unwrapped", "recent", False, "known old output"])
+        self.assertEqual(result, ["wE:p2", "recent-unwrapped", "recent-unwrapped", True, "hidden", "known old output"])
 
-    def test_an_explicit_older_layout_preference_is_preserved(self):
+    def test_legacy_unwrapped_preference_cannot_enable_horizontal_scroll(self):
         page = _shared["browser"].new_page(viewport=PHONE)
         try:
             page.add_init_script("localStorage.setItem('omni_term_wrap', '0');")
@@ -361,10 +354,8 @@ class WebShellPaneSessionTests(unittest.TestCase):
               ws = {readyState: 1, send: p => window.__sent.push(JSON.parse(p))};
               openTerminal('wE:p2'); clearInterval(refreshInterval);
             }""", SNAPSHOT)
-            self.assertEqual(page.evaluate("__sent.at(-1).source"), "recent")
-            page.locator("#termDisplay summary").click(timeout=4000)
-            self.assertEqual(page.get_by_role("button", name="Original layout").get_attribute("aria-pressed"),
-                             "true")
+            self.assertEqual(page.evaluate("__sent.at(-1).source"), "recent-unwrapped")
+            self.assertEqual(page.locator("#termContent").evaluate("e => getComputedStyle(e).overflowX"), "hidden")
         finally:
             page.close()
 
@@ -428,40 +419,32 @@ class WebShellPaneSessionTests(unittest.TestCase):
         }""")
         self.assertEqual(result, ["slow response", "new response", "Loading…"])
 
-    def test_terminal_tags_do_not_cross_wrap_scrollback_or_a_rebuilt_search(self):
+    def test_terminal_tags_do_not_cross_scrollback_or_a_rebuilt_search(self):
         result = self.page.evaluate("""() => {
           openTerminal('wE:p2');
           clearInterval(refreshInterval);
-          const pane = 'wE:p2', box = document.getElementById('termContent');
+          const pane = 'wE:p2';
           const render = (request, content) => handleMessage({type:'pane_content', pane_id:pane,
             read_id:request.read_id, content, revision:content});
           followPane();
           const first = __sent.at(-1);
           render(first, 'logical lines');
-          setTerminalLayout('original');
-          const wrapped = __sent.at(-1);
-          render(first, 'late logical lines');
-          const beforeNew = box.textContent;
-          render(wrapped, 'physical lines');
           loadMore();
           const older = __sent.at(-1);
-          render(older, 'older physical lines');
+          render(older, 'older logical lines');
           followPane();
           const live = __sent.at(-1);
-          render(live, 'new physical lines');
-          document.getElementById('searchInput').value = 'physical';
+          render(live, 'new logical lines');
+          document.getElementById('searchInput').value = 'logical';
           doSearch();
           refreshPane();
           const afterSearch = __sent.at(-1);
           hideSearch();
-          setTerminalLayout('auto');
-          return {beforeNew, wrapped:wrapped.source, first:first.source, older:older.lines,
-            live:live.lines, conditional:[wrapped, older, live, afterSearch].map(r => 'if_revision' in r)};
+          return {older:older.lines, live:live.lines,
+            conditional:[older, live, afterSearch].map(r => 'if_revision' in r)};
         }""")
-        self.assertEqual(result["beforeNew"], "logical lines")
-        self.assertNotEqual(result["wrapped"], result["first"])
         self.assertEqual((result["older"], result["live"]), (600, 200))
-        self.assertEqual(result["conditional"], [False] * 4)
+        self.assertEqual(result["conditional"], [False] * 3)
 
     def test_the_process_is_asked_for_once_per_terminal_and_never_for_an_agent(self):
         """One extra CLI call on the relay, which is one SSH round trip for a remote host."""

@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import threading
 
@@ -46,11 +47,7 @@ SHELL_WRAP_RE = re.compile(
 
 DEFAULT_LIMIT = 200
 MAX_LIMIT = 2000
-# Characters of turn text one page may carry, plus a rough per-turn JSON overhead.
-PAGE_TEXT_BUDGET = 64 * 1024
 TURN_OVERHEAD = 120
-TEXT_LIMIT = 4000
-TOOL_TEXT_LIMIT = 200
 CACHE_SIZE = 4
 REMOTE_TIMEOUT = 25
 
@@ -65,6 +62,14 @@ def _int_env(name, default):
     except ValueError:
         return default
     return value if value > 0 else default
+
+
+# Characters of turn text one page may carry, plus a rough per-turn JSON overhead.
+PAGE_TEXT_BUDGET = _int_env("HERDR_TRANSCRIPT_PAGE_BUDGET", 160 * 1024)
+# High enough that real assistant markdown replies are not cut off mid-answer.
+TEXT_LIMIT = _int_env("HERDR_TRANSCRIPT_TEXT_LIMIT", 65536)
+TOOL_TEXT_LIMIT = 400
+TOOL_OUTPUT_LIMIT = 4000
 
 
 def _roots_env(name, default):
@@ -127,8 +132,8 @@ def _first_line(text):
 # and keeps the tail from crowding out the rest of the page -- a diff spends from the same
 # PAGE_TEXT_BUDGET the prose does. A Write is the other shape: one side only, median 90 lines and
 # up to 1,529, so it is always the head of the file rather than all of it.
-DIFF_MAX_LINES = 40
-DIFF_MAX_CHARS = 2000
+DIFF_MAX_LINES = 120
+DIFF_MAX_CHARS = 8000
 DIFF_CONTEXT = 3
 # The gap between two hunks. Not "@@ -1,4 +1,6 @@": see _diff_lines.
 DIFF_GAP = "..."
@@ -155,6 +160,92 @@ def _diff_lines(old, new):
                 out.append(DIFF_GAP)
             continue
         out.append(line)
+    return out
+
+
+def _codex_patch_parse(patch_text):
+    """Parse Codex `apply_patch` (`*** Begin Patch` ... `*** End Patch`) into (files, diff_lines)."""
+    if not isinstance(patch_text, str):
+        return [], []
+    begin = patch_text.find("*** Begin Patch")
+    if begin == -1:
+        return [], []
+    body = patch_text[begin:]
+    end = body.find("*** End Patch")
+    if end != -1:
+        body = body[:end]
+    files, lines = [], []
+    mode = None
+    for raw in body.splitlines()[1:]:
+        if raw.startswith("*** Update File: "):
+            path = raw[len("*** Update File: "):].strip().rstrip("*").strip()
+            if path:
+                files.append(path)
+            if lines:
+                lines.append(DIFF_GAP)
+            mode = "update"
+        elif raw.startswith("*** Add File: "):
+            path = raw[len("*** Add File: "):].strip().rstrip("*").strip()
+            if path:
+                files.append(path)
+            if lines:
+                lines.append(DIFF_GAP)
+            mode = "add"
+        elif raw.startswith("*** Delete File: "):
+            path = raw[len("*** Delete File: "):].strip().rstrip("*").strip()
+            if path:
+                files.append(path)
+            if lines:
+                lines.append(DIFF_GAP)
+            mode = "delete"
+        elif raw.startswith("*** Move to: "):
+            dest = raw[len("*** Move to: "):].strip().rstrip("*").strip()
+            if dest and files:
+                files[-1] = f"{files[-1]} → {dest}"
+        elif raw.startswith("*** End of File"):
+            continue
+        elif raw.startswith("@@"):
+            if lines and lines[-1] != DIFF_GAP:
+                lines.append(DIFF_GAP)
+        elif mode in ("update", "add", "delete"):
+            if raw.startswith(("+", "-", " ")):
+                lines.append(raw)
+            elif mode == "add" and raw:
+                lines.append("+" + raw)
+    return files, lines
+
+
+def _clip_diff_lines(lines):
+    if not lines:
+        return None
+    # Counted before clipping, so the header stays true when the body is cut.
+    added = sum(1 for line in lines if line.startswith("+"))
+    removed = sum(1 for line in lines if line.startswith("-"))
+    clipped = False
+    if len(lines) > DIFF_MAX_LINES:
+        lines = lines[:DIFF_MAX_LINES]
+        clipped = True
+    text = "\n".join(lines)
+    if len(text) > DIFF_MAX_CHARS:
+        text = text[:DIFF_MAX_CHARS]
+        clipped = True
+    return text, added, removed, clipped
+
+
+def _unified_diff_lines(diff_text):
+    """Extract `-`/`+`/context/`...` lines from a standard unified diff string."""
+    if not isinstance(diff_text, str) or not diff_text.strip():
+        return []
+    out = []
+    for raw in diff_text.splitlines():
+        if raw.startswith(("diff --git ", "index ", "--- ", "+++ ", "new file mode", "deleted file mode")):
+            continue
+        if raw.startswith("@@"):
+            if out and out[-1] != DIFF_GAP:
+                out.append(DIFF_GAP)
+            continue
+        if raw.startswith(("+", "-", " ")):
+            out.append(raw)
     return out
 
 
@@ -192,22 +283,14 @@ def _tool_diff(name, args):
         lines = ["+" + line for line in args["Content"].splitlines()]
     elif name == "write_to_file" and isinstance(args.get("CodeContent"), str):
         lines = ["+" + line for line in args["CodeContent"].splitlines()]
+    elif name == "apply_patch" or (
+        isinstance(args.get("command"), str) and "*** Begin Patch" in args["command"]
+    ):
+        patch_src = args.get("patch") or args.get("input") or args.get("command") or ""
+        _, lines = _codex_patch_parse(patch_src)
     else:
         return None
-    if not lines:
-        return None
-    # Counted before clipping, so the header stays true when the body is cut.
-    added = sum(1 for line in lines if line.startswith("+"))
-    removed = sum(1 for line in lines if line.startswith("-"))
-    clipped = False
-    if len(lines) > DIFF_MAX_LINES:
-        lines = lines[:DIFF_MAX_LINES]
-        clipped = True
-    text = "\n".join(lines)
-    if len(text) > DIFF_MAX_CHARS:
-        text = text[:DIFF_MAX_CHARS]
-        clipped = True
-    return text, added, removed, clipped
+    return _clip_diff_lines(lines)
 
 
 # ---------------------------------------------------------------------------- claude parser
@@ -242,19 +325,45 @@ def _turn(row, role, text, index, limit=TEXT_LIMIT):
 
 
 # The argument that says what a call was about, in the order we would rather have it. Read off the
-# real input shapes: Bash carries `command`, Edit/Read/Write `file_path`, Grep `pattern`, and the
-# rest fall back to their own JSON.
-TOOL_TARGET_KEYS = ("command", "file_path", "path", "pattern", "query", "url", "description",
+# real input shapes: Bash carries `command`, Codex exec_command carries `cmd`, Edit/Read/Write
+# `file_path`, Grep `pattern`, and the rest fall back to their own JSON.
+TOOL_TARGET_KEYS = ("command", "cmd", "file_path", "path", "pattern", "query", "url", "description",
                     "prompt", "notebook_path", "skill")
+
+
+def _command_arg_text(value):
+    if isinstance(value, str) and value.strip():
+        return " ".join(value.split())
+    if isinstance(value, list) and value and all(isinstance(part, str) for part in value):
+        if len(value) >= 3 and os.path.basename(value[0]) in {"bash", "sh", "zsh"} and value[1] in {"-c", "-lc"}:
+            inner = " ".join(value[2].split())
+            if inner:
+                return inner
+        return " ".join(" ".join(value).split())
+    return ""
 
 
 def _tool_target(args):
     """The one argument worth showing next to the tool's name, flattened to a single line."""
     if not isinstance(args, dict):
         return ""
+    for patch_key in ("patch", "input", "command"):
+        raw_patch = args.get(patch_key)
+        if isinstance(raw_patch, str) and "*** Begin Patch" in raw_patch:
+            files, _ = _codex_patch_parse(raw_patch)
+            if files:
+                return ", ".join(files[:3]) + (f" (+{len(files) - 3})" if len(files) > 3 else "")
+    if isinstance(args.get("questions"), list):
+        for item in args["questions"]:
+            if isinstance(item, dict) and isinstance(item.get("question"), str) and item["question"].strip():
+                return " ".join(item["question"].split())
     for key in TOOL_TARGET_KEYS:
         value = args.get(key)
-        if isinstance(value, str) and value.strip():
+        if key in ("command", "cmd"):
+            cmd = _command_arg_text(value)
+            if cmd:
+                return cmd
+        elif isinstance(value, str) and value.strip():
             return " ".join(value.split())
     try:
         return " ".join(json.dumps(args, ensure_ascii=False).split())
@@ -289,7 +398,27 @@ def _annotate_tool(turn, block):
             turn["diff_clipped"] = True
 
 
-def _fold_tool_result(block, tool_turns):
+_OUTPUT_DETAIL_TOOLS = frozenset({
+    "bash", "exec", "exec_command", "shell", "run_command", "local_shell_call",
+    "commandexecution", "command_status", "write_stdin",
+})
+
+
+def _attach_tool_output(turn, body, is_error=False):
+    """Keep multi-line command/error output expandable instead of discarding lines 2..N."""
+    if not isinstance(body, str) or not body.strip() or turn.get("diff"):
+        return
+    tool = (turn.get("tool") or "").strip().lower()
+    if not is_error and tool not in _OUTPUT_DETAIL_TOOLS:
+        return
+    cleaned, _ = clip(body, TOOL_OUTPUT_LIMIT)
+    if not cleaned:
+        return
+    if "\n" in cleaned or len(cleaned) > 120:
+        turn["output"] = cleaned
+
+
+def _fold_tool_result(block, tool_turns, raw_output=None):
     """Attach a tool_result to the tool_use turn it answers instead of making it its own turn."""
     turn = tool_turns.get(block.get("tool_use_id"))
     if turn is None:
@@ -302,14 +431,16 @@ def _fold_tool_result(block, tool_turns):
         )
     if not isinstance(body, str):
         body = ""
-    marker = "!" if block.get("is_error") else "→"
+    is_error = bool(block.get("is_error"))
+    marker = "!" if is_error else "→"
     head = _first_line(body)
-    if block.get("is_error"):
+    if is_error:
         turn["error"] = True
         # Duplicated from `text` on purpose, and only on the failures: a client showing the reason
         # a call failed should not have to split the summary sentence back apart to find it.
         turn["result"] = head[:TOOL_TEXT_LIMIT]
-    if not head and not block.get("is_error"):
+    _attach_tool_output(turn, raw_output if isinstance(raw_output, str) else body, is_error=is_error)
+    if not head and not is_error:
         return
     turn["text"], turn["truncated"] = clip(f"{turn['text']} {marker} {head or 'error'}", TOOL_TEXT_LIMIT)
 
@@ -417,11 +548,29 @@ def _parse_system(row, turns):
         turns.append(_turn(row, "note", content, 0))
 
 
+def _norm_prompt(text):
+    return " ".join(str(text or "").split())
+
+
+def _claude_queue_content(raw_content):
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        pieces = [
+            block.get("text") for block in raw_content
+            if isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str) and block["text"].strip()
+        ]
+        return "\n".join(pieces)
+    return ""
+
+
 def parse_claude(lines):
     """(turns, title) from an iterable of JSONL lines. Oldest first."""
     turns = []
     tool_turns = {}
     seen_rows = set()
+    queued = []
     title = ""
     for raw in lines:
         raw = raw.strip()
@@ -449,13 +598,55 @@ def parse_claude(lines):
         if row_type == "assistant":
             _parse_assistant(row, turns, tool_turns)
         elif row_type == "user":
+            before = len(turns)
             _parse_user(row, turns, tool_turns)
+            if queued and len(turns) > before:
+                for added in turns[before:]:
+                    if added["role"] == "user" and queued and _norm_prompt(added["text"]) == queued[0]["norm"]:
+                        queued.pop(0)
         elif row_type == "system":
             _parse_system(row, turns)
+        elif row_type == "queue-operation":
+            op = row.get("operation")
+            if op == "enqueue":
+                text = _claude_queue_content(row.get("content"))
+                role, cleaned = classify_user_text(text) if text.strip() else (None, "")
+                if role == "user" and cleaned:
+                    queued.append({
+                        "delivery_id": row.get("deliveryId") or "",
+                        "command_uuid": row.get("commandUuid") or "",
+                        "text": cleaned,
+                        "norm": _norm_prompt(cleaned),
+                        "ts": row.get("timestamp") or "",
+                    })
+            elif op == "dequeue":
+                if queued:
+                    queued.pop(0)
+            elif op == "remove" and queued:
+                delivery_id = row.get("deliveryId") or ""
+                command_uuid = row.get("commandUuid") or ""
+                text = _claude_queue_content(row.get("content"))
+                role, cleaned = classify_user_text(text) if text.strip() else (None, "")
+                norm = _norm_prompt(cleaned) if role == "user" and cleaned else ""
+                match = next((
+                    i for i, item in enumerate(queued)
+                    if (delivery_id and item["delivery_id"] == delivery_id)
+                    or (command_uuid and item["command_uuid"] == command_uuid)
+                    or (norm and item["norm"] == norm)
+                ), None)
+                if match is not None:
+                    queued.pop(match)
+                elif not delivery_id and not command_uuid and not text.strip():
+                    queued.pop(0)
         elif row_type == "ai-title":
             candidate = row.get("aiTitle")
             if isinstance(candidate, str) and candidate.strip():
                 title = candidate.strip()
+    for q_idx, item in enumerate(queued):
+        digest = hashlib.sha256(f"{q_idx}:{item['ts']}:{item['text']}".encode()).hexdigest()[:12]
+        turn = _turn({"uuid": f"queued-{digest}", "timestamp": item["ts"]}, "user", item["text"], 0)
+        turn["queued"] = True
+        turns.append(turn)
     for index, turn in enumerate(turns):
         if not turn["uuid"] or turn["uuid"].startswith("#"):
             turn["uuid"] = f"turn-{index}"
@@ -468,6 +659,26 @@ def parse_claude(lines):
 # only the canonical response items: message text, function/custom tool calls and their results.
 # Session metadata, developer/system messages, reasoning and streaming events are not turns.
 
+CODEX_EXIT_CODE_RE = re.compile(r"(?:Process exited with code|Exit code:)\s*(-?\d+)")
+CODEX_META_LINE_RE = re.compile(
+    r"^(?:Chunk ID:|Wall time:|Process exited with code\s+-?\d+|Exit code:\s*-?\d+|Original token count:|Output:)\s*$"
+    r"|^(?:Chunk ID:|Wall time:|Original token count:)\s+"
+)
+CODEX_INJECTED_PREFIXES = (
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<user_instructions>",
+    "<skill>",
+    "<external_codex_apps_open_page>",
+)
+CODEX_IMAGE_TAG_RE = re.compile(r"</?image(?:\s+[^>]*)?>", re.IGNORECASE)
+CODEX_QUESTION_REPLY_RE = re.compile(
+    r"^<send_user_message_question_reply[^>]*>\s*(.*?)\s*</send_user_message_question_reply>$",
+    re.S,
+)
+
 
 def _codex_text(content):
     if not isinstance(content, list):
@@ -475,6 +686,51 @@ def _codex_text(content):
     return "\n".join(block["text"] for block in content
                      if isinstance(block, dict) and block.get("type") in ("input_text", "output_text")
                      and isinstance(block.get("text"), str) and block["text"].strip())
+
+
+def _classify_codex_user_text(text):
+    """Filter Codex harness-injected user envelopes so only real human turns become user bubbles."""
+    stripped = text.strip()
+    if not stripped:
+        return None, ""
+    if stripped.startswith(CODEX_INJECTED_PREFIXES):
+        return None, ""
+    if stripped.startswith("<turn_aborted>"):
+        return "note", "Turn interrupted"
+    reply_match = CODEX_QUESTION_REPLY_RE.match(stripped)
+    if reply_match:
+        inner = reply_match.group(1).strip()
+        return ("user", inner) if inner else (None, "")
+    # Bare <image ...> / </image> tags wrap attached images in Codex input blocks; strip them.
+    if stripped.startswith(("<image", "</image>")):
+        cleaned = CODEX_IMAGE_TAG_RE.sub("", stripped).strip()
+        return ("user", cleaned) if cleaned else (None, "")
+    return "user", stripped
+
+
+def _codex_output_head(text):
+    if not isinstance(text, str):
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or CODEX_META_LINE_RE.match(stripped):
+            continue
+        return stripped
+    return ""
+
+
+def _codex_output_body(text):
+    if not isinstance(text, str):
+        return ""
+    lines = text.splitlines()
+    start = 0
+    while start < len(lines):
+        stripped = lines[start].strip()
+        if not stripped or CODEX_META_LINE_RE.match(stripped):
+            start += 1
+            continue
+        break
+    return "\n".join(lines[start:]).strip()
 
 
 def _codex_tool_result(payload, tool_turns):
@@ -491,6 +747,7 @@ def _codex_tool_result(payload, tool_turns):
         if isinstance(decoded, dict) and isinstance(decoded.get("output"), str):
             output = decoded
     failed = False
+    exit_code = None
     if isinstance(output, dict):
         metadata = output.get("metadata")
         exit_code = metadata.get("exit_code") if isinstance(metadata, dict) else None
@@ -498,7 +755,27 @@ def _codex_tool_result(payload, tool_turns):
         output = output.get("output")
     if isinstance(output, list):
         output = _codex_text(output)
-    _fold_tool_result({"tool_use_id": call_id, "content": output, "is_error": failed}, tool_turns)
+    clean_body = ""
+    if isinstance(output, str):
+        if not failed:
+            match = CODEX_EXIT_CODE_RE.search(output[:400])
+            if match:
+                exit_code = int(match.group(1))
+                failed = exit_code != 0
+        clean_body = _codex_output_body(output)
+        head = _codex_output_head(output)
+        output = head if head else (f"exit code {exit_code}" if failed and exit_code is not None else "")
+    _fold_tool_result({"tool_use_id": call_id, "content": output, "is_error": failed},
+                      tool_turns, raw_output=clean_body)
+
+
+def _codex_timestamp_ms(ms):
+    try:
+        ms = int(ms)
+    except (TypeError, ValueError):
+        return ""
+    at = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    return at.strftime("%Y-%m-%dT%H:%M:%S") + f".{ms % 1000:03d}Z"
 
 
 def parse_codex(lines):
@@ -512,7 +789,17 @@ def parse_codex(lines):
             row = json.loads(raw)
         except ValueError:
             continue  # a live rollout can end with a partially written row
-        if not isinstance(row, dict) or row.get("type") != "response_item":
+        if not isinstance(row, dict):
+            continue
+        row_type = row.get("type")
+        if row_type == "compacted":
+            key = hashlib.sha256(raw.encode()).hexdigest()
+            if key not in seen_rows:
+                seen_rows.add(key)
+                turns.append(_turn({"uuid": key, "timestamp": row.get("timestamp")},
+                                   "note", "Compacted conversation", 0))
+            continue
+        if row_type != "response_item":
             continue
         payload = row.get("payload")
         if not isinstance(payload, dict):
@@ -531,13 +818,21 @@ def parse_codex(lines):
             if role not in ("user", "assistant") or payload.get("channel") == "analysis":
                 continue
             text = _codex_text(payload.get("content"))
-            if text:
-                turns.append(_turn(turn_row, role, text, 0))
+            if not text:
+                continue
+            if role == "user":
+                role, text = _classify_codex_user_text(text)
+                if not role or not text:
+                    continue
+            turns.append(_turn(turn_row, role, text, 0))
         elif kind in ("function_call", "custom_tool_call"):
             name = payload.get("name")
             name = name if isinstance(name, str) and name else "tool"
-            args = _pi_tool_args(payload) if kind == "function_call" else {
-                "command": payload.get("input") if isinstance(payload.get("input"), str) else ""}
+            if kind == "function_call":
+                args = _pi_tool_args(payload)
+            else:
+                raw_input = payload.get("input") if isinstance(payload.get("input"), str) else ""
+                args = {"patch": raw_input} if name == "apply_patch" else {"command": raw_input}
             block = {"name": name, "input": args}
             turn = _turn(turn_row, "tool", _tool_summary(block), 0, limit=TOOL_TEXT_LIMIT)
             _annotate_tool(turn, block)
@@ -545,15 +840,284 @@ def parse_codex(lines):
             call_id = payload.get("call_id")
             if isinstance(call_id, str) and call_id:
                 tool_turns[call_id] = turn
+        elif kind == "local_shell_call":
+            action = payload.get("action") if isinstance(payload.get("action"), dict) else {}
+            cmd = action.get("command") or payload.get("command") or ""
+            block = {"name": "shell", "input": {"command": cmd}}
+            turn = _turn(turn_row, "tool", _tool_summary(block), 0, limit=TOOL_TEXT_LIMIT)
+            _annotate_tool(turn, block)
+            turns.append(turn)
+            call_id = payload.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                tool_turns[call_id] = turn
+        elif kind == "web_search_call":
+            action = payload.get("action") if isinstance(payload.get("action"), dict) else {}
+            query = action.get("query") or payload.get("query") or ""
+            block = {"name": "web_search", "input": {"query": query}}
+            turn = _turn(turn_row, "tool", _tool_summary(block), 0, limit=TOOL_TEXT_LIMIT)
+            _annotate_tool(turn, block)
+            turns.append(turn)
         elif kind in ("function_call_output", "custom_tool_call_output"):
             _codex_tool_result(payload, tool_turns)
     return turns, ""
 
 
-def locate_codex(session_value, roots=None):
-    """Find a dated (or older flat) rollout by validated session UUID, never by pane cwd."""
+def _codex_home_for_roots(roots=None):
+    """Derive CODEX_HOME only when a configured root is `<home>/sessions`, keeping test roots isolated."""
     for root in (roots if roots is not None else CODEX_ROOTS):
-        root = os.path.realpath(os.path.expanduser(root))
+        real = os.path.realpath(os.path.expanduser(root))
+        if os.path.basename(real) == "sessions":
+            home = os.path.dirname(real)
+            if os.path.isdir(home):
+                return home
+    return None
+
+
+def _sqlite_ro(path):
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.4)
+
+
+def _codex_local_title(session_value, codex_home):
+    if not codex_home:
+        return ""
+    index_path = os.path.join(codex_home, "session_index.jsonl")
+    if os.path.isfile(index_path):
+        try:
+            with open(index_path, encoding="utf-8", errors="replace") as handle:
+                title = ""
+                for raw in handle:
+                    if session_value not in raw:
+                        continue
+                    try:
+                        row = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("id") == session_value:
+                        candidate = row.get("thread_name") or row.get("title") or ""
+                        if isinstance(candidate, str) and candidate.strip():
+                            title = candidate.strip()
+                if title:
+                    return title
+        except OSError:
+            pass
+    state_db = os.path.join(codex_home, "state_5.sqlite")
+    if os.path.isfile(state_db):
+        try:
+            with _sqlite_ro(state_db) as conn:
+                row = conn.execute(
+                    "SELECT name, title FROM threads WHERE id = ? LIMIT 1", (session_value,)
+                ).fetchone()
+            if row:
+                for candidate in row:
+                    if isinstance(candidate, str) and candidate.strip():
+                        return _first_line(candidate)[:120]
+        except (sqlite3.Error, OSError):
+            pass
+    return ""
+
+
+def _codex_queue_text(payload):
+    if isinstance(payload, str):
+        return payload.strip()
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("text", "prompt", "message"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for key in ("input", "content", "items"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            parts = []
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item.strip())
+                elif isinstance(item, dict):
+                    t = item.get("text")
+                    if isinstance(t, str) and t.strip():
+                        parts.append(t.strip())
+            if parts:
+                return "\n".join(parts)
+    return ""
+
+
+def _codex_queued_turns(session_value, codex_home):
+    if not codex_home:
+        return []
+    queue_db = os.path.join(codex_home, "queue_1.sqlite")
+    if not os.path.isfile(queue_db):
+        return []
+    try:
+        with _sqlite_ro(queue_db) as conn:
+            rows = conn.execute(
+                "SELECT id, payload_json, created_at_ms FROM queued_items "
+                "WHERE thread_id = ? ORDER BY queue_order ASC, created_at_ms ASC",
+                (session_value,),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    turns = []
+    for row_id, payload_json, created_ms in rows:
+        try:
+            payload = json.loads(payload_json) if isinstance(payload_json, str) else payload_json
+        except ValueError:
+            payload = payload_json
+        raw_text = _codex_queue_text(payload)
+        role, cleaned = _classify_codex_user_text(raw_text)
+        if role != "user" or not cleaned:
+            continue
+        turn = _turn(
+            {"uuid": f"codex-queued-{row_id}", "timestamp": _codex_timestamp_ms(created_ms)},
+            "user", cleaned, 0,
+        )
+        turn["queued"] = True
+        turns.append(turn)
+    return turns
+
+
+def _filter_materialized_codex_queue(turns, queued):
+    """Drop stale queue_1.sqlite entries already materialized in the rollout at >= created_at."""
+    if not queued:
+        return []
+    materialized = [
+        (idx, re.sub(r"\s+", " ", (t.get("text") or "").strip()), (t.get("ts") or "")[:19])
+        for idx, t in enumerate(turns)
+        if t.get("role") == "user" and not t.get("queued")
+    ]
+    used = set()
+    remaining = []
+    for item in queued:
+        norm = re.sub(r"\s+", " ", (item.get("text") or "").strip())
+        q_ts = (item.get("ts") or "")[:19]
+        matched = None
+        for idx, u_norm, u_ts in materialized:
+            if idx in used or u_norm != norm:
+                continue
+            if q_ts and u_ts and u_ts < q_ts:
+                continue
+            matched = idx
+            break
+        if matched is not None:
+            used.add(matched)
+            continue
+        remaining.append(item)
+    return remaining
+
+
+def _codex_sqlite_turns(session_value, codex_home):
+    """Read projected Codex turns from `thread_history_1.sqlite` when rollout JSONL is absent."""
+    if not codex_home:
+        return None
+    hist_db = os.path.join(codex_home, "thread_history_1.sqlite")
+    if not os.path.isfile(hist_db):
+        return None
+    try:
+        with _sqlite_ro(hist_db) as conn:
+            rows = conn.execute(
+                "SELECT item_id, item_type, created_at_ms, item_json FROM thread_items "
+                "WHERE thread_id = ? ORDER BY rollout_ordinal ASC",
+                (session_value,),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+    if not rows:
+        return None
+    turns = []
+    for item_id, item_type, created_ms, item_json in rows:
+        try:
+            item = json.loads(item_json)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        turn_row = {"uuid": str(item_id), "timestamp": _codex_timestamp_ms(created_ms)}
+        if item_type == "userMessage":
+            raw = _codex_queue_text({"content": item.get("content")})
+            role, cleaned = _classify_codex_user_text(raw)
+            if role and cleaned:
+                turns.append(_turn(turn_row, role, cleaned, 0))
+        elif item_type == "agentMessage":
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                turns.append(_turn(turn_row, "assistant", text, 0))
+        elif item_type == "plan":
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                turns.append(_turn(turn_row, "assistant", text, 0))
+        elif item_type == "commandExecution":
+            cmd = _command_arg_text(item.get("command"))
+            block = {"name": "exec", "input": {"command": cmd}}
+            turn = _turn(turn_row, "tool", _tool_summary(block), 0, limit=TOOL_TEXT_LIMIT)
+            _annotate_tool(turn, block)
+            exit_code = item.get("exitCode")
+            failed = isinstance(exit_code, int) and exit_code != 0
+            raw_out = item.get("aggregatedOutput") or ""
+            out = _codex_output_head(raw_out)
+            if failed:
+                reason = out or f"exit code {exit_code}"
+                turn["error"] = True
+                turn["result"] = reason[:TOOL_TEXT_LIMIT]
+                turn["text"], turn["truncated"] = clip(f"{turn['text']} ! {reason}", TOOL_TEXT_LIMIT)
+            elif out:
+                turn["text"], turn["truncated"] = clip(f"{turn['text']} \u2192 {out}", TOOL_TEXT_LIMIT)
+            _attach_tool_output(turn, _codex_output_body(raw_out), is_error=failed)
+            turns.append(turn)
+        elif item_type == "fileChange":
+            changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+            for idx, change in enumerate(changes):
+                if not isinstance(change, dict):
+                    continue
+                path = change.get("path") if isinstance(change.get("path"), str) else ""
+                diff_lines = _unified_diff_lines(change.get("diff") or "")
+                summary = f"apply_patch({path})" if path else "apply_patch"
+                turn = _turn(turn_row, "tool", summary, idx, limit=TOOL_TEXT_LIMIT)
+                turn["tool"] = "apply_patch"
+                if path:
+                    turn["target"] = path[:TOOL_TEXT_LIMIT]
+                diff = _clip_diff_lines(diff_lines)
+                if diff:
+                    turn["diff"], turn["added"], turn["removed"], clipped = diff
+                    if clipped:
+                        turn["diff_clipped"] = True
+                if item.get("status") == "failed":
+                    turn["error"] = True
+                turns.append(turn)
+        elif item_type == "mcpToolCall":
+            server = item.get("server") or ""
+            tool_name = item.get("tool") or "mcp"
+            name = f"{server}:{tool_name}" if server else tool_name
+            args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}
+            block = {"name": name, "input": args}
+            turn = _turn(turn_row, "tool", _tool_summary(block), 0, limit=TOOL_TEXT_LIMIT)
+            _annotate_tool(turn, block)
+            if item.get("error") or item.get("status") == "failed":
+                turn["error"] = True
+                err = item.get("error")
+                turn["result"] = (str(err) if err else "error")[:TOOL_TEXT_LIMIT]
+            turns.append(turn)
+        elif item_type == "webSearch":
+            query = item.get("query") or ""
+            block = {"name": "web_search", "input": {"query": query}}
+            turn = _turn(turn_row, "tool", _tool_summary(block), 0, limit=TOOL_TEXT_LIMIT)
+            _annotate_tool(turn, block)
+            turns.append(turn)
+        elif item_type == "contextCompaction":
+            turns.append(_turn(turn_row, "note", "Compacted conversation", 0))
+    return turns, _codex_local_title(session_value, codex_home), False
+
+
+def locate_codex(session_value, roots=None):
+    """Find a dated (or older flat/archived) rollout by validated session UUID, never by pane cwd."""
+    active_roots = roots if roots is not None else CODEX_ROOTS
+    search_roots = []
+    for root in active_roots:
+        real_root = os.path.realpath(os.path.expanduser(root))
+        search_roots.append(real_root)
+        if os.path.basename(real_root) == "sessions":
+            archived = os.path.join(os.path.dirname(real_root), "archived_sessions")
+            if os.path.isdir(archived):
+                search_roots.append(os.path.realpath(archived))
+    for root in search_roots:
         for prefix in (os.path.join("*", "*", "*"), ""):
             pattern = os.path.join(glob.escape(root), prefix, f"rollout-*-{session_value}.jsonl")
             for path in sorted(glob.glob(pattern)):
@@ -955,7 +1519,8 @@ def parse_agy(lines):
             turn = pending_tools.pop(0)
             err_field = row.get("error") if isinstance(row.get("error"), str) else ""
             is_error = row.get("status") == "ERROR" or bool(err_field)
-            head = _agy_generic_head(row.get("content"))
+            raw_content = row.get("content") if isinstance(row.get("content"), str) else ""
+            head = _agy_generic_head(raw_content)
             if is_error:
                 reason = _first_line(err_field) or head or "error"
                 turn["error"] = True
@@ -963,6 +1528,7 @@ def parse_agy(lines):
                 turn["text"], turn["truncated"] = clip(f"{turn['text']} ! {reason}", TOOL_TEXT_LIMIT)
             elif head:
                 turn["text"], turn["truncated"] = clip(f"{turn['text']} \u2192 {head}", TOOL_TEXT_LIMIT)
+            _attach_tool_output(turn, err_field or raw_content, is_error=is_error)
         elif row_type == "ERROR_MESSAGE":
             err = row.get("error") or row.get("content") or ""
             if isinstance(err, str) and err.strip():
@@ -1209,9 +1775,10 @@ def paginate(turns, limit, before, include_tools):
     start, used = end, 0
     while start > floor:
         turn = visible[start - 1]
-        # A diff is payload like any other. Left out of the count, a page of file edits would
-        # quietly ship several times the budget it advertises.
-        cost = len(turn["text"]) + len(turn.get("diff") or "") + TURN_OVERHEAD
+        # A diff or expanded tool output is payload like any other. Left out of the count, a page
+        # of edits or command outputs would quietly ship several times the budget it advertises.
+        cost = (len(turn["text"]) + len(turn.get("diff") or "")
+                + len(turn.get("output") or "") + TURN_OVERHEAD)
         if used + cost > PAGE_TEXT_BUDGET and start < end:
             break  # always yield at least the newest turn, however long it is
         used += cost
@@ -1279,8 +1846,10 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
             log.info("transcript: no reader for harness %r", harness)
         return _unavailable("unsupported", harness)
     locate, parse = entry
+    explicit_path = False
     if not remote and harness in {"claude", "codex"} and "transcript_path" in session:
         reported_path = session["transcript_path"]
+        explicit_path = True
         locate = lambda sid: _locate_reported_transcript(sid, reported_path, harness)
     # Remote lookup needs a harness-specific path, not another harness's glob (or a raw path ref).
     if remote and harness not in {"claude", "codex"}:
@@ -1295,7 +1864,7 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
         if remote:
             parsed = _load_remote(value, parse, remote, ssh_args, remote_runner, harness=harness)
         else:
-            parsed = _load_local(value, locate, parse)
+            parsed = _load_local(value, locate, parse, harness=harness, explicit_path=explicit_path)
     except Exception:
         if log:
             log.exception("transcript read failed for session %s (remote=%s)", value, remote)
@@ -1316,21 +1885,57 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
     }
 
 
-def _load_local(value, locate, parse):
+def _file_stamp(path):
+    try:
+        info = os.stat(path)
+        return (info.st_size, info.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _load_local(value, locate, parse, harness="", explicit_path=False):
     path = locate(value)
+    codex_home = _codex_home_for_roots() if harness == "codex" else None
     if not path:
+        if harness == "codex" and not explicit_path and codex_home:
+            hist_db = os.path.join(codex_home, "thread_history_1.sqlite")
+            queue_db = os.path.join(codex_home, "queue_1.sqlite")
+            db_stamp = _file_stamp(hist_db)
+            if db_stamp is not None:
+                key = (None, "codex-sqlite", value)
+                fingerprint = (db_stamp, _file_stamp(hist_db + "-wal"), _file_stamp(queue_db), _file_stamp(queue_db + "-wal"))
+                cached = cache_get(key, fingerprint)
+                if cached is not None:
+                    return cached
+                parsed = _codex_sqlite_turns(value, codex_home)
+                if parsed is None:
+                    return None
+                turns, title, file_truncated = parsed
+                queued = _filter_materialized_codex_queue(turns, _codex_queued_turns(value, codex_home))
+                if queued:
+                    turns = [*turns, *queued]
+                parsed = (turns, title, file_truncated)
+                cache_put(key, fingerprint, parsed)
+                return parsed
         return None
     stat = os.stat(path)
     key = (None, path)
     fingerprint = (stat.st_size, stat.st_mtime_ns)
     cached = cache_get(key, fingerprint)
     if cached is not None:
-        return cached
-    lines, file_truncated = read_local(path)
-    turns, title = parse(lines)
-    parsed = (turns, title, file_truncated)
-    cache_put(key, fingerprint, parsed)
-    return parsed
+        turns, title, file_truncated = cached
+    else:
+        lines, file_truncated = read_local(path)
+        turns, title = parse(lines)
+        if harness == "codex" and not title and codex_home:
+            title = _codex_local_title(value, codex_home)
+        cached = (turns, title, file_truncated)
+        cache_put(key, fingerprint, cached)
+    if harness == "codex" and codex_home:
+        queued = _filter_materialized_codex_queue(turns, _codex_queued_turns(value, codex_home))
+        if queued:
+            turns = [*turns, *queued]
+    return turns, title, file_truncated
 
 
 def _load_remote(value, parse, remote, ssh_args, remote_runner, harness="claude"):

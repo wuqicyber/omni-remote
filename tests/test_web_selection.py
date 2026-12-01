@@ -451,7 +451,6 @@ class WebMirrorPatchTests(unittest.TestCase, _Selecting):
           handleMessage(s);
           ws = {readyState: 1, send: () => {}};
           openTerminal('wB:pH');
-          setTerminalLayout('reading');
           clearInterval(refreshInterval);
         }""", SNAPSHOT)
 
@@ -652,14 +651,30 @@ class WebMirrorPatchTests(unittest.TestCase, _Selecting):
         self.assertLessEqual(result["height"], result["lineHeight"] + 1)
         self.assertTrue(result["captionFits"])
         self.assertFalse(result["overflows"])
-        self.page.locator("#termDisplay summary").click()
-        self.page.get_by_role("button", name="Original layout").click()
-        try:
-            self.assertTrue(self.page.eval_on_selector(
-                "#termContent", "e => e.scrollWidth > e.clientWidth"))
-        finally:
-            self.page.get_by_role("button", name="Phone reading").click()
-            self.page.locator("#termDisplay summary").click()
+        self.assertEqual(self.page.eval_on_selector("#termContent", "e => getComputedStyle(e).overflowX"), "hidden")
+        self.assertEqual(self.page.locator("#termDisplay .term-layout-choice").count(), 0)
+
+    def test_codex_wide_split_and_padded_rows_never_overflow_horizontally(self):
+        split = "• Edited relay/transcript.py" + " " * 32 + "│ 46   def parse_codex(path):" + " " * 40
+        padded = "  › Summarize changes" + " " * 110
+        blank = " " * 154
+        plain = "\n".join([split, padded, blank])
+        self.patch(plain)
+        result = self.page.eval_on_selector("#termContent", """e => ({
+          text: e.textContent,
+          overflowX: getComputedStyle(e).overflowX,
+          overflow: e.scrollWidth - e.clientWidth,
+          blankHeight: e.children[2].getBoundingClientRect().height,
+          lineHeight: parseFloat(getComputedStyle(e).lineHeight),
+          classes: [...e.children].map(c => c.className),
+        })""")
+        self.assertEqual(result["text"], plain)
+        self.assertEqual(result["overflowX"], "hidden")
+        self.assertLessEqual(result["overflow"], 0)
+        self.assertLessEqual(result["blankHeight"], result["lineHeight"] + 1)
+        self.assertIn("term-col-line", result["classes"][0])
+        self.assertIn("term-padded-line", result["classes"][1])
+        self.assertIn("term-blank-pad", result["classes"][2])
 
     def test_an_unchanged_tick_does_not_yank_the_scroll_either(self):
         """The fix-up below the patch pins an unscrolled mirror to the bottom. Running it on a tick

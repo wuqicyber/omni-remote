@@ -259,6 +259,7 @@ function toggleComposeDrawer(forceOpen) {
     }
     area.focus();
   }
+  if (typeof positionHistoryPanel === 'function') positionHistoryPanel();
 }
 
 function hideComposeDrawer() {
@@ -294,15 +295,12 @@ function updateTermSourceBadge(pane) {
 
 // ---- Terminal Display Controls -------------------------------------------
 
-const TERM_LAYOUT_KEY = 'omni_terminal_layout';
-const CORE_TERM_LAYOUT_KEY = 'omni_core_terminal_layout';
-const TERM_LAYOUTS = ['auto', 'original', 'reading'];
 const TERM_SIZE_KEY = 'omni_term_size';
 const TERM_KEYS = [
   ['Escape', 'Esc'], ['Tab', 'Tab'], ['ctrl+c', 'Ctrl+C'], ['Up', '↑', 'Up arrow'],
-  ['Down', '↓', 'Down arrow'], ['Enter', '⏎', 'Enter'], ['Left', '←', 'Left arrow'],
-  ['Right', '→', 'Right arrow'], ['PageUp', 'PgUp'], ['PageDown', 'PgDn'],
-  ['Home', 'Home'], ['End', 'End'],
+  ['Down', '↓', 'Down arrow'], ['Enter', '⏎', 'Enter'], ['shift+Tab', '⇧Tab', 'Shift+Tab'],
+  ['Left', '←', 'Left arrow'], ['Right', '→', 'Right arrow'], ['PageUp', 'PgUp'],
+  ['PageDown', 'PgDn'], ['Home', 'Home'], ['End', 'End'],
 ];
 const TERM_KEYS_DEFAULT = TERM_KEYS.slice(0, 6).map(([key]) => key);
 const TERM_KEYS_PREF = 'omni_quick_keys';
@@ -363,72 +361,43 @@ function initQuickKeys() {
 function closeTermDisplay() {
   document.getElementById('termDisplay').open = false;
 }
-let termLayout = 'auto';
-let coreTermLayout = null;
 let termFontPx = null;
 
 try {
-  const layout = localStorage.getItem(TERM_LAYOUT_KEY);
-  if (TERM_LAYOUTS.includes(layout)) termLayout = layout;
-  else {
-    // The old switch was global. Keep an explicit choice without carrying over its default.
-    const wrap = localStorage.getItem('omni_term_wrap');
-    if (wrap === '0') termLayout = 'original';
-    else if (wrap === '1') termLayout = 'reading';
-  }
-  const coreLayout = localStorage.getItem(CORE_TERM_LAYOUT_KEY);
-  if (TERM_LAYOUTS.includes(coreLayout)) coreTermLayout = coreLayout;
   const savedPx = parseFloat(localStorage.getItem(TERM_SIZE_KEY) || '');
   if (savedPx >= 10 && savedPx <= 18) termFontPx = savedPx;
   const keys = JSON.parse(localStorage.getItem(TERM_KEYS_PREF) || 'null');
   if (Array.isArray(keys)) chosenQuickKeys = new Set(keys);
 } catch (e) {}
 
-function terminalLayoutFor(pane) {
-  return sourceOf(pane) === 'herdr-core' ? (coreTermLayout || termLayout) : termLayout;
-}
-
-function terminalShouldWrap(pane = paneById(activePane)) {
-  if (isLiveConversation()) return true;
-  const layout = terminalLayoutFor(pane);
-  if (layout !== 'auto') return layout === 'reading';
-  return !pane?.agent || /^(?:agy|antigravity(?:[ _-]cli)?)$/i.test(pane.agent);
+// Mobile terminals always wrap to screen width and never scroll sideways.
+function terminalShouldWrap() {
+  return true;
 }
 
 function applyTerminalLayout(pane = paneById(activePane)) {
   const el = document.getElementById('termContent');
-  const wrapped = terminalShouldWrap(pane);
-  const changed = wrapped !== el.classList.contains('wrapped');
+  const changed = !el.classList.contains('wrapped');
   if (changed) {
-    el.classList.toggle('wrapped', wrapped);
+    el.classList.add('wrapped');
     el.scrollLeft = 0;
   }
-  const layout = terminalLayoutFor(pane);
-  for (const button of document.querySelectorAll('#termDisplay [data-term-layout]')) {
-    const pressed = String(button.dataset.termLayout === layout);
-    if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
-  }
-  const hint = document.getElementById('termLayoutHint');
-  const text = tr(wrapped ? 'Lines wrap to fit the screen.' : 'Swipe sideways to see all columns.');
-  if (hint.textContent !== text) hint.textContent = text;
   const core = pane && sourceOf(pane) === 'herdr-core';
   const bar = document.getElementById('coreScreenBar');
-  bar.hidden = !core;
-  if (core) {
-    const title = tr(pane.agent ? 'Live terminal screen' : 'Terminal output');
-    const caption = document.getElementById('coreScreenLabel');
-    if (caption.textContent !== title) caption.textContent = title;
-    const button = document.getElementById('coreScreenLayout');
-    button.dataset.nextLayout = wrapped ? 'original' : 'reading';
-    const action = tr(wrapped ? 'Original layout' : 'Phone reading');
-    if (button.textContent !== action) button.textContent = action;
+  if (bar) {
+    bar.hidden = !core;
+    if (core) {
+      const title = tr(pane.agent ? 'Live terminal screen' : 'Terminal output');
+      const caption = document.getElementById('coreScreenLabel');
+      if (caption && caption.textContent !== title) caption.textContent = title;
+    }
   }
   return changed;
 }
 
 function refreshForLayoutChange(pane) {
   if (!applyTerminalLayout(pane)) return;
-  resetPaneReadWindow();  // A slow response for the other layout must not repaint this one.
+  resetPaneReadWindow();
   if (paneContentMode() === 'terminal') refreshPane();
 }
 
@@ -437,16 +406,6 @@ function applyTermDisplayPrefs() {
   const el = document.getElementById('termContent');
   if (termFontPx !== null) el.style.setProperty('--term-size', `${termFontPx}px`);
   document.getElementById('termFontValue').textContent = getComputedStyle(el).fontSize;
-}
-
-function setTerminalLayout(layout) {
-  const pane = paneById(activePane);
-  if (!TERM_LAYOUTS.includes(layout) || layout === terminalLayoutFor(pane)) return;
-  const core = sourceOf(pane) === 'herdr-core';
-  if (core) coreTermLayout = layout; else termLayout = layout;
-  try { localStorage.setItem(core ? CORE_TERM_LAYOUT_KEY : TERM_LAYOUT_KEY, layout); } catch (e) {}
-  hideSearch();  // Search keeps a DOM snapshot of the previous representation.
-  refreshForLayoutChange(pane);
 }
 
 function stepTermFontSize(delta) {

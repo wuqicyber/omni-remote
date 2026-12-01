@@ -5,6 +5,8 @@
 # ///
 """herdr-remote relay — polls herdr, accepts push events (HTTP POST + WebSocket + UDP), broadcasts to clients."""
 import asyncio, base64, binascii, hashlib, json, logging, os, re, secrets, shlex, shutil, signal, socket, subprocess, tempfile, threading, time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 try:
     from websockets.asyncio.server import serve
@@ -260,7 +262,7 @@ SUBAGENT_OPTIONS = ["approve all pending", "configure individually", "exit (canc
 CHROME_RE = re.compile(
     r"^[\s\u2500\u2501\u2550_\u2014\u2502|\u25d4\u25d1\u25d5\u25cf\s]+$"
     r"|Kiro\s[\u00b7\u2022]"
-    r"|esc to cancel"
+    r"|(?<!enter to confirm or )esc to cancel"
     r"|type to queue"
     r"|^\s*[\u25d4\u25d1\u25d5\u25cf]\s+(Shell|Bash)"
 )
@@ -308,6 +310,10 @@ pane_remote_map = {}
 # rather than broadcast: it is the transcript lookup key, and no client needs to know a session
 # uuid to ask for that pane's history.
 pane_session_map = {}
+# Follow-up prompts delivered to an agent pane that are still waiting in the agent's queue and
+# have not yet appeared as materialized `user` turns in its transcript. Universal across all CLIs.
+pending_agent_prompts = {}
+last_history_user_uuids = {}
 known_panes = set()
 # pane_id -> the record broadcast for a non-agent pane. Separate from agent_cache because the
 # handlers need to tell the two apart: a shell pane has no question to detect, no approval to
@@ -1382,6 +1388,12 @@ def list_panes_from_host(remote=None):
     agent_names = get_agent_names(remote=remote) if panes else {}
 
     agents, shells = [], []
+    local_codex_cwds = Counter(
+        os.path.realpath(p.get("cwd", ""))
+        for p in panes
+        if remote is None and p.get("agent") == "codex"
+        and isinstance(p.get("cwd"), str) and os.path.isabs(p.get("cwd", ""))
+    )
     for order, p in enumerate(panes):
         # The ids are copied verbatim out of herdr -- over SSH for every HERDR_REMOTES target --
         # and land inside quoted strings in clients that do no escaping of their own. A pane
@@ -1400,6 +1412,14 @@ def list_panes_from_host(remote=None):
                 shells.append(shell_pane_record(p, host_label, remote, order))
             continue
         session = pane_session_ref(p)
+        if session is None and remote is None and p.get("agent") == "codex":
+            cwd_raw = p.get("cwd", "")
+            if isinstance(cwd_raw, str) and os.path.isabs(cwd_raw):
+                session = backends._probe_codex_daemon_session(
+                    cwd_raw,
+                    p.get("terminal_title_stripped") or "",
+                    same_cwd_count=local_codex_cwds[os.path.realpath(cwd_raw)],
+                )
         refs[p["pane_id"]] = uploads.ref_key(session)
         if session:
             pane_session_map[p["pane_id"]] = session
@@ -1688,6 +1708,8 @@ def update_pane_maps(agents, shells=None):
             activity_forget(pane_host(pane_id), pane_id)
             pane_remote_map.pop(pane_id, None)
             pane_session_map.pop(pane_id, None)
+            pending_agent_prompts.pop(pane_id, None)
+            last_history_user_uuids.pop(pane_id, None)
             last_statuses.pop(pane_id, None)
             last_blocked_prompts.pop(pane_id, None)
             agent_cache.pop(pane_id, None)
@@ -1725,6 +1747,8 @@ def reset_pane_state():
     reply_panes.clear()
     last_statuses.clear()
     last_blocked_prompts.clear()
+    pending_agent_prompts.clear()
+    last_history_user_uuids.clear()
     _session_list_cache.clear()
     while True:
         try:
@@ -3804,6 +3828,135 @@ def prompt_delivery(pane_id, text, **routing):
     return backends.Delivery.UNCONFIRMED
 
 
+def _pending_session_key(pane_id):
+    extra = backends.backend_of(pane_id)
+    if extra:
+        meta = backends.get_pane_meta(pane_id) or {}
+        return meta.get("chat_target") or uploads.ref_key(meta.get("session_ref"))
+    return uploads.ref_key(pane_session_map.get(pane_id))
+
+
+def _record_pending_prompt(pane_id, text, request_id=None):
+    if not isinstance(text, str) or not text.strip() or pane_id in shell_pane_map:
+        return
+    session_key = _pending_session_key(pane_id)
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    floor_iso = (now_dt - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    prev = last_history_user_uuids.get(pane_id)
+    baseline_uuids = prev[1] if prev and prev[0] == session_key else None
+    entries = pending_agent_prompts.setdefault(pane_id, [])
+    entries[:] = [e for e in entries if e["session_key"] == session_key][-19:]
+    ident = request_id if isinstance(request_id, str) and request_id else f"q-{int(now_dt.timestamp() * 1000)}-{len(entries)}"
+    entries.append({
+        "id": ident,
+        "session_key": session_key,
+        "text": text,
+        "norm": transcript._norm_prompt(text),
+        "ts": now_iso,
+        "ts_floor": floor_iso,
+        "sent_mono": time.monotonic(),
+        "baseline_uuids": baseline_uuids,
+        "seen_working": (agent_cache.get(pane_id) or {}).get("status") == "working",
+        "idle_since": None,
+        "slash": text.lstrip().startswith("/"),
+    })
+
+
+def _merge_pending_prompts(pane_id, session_key, body):
+    messages = body.get("messages") or []
+    user_uuids = frozenset(
+        m["uuid"] for m in messages
+        if isinstance(m, dict) and m.get("role") == "user" and not m.get("queued") and m.get("uuid")
+    )
+    last_history_user_uuids[pane_id] = (session_key, user_uuids)
+    entries = pending_agent_prompts.get(pane_id)
+    if not entries:
+        return body
+    now = time.monotonic()
+    status = (agent_cache.get(pane_id) or {}).get("status", "")
+    materialized = [
+        (m.get("uuid"), transcript._norm_prompt(m.get("text", "")), m.get("ts") or "")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "user" and not m.get("queued")
+    ]
+    native_queued = Counter(
+        transcript._norm_prompt(m.get("text", ""))
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "user" and m.get("queued")
+    )
+    claimed_uuids = set()
+    remaining = []
+    extra_turns = []
+    for entry in entries:
+        if entry["session_key"] != session_key:
+            continue
+        if status == "working":
+            entry["seen_working"] = True
+            entry["idle_since"] = None
+        elif status in ("idle", "done") and entry["idle_since"] is None:
+            entry["idle_since"] = now
+        matched_uuid = None
+        baseline = entry["baseline_uuids"]
+        for uuid, norm, ts in materialized:
+            if uuid in claimed_uuids or norm != entry["norm"]:
+                continue
+            if baseline is not None:
+                if uuid not in baseline:
+                    matched_uuid = uuid
+                    break
+            elif not ts or ts >= entry["ts_floor"]:
+                matched_uuid = uuid
+                break
+        if matched_uuid is not None:
+            claimed_uuids.add(matched_uuid)
+            continue
+        if entry["slash"] and entry["idle_since"] is not None and now - entry["idle_since"] > 8.0:
+            continue
+        if entry["seen_working"] and entry["idle_since"] is not None and now - entry["idle_since"] > 20.0:
+            continue
+        remaining.append(entry)
+        if native_queued.get(entry["norm"], 0) > 0:
+            native_queued[entry["norm"]] -= 1
+            continue
+        clipped, truncated = transcript.clip(entry["text"], transcript.TEXT_LIMIT)
+        if clipped:
+            extra_turns.append({
+                "uuid": f"pending-{entry['id']}",
+                "role": "user",
+                "text": clipped,
+                "ts": entry["ts"],
+                "truncated": truncated,
+                "queued": True,
+                "dismissible": True,
+            })
+    if remaining:
+        pending_agent_prompts[pane_id] = remaining
+    else:
+        pending_agent_prompts.pop(pane_id, None)
+    if not extra_turns:
+        return body
+    return {
+        **body,
+        "messages": [*messages, *extra_turns],
+        "total": int(body.get("total", len(messages))) + len(extra_turns),
+    }
+
+
+def _dismiss_pending_prompt(pane_id, uuid):
+    entries = pending_agent_prompts.get(pane_id)
+    if not entries or not isinstance(uuid, str):
+        return False
+    kept = [e for e in entries if f"pending-{e['id']}" != uuid]
+    if len(kept) == len(entries):
+        return False
+    if kept:
+        pending_agent_prompts[pane_id] = kept
+    else:
+        pending_agent_prompts.pop(pane_id, None)
+    return True
+
+
 async def handle_pane_reply(msg, ip, device):
     command, pane_id = msg["type"], msg.get("pane_id")
     targeted = not REPLY_TARGET_FIELDS.isdisjoint(msg)
@@ -3865,13 +4018,22 @@ async def handle_pane_reply(msg, ip, device):
         log.info("Agent prompt from %s (%s): pane=%s text=%r", ip, device, pane_id, text[:100])
         audit("agent_prompt", ip, device, pane_id, f"text={text[:100]!r}")
         if not backend:
-            return delivery_reply(await asyncio.to_thread(prompt_delivery, pane_id, text, **routing))
+            delivery = await asyncio.to_thread(prompt_delivery, pane_id, text, **routing)
+            if delivery is backends.Delivery.DELIVERED:
+                _record_pending_prompt(pane_id, text, request_id)
+            return delivery_reply(delivery)
         if targeted:
-            return delivery_reply(await asyncio.to_thread(
+            delivery = await asyncio.to_thread(
                 backends.send_text_result, pane_id, text, True, pane_kind=kind,
                 chat_target=pane.get("chat_target"),
-            ))
-        return result(await asyncio.to_thread(backends.send_text, pane_id, text, True))
+            )
+            if delivery is backends.Delivery.DELIVERED:
+                _record_pending_prompt(pane_id, text, request_id)
+            return delivery_reply(delivery)
+        ok = await asyncio.to_thread(backends.send_text, pane_id, text, True)
+        if ok:
+            _record_pending_prompt(pane_id, text, request_id)
+        return result(ok)
 
     if kind == "shell":
         # Plain shell commands deliberately skip the question guard, but a browser reply with
@@ -4246,6 +4408,8 @@ async def handle_client(ws):
                                or (backends.get_pane_meta(pane_id) or {}).get("chat_target") != target):
                     await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
                     continue
+                if not before and not body.get("unavailable"):
+                    body = _merge_pending_prompts(pane_id, _pending_session_key(pane_id), body)
                 if correlated and not before and not body.get("unavailable"):
                     # Compare the whole latest page, not just its last UUID: earlier turns and
                     # tool results can be edited without appending to the transcript.
@@ -4255,7 +4419,12 @@ async def handle_client(ws):
                         await ws.send(json.dumps({**reply, "not_modified": True}))
                         continue
                     reply["revision"] = revision
-                await ws.send(json.dumps({**reply, **body}))
+                await ws.send(json.dumps({**reply, **body}, ensure_ascii=False))
+            elif msg_type == "dismiss_queued":
+                pane_id = msg.get("pane_id")
+                uuid = msg.get("uuid")
+                if isinstance(pane_id, str) and pane_id in known_panes:
+                    _dismiss_pending_prompt(pane_id, uuid)
             elif msg_type == "send_keys":
                 pane_id = msg["pane_id"]
                 request_id = msg.get("request_id")
@@ -4634,7 +4803,7 @@ async def main():
         # backgrounded tab and the pong lands late, so the server hangs up on a client that is
         # fine. Keep pinging (it holds the proxy path open) but give the pong room.
         server = await serve(handle_client, RELAY_HOST, WS_PORT, process_request=process_request,
-                             ping_interval=20, ping_timeout=90)
+                             ping_interval=20, ping_timeout=90, max_size=4 * 1024 * 1024)
         hosts = ["local"] + REMOTES
         log.info("herdr-remote relay on %s:%d (WebSocket + HTTP POST)", RELAY_HOST, WS_PORT)
         if VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY and VAPID_SUBJECT_IS_DEFAULT:

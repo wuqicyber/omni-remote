@@ -107,17 +107,21 @@ function handleMessage(msg) {
       };
     });
     const pane = activePane && paneById(activePane);
+    const wasConversation = isConversationView();
     let openBoundChat = false;
     if (previous?.chat_target && pane?.chat_target !== previous.chat_target) {
       if (followNativeChatTarget(pane)) {
-        openBoundChat = !!pane.chat_target && isConversationView();
+        openBoundChat = !!pane.chat_target && wasConversation;
       } else {
         showTerminalMode();
         showSendError(tr('The destination changed. Reopen the pane before sending.'));
       }
     } else if (pane?.agent !== previous?.agent || (!previous?.chat_target && pane?.chat_target)) {
       openBoundChat = !!adoptNativeReplyTarget(previous, pane) && !!pane?.chat_target
-        && !terminalViewPinned && (isLiveConversation() || preferChatView);
+        && !terminalViewPinned && (wasConversation || preferChatView);
+    } else if (pane?.has_session === true && previous?.has_session === false
+        && wasConversation && history_.unsupportedPanel) {
+      openBoundChat = true;
     }
     if (activePane && (pane || previous?.chat_target)) {
       if (pane?.agent !== previous?.agent) {
@@ -129,7 +133,7 @@ function handleMessage(msg) {
     if (relayConnection === 'syncing') setStatus('connected');
     if (openBoundChat) {
       resetHistoryDisclosures();
-      openHistory(true);
+      openHistory(!wasConversation);
     }
     render();
     openPendingPane();

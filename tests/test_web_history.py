@@ -448,10 +448,17 @@ class WebHistoryPanelTests(unittest.TestCase):
             })""")
             self.assertFalse(chat.is_visible())
             self.assertEqual(page.evaluate("window.sent.at(-1).type"), "read_pane")
-            self.assertTrue(page.locator("#sessionLiveNote").is_visible())
-            self.assertEqual(page.locator("#historyBtn").get_attribute("aria-pressed"), "true")
-            page.locator("#historyRetryBtn").click()
+            self.assertEqual(page.locator("#terminalModeBtn").get_attribute("aria-pressed"), "true")
+            page.locator("#historyBtn").click()
+            page.evaluate("""() => handleMessage({
+              type: 'history', pane_id: 'w1:p1', unavailable: 'no-log', messages: [],
+            })""")
+            notice = page.locator("#termHistory .hist-unsupported")
             self.assertTrue(chat.is_visible())
+            self.assertTrue(notice.is_visible())
+            self.assertIn("not supported yet", notice.inner_text())
+            notice.get_by_role("button", name="Retry").click()
+            self.assertEqual(page.evaluate("window.sent.at(-1).type"), "get_history")
             page.locator("#terminalModeBtn").click()
             page.evaluate("openTerminal('w1:p1'); clearInterval(refreshInterval)")
             self.assertFalse(chat.is_visible())
@@ -523,15 +530,18 @@ class WebHistoryPanelTests(unittest.TestCase):
               });
             }""")
             chat = page.locator("#termHistory")
+            notice = page.locator("#termHistory .hist-unsupported")
             self.assertFalse(chat.is_visible())
             page.locator("#historyBtn").click()
-            self.assertTrue(page.locator("#sessionLiveNote").is_visible())
+            self.assertTrue(chat.is_visible())
+            self.assertTrue(notice.is_visible())
+            self.assertIn("not supported yet", notice.inner_text())
             page.evaluate("bindChat('first')")
             self.assertTrue(chat.is_visible())
             page.evaluate("historyReply({unavailable: 'no-log'})")
-            self.assertFalse(chat.is_visible())
-            self.assertTrue(page.locator("#sessionLiveNote").is_visible())
-            page.locator("#historyRetryBtn").click()
+            self.assertTrue(chat.is_visible())
+            self.assertTrue(notice.is_visible())
+            notice.get_by_role("button", name="Retry").click()
             page.evaluate("historyReply({total: 1, messages: [{uuid: 'a', role: 'assistant', text: 'first conversation'}]})")
             self.assertIn("first conversation", chat.inner_text())
             page.evaluate("""() => {
@@ -691,6 +701,120 @@ class WebHistoryPanelTests(unittest.TestCase):
           getComputedStyle(document.getElementById('termContent')).overscrollBehaviorY]""")
         self.assertEqual(body, "contain")
         self.assertEqual(body, term)
+
+    def test_queued_follow_up_bubbles_render_deduplicate_and_dismiss_in_chat(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              agents = [{pane_id: 'w1:p1', project: 'api', agent: 'codex', status: 'working', has_session: true}];
+              openTerminal('w1:p1');
+              clearInterval(refreshInterval);
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: sent[0].request_id, revision: 'r1',
+                total: 2, messages: [
+                  {uuid: 'u1', role: 'user', text: 'continue', ts: '2026-12-01T00:00:00Z'},
+                  {uuid: 'a1', role: 'assistant', text: 'still working', ts: '2026-12-01T00:00:01Z'},
+                ],
+              });
+            }""")
+            # Send a repeated follow-up prompt ("continue") while agent is working.
+            page.fill("#termInput", "continue")
+            page.locator("#termSendBtn").click()
+            page.evaluate("""() => {
+              const req = sent.findLast(m => m.type === 'agent_prompt');
+              handleMessage({type: 'command_result', command: 'agent_prompt',
+                             request_id: req.request_id, ok: true, delivery: 'written'});
+            }""")
+            queued = page.locator("#historyTurns .msg.user.queued")
+            self.assertEqual(queued.count(), 1)
+            self.assertIn("Queued", queued.locator(".msg-queued-badge").inner_text())
+            self.assertIn("continue", queued.locator(".msg-text").inner_text())
+
+            # Relay returning a native queued turn with the same text must not create a duplicate bubble.
+            page.evaluate("""() => {
+              const req = sent.findLast(m => m.type === 'get_history');
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: req.request_id, revision: 'r2',
+                total: 3, messages: [
+                  {uuid: 'u1', role: 'user', text: 'continue', ts: '2026-12-01T00:00:00Z'},
+                  {uuid: 'a1', role: 'assistant', text: 'still working', ts: '2026-12-01T00:00:01Z'},
+                  {uuid: 'pending-relay-1', role: 'user', text: 'continue', queued: true, dismissible: true},
+                ],
+              });
+            }""")
+            self.assertEqual(queued.count(), 1)
+
+            # Dismissing sends dismiss_queued and removes the queued bubble immediately.
+            queued.locator(".msg-queued-dismiss").click()
+            self.assertEqual(queued.count(), 0)
+            self.assertEqual(page.evaluate("sent.at(-1).type"), "dismiss_queued")
+
+            # A new follow-up reconciles cleanly when materialized in the transcript.
+            page.fill("#termInput", "next step")
+            page.locator("#termSendBtn").click()
+            page.evaluate("""() => {
+              const req = sent.findLast(m => m.type === 'agent_prompt');
+              handleMessage({type: 'command_result', command: 'agent_prompt',
+                             request_id: req.request_id, ok: true, delivery: 'written'});
+            }""")
+            self.assertEqual(queued.count(), 1)
+            page.evaluate("""() => {
+              const req = sent.findLast(m => m.type === 'get_history');
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: req.request_id, revision: 'r3',
+                total: 3, messages: [
+                  {uuid: 'u1', role: 'user', text: 'continue', ts: '2026-12-01T00:00:00Z'},
+                  {uuid: 'a1', role: 'assistant', text: 'still working', ts: '2026-12-01T00:00:01Z'},
+                  {uuid: 'u2', role: 'user', text: 'next step', ts: '2026-12-01T00:00:10Z'},
+                ],
+              });
+            }""")
+            self.assertEqual(queued.count(), 0)
+            self.assertEqual(page.locator("#historyTurns .msg.user").count(), 2)
+            self.assertIn("next step", page.locator("#historyTurns .msg.user").last.inner_text())
+        finally:
+            page.close()
+
+    def test_unsupported_chat_notice_and_queued_badge_localize_to_chinese(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              setAppLanguage('zh-CN');
+              ws = {readyState: 1, send: () => {}};
+              agents = [{pane_id: 'hc:t9', source: 'herdr-core', agent: 'codex', status: 'idle',
+                         has_session: false, chat_unavailable: 'core-no-binding'}];
+              openTerminal('hc:t9');
+              clearInterval(refreshInterval);
+            }""")
+            page.locator("#historyBtn").click()
+            notice = page.locator("#termHistory .hist-unsupported")
+            self.assertTrue(notice.is_visible())
+            self.assertIn("暂不支持气泡模式", notice.inner_text())
+            self.assertTrue(notice.get_by_role("button", name="切换到终端").is_visible())
+        finally:
+            page.close()
+
+    def test_long_bubbles_and_expandable_tool_outputs_do_not_truncate_or_overflow_on_phone(self):
+        long_tail = "END_OF_LONG_ASSISTANT_OUTPUT_MARKER"
+        long_text = ("详细分析内容 " * 900) + "`/very/long/unbroken/path/segment/" + ("subpath_" * 20) + "file.py`\n\n" + long_tail
+        self.open_panel([
+            {"uuid": "tool-1", "role": "tool", "tool": "exec_command", "target": "pytest -q",
+             "text": "exec_command(pytest -q) ! 1 failed", "error": True, "result": "1 failed",
+             "output": "1 failed\nAssertionError: mismatch on line 42\nfull traceback line 3"},
+            {"uuid": "asst-1", "role": "assistant", "text": long_text, "truncated": False},
+        ])
+        body = self.page.locator("#historyContent")
+        self.assertEqual(body.evaluate("e => getComputedStyle(e).overflowX"), "hidden")
+        self.assertLessEqual(body.evaluate("e => e.scrollWidth - e.clientWidth"), 0)
+        self.assertEqual(self.page.locator("#historyTurns .msg-clip").count(), 0)
+        self.assertIn(long_tail, self.page.locator("#historyTurns .msg.assistant").inner_text())
+        tool = self.page.locator("#historyTurns details.msg.tool")
+        self.assertEqual(tool.count(), 1)
+        tool.locator("summary").click()
+        self.assertTrue(tool.locator(".tool-output").is_visible())
+        self.assertIn("full traceback line 3", tool.locator(".tool-output").inner_text())
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -239,11 +239,11 @@ function paneContentMode() {
 }
 
 function isLiveConversation() {
-  return document.getElementById('terminalView').classList.contains('live-conversation');
+  return false;
 }
 
 function isConversationView() {
-  return isLiveConversation() || paneContentMode() === 'chat';
+  return paneContentMode() === 'chat';
 }
 
 function paneHasConversationHistory(pane) {

@@ -5414,6 +5414,21 @@ class QuestionProbeTests(unittest.TestCase):
             with mock.patch.object(relay, "run_herdr", return_value=lowered):
                 self.assertFalse(relay.pane_awaiting_answer(relay.read_pane("w8:p1")))
 
+    def test_codex_approval_footer_survives_read_pane_chrome_filter(self):
+        codex_screen = (
+            "Would you like to run the following command?\n"
+            "$ pytest -q\n"
+            "› 1. Yes, proceed (y)\n"
+            "  2. Yes, and don't ask again for commands that start with `pytest` (p)\n"
+            "  3. No, and tell Codex what to do differently (esc)\n"
+            "Press enter to confirm or esc to cancel\n"
+        )
+        with loaded_relay() as relay:
+            with mock.patch.object(relay, "run_herdr", return_value=codex_screen):
+                screen = relay.read_pane("w8:p1")
+            self.assertIn("Press enter to confirm or esc to cancel", screen)
+            self.assertTrue(relay.pane_awaiting_answer(screen))
+
     # The same menu an agent PRINTED, with its own composer and status line below it. Reported
     # from the phone: a pane showing this was promoted to blocked and served another pane's option
     # list, and the checkbox dock then replaced the reply box so the reader could not even type.
@@ -5852,6 +5867,76 @@ class RelayWebSocketTokenTests(unittest.TestCase):
     def test_a_tokenless_relay_still_opens_a_socket(self):
         with loaded_relay() as relay:
             self.assertIsNone(self.answer(relay, self.request("/", self.HANDSHAKE)))
+
+
+class PendingQueuedPromptTests(unittest.TestCase):
+    def test_delivered_follow_up_prompts_appear_in_history_reconcile_and_dismiss(self):
+        pane_id = "w0:p1"
+        session_id = "1b3d9f8a-2c4e-4a6b-8d0f-112233445566"
+        with loaded_relay() as relay:
+            agent = {"pane_id": pane_id, "host": "local", "agent": "omp", "status": "working",
+                     "session": {"kind": "id", "value": session_id}}
+            relay.agent_cache[pane_id] = agent
+            relay.update_pane_maps([agent], [])
+            turns = [
+                {"uuid": "u1", "role": "user", "text": "continue", "ts": "2026-12-01T00:00:00Z"},
+                {"uuid": "a1", "role": "assistant", "text": "working...", "ts": "2026-12-01T00:00:01Z"},
+            ]
+
+            def fake_history(*_args, **_kwargs):
+                return {"messages": [dict(t) for t in turns], "total": len(turns),
+                        "has_more": False, "file_truncated": False, "unavailable": None}
+
+            def ws_roundtrip(msg):
+                ws = _FakeWebSocket([json.dumps(msg)])
+                asyncio.run(relay.handle_client(ws))
+                return [json.loads(raw) for raw in ws.sent]
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.transcript, "history", side_effect=fake_history), \
+                 mock.patch.object(relay, "prompt_delivery", return_value=relay.backends.Delivery.DELIVERED):
+                # 1. Seed baseline history so repeated identical prompts ("continue") still queue.
+                h0 = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 1})[-1]
+                self.assertEqual(len(h0["messages"]), 2)
+
+                # 2. Send a follow-up prompt while agent is working.
+                ack = ws_roundtrip({
+                    "type": "agent_prompt", "pane_id": pane_id, "text": "continue",
+                    "request_id": "omni-reply-1", "host": "local", "pane_kind": "agent",
+                })[-1]
+                self.assertEqual((ack["type"], ack["ok"], ack["delivery"]), ("command_result", True, "written"))
+
+                h1 = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 2})[-1]
+                self.assertEqual(len(h1["messages"]), 3)
+                self.assertTrue(h1["messages"][-1]["queued"])
+                self.assertTrue(h1["messages"][-1]["dismissible"])
+                self.assertEqual(h1["messages"][-1]["text"], "continue")
+                self.assertNotEqual(h1["revision"], h0["revision"])
+                queued_uuid = h1["messages"][-1]["uuid"]
+
+                # 3. If transcript already reports a native queued turn with the same text, do not duplicate.
+                turns.append({"uuid": "native-q1", "role": "user", "text": "continue", "queued": True})
+                h2 = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 3})[-1]
+                self.assertEqual([m["text"] for m in h2["messages"] if m.get("queued")], ["continue"])
+
+                # 4. Once materialized as a normal post-send user turn, pending entry reconciles away.
+                turns[-1] = {"uuid": "u2", "role": "user", "text": "continue", "ts": "2026-12-01T00:00:05Z"}
+                h3 = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 4})[-1]
+                self.assertEqual([m for m in h3["messages"] if m.get("queued")], [])
+                self.assertEqual(len(h3["messages"]), 3)
+
+                # 5. Send another follow-up and dismiss it via dismiss_queued.
+                ws_roundtrip({
+                    "type": "agent_prompt", "pane_id": pane_id, "text": "cancel me",
+                    "request_id": "omni-reply-2",
+                })
+                h4 = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 5})[-1]
+                cancel_uuid = h4["messages"][-1]["uuid"]
+                self.assertEqual(h4["messages"][-1]["text"], "cancel me")
+                self.assertNotEqual(cancel_uuid, queued_uuid)
+                ws_roundtrip({"type": "dismiss_queued", "pane_id": pane_id, "uuid": cancel_uuid})
+                h5 = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 6})[-1]
+                self.assertEqual([m for m in h5["messages"] if m.get("queued")], [])
 
 
 if __name__ == "__main__":

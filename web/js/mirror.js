@@ -25,13 +25,18 @@
 // The newline between two lines is a text node BETWEEN the spans rather than inside one, so
 // `el.textContent` is byte-identical to the old flat render -- doSearch counts offsets in it.
 
-const TERM_RULE_LINE_RE = /^(?=.*[─━═\-=_])[ \t\u2500-\u257f+\-=_]{4,}$/;
+const TERM_RULE_LINE_RE = /^(?=.*[─━═┄┅┈┉╌╍▔▁\-=_])[ \t\u2500-\u257f\u2581\u2594+\-=_]{4,}$/;
 const TERM_BOX_RULE_RE = /^([ \t]*[╭╰┌└├╞╟╔╚╠][─━═]{2,})([╮╯┐┘┤╡╢╗╝╣][ \t]*)$/;
 const TERM_TITLED_RULE_RE = /^([ \t]*[╭╰┌└├╞╟╔╚╠]?[─━═]{3,}[ \t]*)(\S.*?)([ \t]*[─━═]+)([╮╯┐┘┤╡╢╗╝╣]?[ \t]*)$/;
 const TERM_FRAME_PAD_RE = /^([ \t]*[│┃║](?:.*?\S)?)([ \t]{3,})([│┃║][ \t]*)$/;
+const TERM_COL_PAD_RE = /^(.+?\S)([ \t]{5,})([│┃║](?:.*?\S)?)([ \t]*)$/;
+const TERM_TRAILING_PAD_RE = /^(.*?\S)([ \t]{3,})$/;
+const TERM_BLANK_PAD_RE = /^[ \t]{4,}$/;
 const TERM_BOX_PARTS = ['term-rule-tail', 'term-right-rail'];
 const TERM_TITLE_PARTS = ['term-rule-lead', 'term-rule-title', ...TERM_BOX_PARTS];
 const TERM_FRAME_PARTS = ['term-frame-body', 'term-frame-pad', 'term-right-rail'];
+const TERM_COL_PARTS = ['term-col-left', 'term-frame-pad', 'term-col-right', 'term-trailing-pad'];
+const TERM_TRAILING_PARTS = ['term-line-body', 'term-trailing-pad'];
 
 // Split at display boundaries, not ANSI boundaries. Preserve all text (including the rails)
 // for search and copying, and keep the original ANSI styles on both sides of each split.
@@ -81,6 +86,20 @@ function tagTermLine(line) {
       if (frame) {
         line.classList.add('term-framed-line');
         segmentTermLine(line, frame.slice(1), TERM_FRAME_PARTS);
+      } else {
+        const col = TERM_COL_PAD_RE.exec(text);
+        if (col) {
+          line.classList.add('term-col-line');
+          segmentTermLine(line, col.slice(1), TERM_COL_PARTS);
+        } else {
+          const tail = TERM_TRAILING_PAD_RE.exec(text);
+          if (tail) {
+            line.classList.add('term-padded-line');
+            segmentTermLine(line, tail.slice(1), TERM_TRAILING_PARTS);
+          } else if (TERM_BLANK_PAD_RE.test(text)) {
+            line.classList.add('term-blank-pad');
+          }
+        }
       }
     }
   }
@@ -128,7 +147,7 @@ function mirrorTextNode(node) {
 
 // Keep text nodes in individual segments when padding or rails change.
 function mirrorPatchLine(line, want) {
-  if (line.className !== want.className) {
+  if (line.className !== want.className || line.children.length !== want.children.length) {
     line.className = want.className;
     line.replaceChildren(...want.childNodes);
     return true;
@@ -243,6 +262,7 @@ function mirrorTick() {
   // When Chat/History is visible, keep it live-synced silently instead of letting it go stale.
   const histPanel = document.getElementById('termHistory');
   if (histPanel && histPanel.style.display !== 'none') {
+    if (history_.unsupportedPanel) return;
     const findInput = document.getElementById('historyFind');
     const filtering = findInput && findInput.value.trim();
     if (!filtering && !selectionInside(document.getElementById('historyContent'))) {
@@ -265,7 +285,6 @@ function hideTerminal() {
   if (typeof hideComposeDrawer === 'function') hideComposeDrawer();
   closeTermDisplay();
   closeTermPanePicker();
-  document.getElementById('terminalView').classList.remove('live-conversation');
   hideHistory();
   resetPaneSync();
   setSessionViewVisible(false);
@@ -443,12 +462,19 @@ function hideSearch() {
   clearSearch();
 }
 
+let historyPanelObserver = null;
+
 // Keep the history panel between the session header and whichever composer is visible.
 function positionHistoryPanel() {
   const panel = document.getElementById('termHistory');
   const view = document.getElementById('terminalView');
   const header = document.querySelector('.term-header');
   const term = document.getElementById('termContent');
+  if (!historyPanelObserver && typeof ResizeObserver !== 'undefined' && view && term) {
+    historyPanelObserver = new ResizeObserver(() => positionHistoryPanel());
+    historyPanelObserver.observe(view);
+    historyPanelObserver.observe(term);
+  }
   if (!panel || panel.style.display === 'none') return;
   if (header) panel.style.top = header.offsetHeight + 'px';
   if (view && term) {
@@ -462,28 +488,31 @@ function positionHistoryPanel() {
 function showTerminalMode(explicit = false) {
   if (explicit) terminalViewPinned = true;
   if (!isConversationView()) return;
-  if (isLiveConversation()) {
-    closeTermDisplay();
-    hideSearch();
-    document.getElementById('terminalView').classList.remove('live-conversation');
-    renderConversationChrome();
-  } else {
-    navClose('history', hideHistory);
-  }
+  navClose('history', hideHistory);
   applyTerminalLayout();
   if (paneFollowing) refreshPane();
 }
 
-function showLiveConversation() {
-  if (!activePane || isLiveConversation()) return;
-  if (paneContentMode() === 'chat') navClose('history', hideHistory);
+function showUnsupportedChat(reason, {canRetry = false} = {}) {
+  if (!activePane) return;
   closeTermDisplay();
   hideSearch();
   showDock(null);
-  document.getElementById('terminalView').classList.add('live-conversation');
+  closeHistoryFind();
+  document.getElementById('historyTitle').textContent = document.getElementById('termTitle').textContent;
+  const wasClosed = document.getElementById('termHistory').style.display === 'none';
+  document.getElementById('termHistory').style.display = 'flex';
+  autoHistoryPending = false;
+  history_ = {
+    turns: [], total: 0, hasMore: false, fileTruncated: false,
+    tools: history_.tools, loading: false, silent: false,
+    unavailable: reason || 'unsupported', unsupportedPanel: true, canRetry,
+  };
   renderConversationChrome();
-  applyTerminalLayout();
-  followPane();
+  positionHistoryPanel();
+  if (wasClosed) navPush('history', hideHistory);
+  notePaneSynced('chat');
+  renderHistory();
 }
 
 function toggleHistory() {
@@ -491,8 +520,13 @@ function toggleHistory() {
     showTerminalMode(true);
   } else {
     terminalViewPinned = false;
-    if (paneHasConversationHistory(paneById(activePane)) && ws?.readyState === WebSocket.OPEN) openHistory();
-    else showLiveConversation();
+    const pane = paneById(activePane);
+    if (paneHasConversationHistory(pane) && ws?.readyState === WebSocket.OPEN) {
+      openHistory();
+    } else {
+      const reason = !pane?.agent ? 'shell' : (pane.chat_unavailable || 'no-session');
+      showUnsupportedChat(reason);
+    }
   }
 }
 
@@ -507,15 +541,17 @@ function openHistory(automatic = false) {
   hideSearch();
   showDock(null);
   document.getElementById('historyTitle').textContent = document.getElementById('termTitle').textContent;
-  document.getElementById('terminalView').classList.remove('live-conversation');
+  const wasClosed = document.getElementById('termHistory').style.display === 'none';
   document.getElementById('termHistory').style.display = 'flex';
+  history_.unsupportedPanel = false;
+  history_.canRetry = false;
   renderConversationChrome();
   applyTerminalLayout();
   paneCached.chat = false;
   waitForPaneSync();
   positionHistoryPanel();
   // Chat opened as the default is the pane itself, not another Back step.
-  if (!automatic) navPush('history', hideHistory);
+  if (!automatic && wasClosed) navPush('history', hideHistory);
   autoHistoryPending = automatic;
   history_.loading = false;
   loadHistory();
@@ -525,7 +561,11 @@ function hideHistory() {
   autoHistoryPending = false;
   history_.loading = false;
   history_.requestId = null;
-  document.getElementById('termHistory').style.display = 'none';
+  history_.unsupportedPanel = false;
+  history_.canRetry = false;
+  const panel = document.getElementById('termHistory');
+  panel.style.display = 'none';
+  panel.classList.remove('unsupported');
   renderConversationChrome();
   waitForPaneSync();
 }
@@ -542,7 +582,8 @@ function renderConversationChrome() {
 
 function renderChatActivity() {
   const indicator = document.getElementById('historyWorking');
-  const visible = Boolean(activePane && paneContentMode() === 'chat' && relayConnection === 'connected'
+  const visible = Boolean(activePane && paneContentMode() === 'chat' && !history_.unsupportedPanel
+    && !history_.unavailable && relayConnection === 'connected'
     && ws?.readyState === WebSocket.OPEN && paneById(activePane)?.status === 'working');
   if (visible === !indicator.hidden) return;
   const scroller = document.getElementById('historyContent');
@@ -555,7 +596,9 @@ function renderChatActivity() {
 
 function sameHistoryTurn(a, b) {
   return a.uuid === b.uuid && a.role === b.role && a.ts === b.ts && a.text === b.text
+    && Boolean(a.queued) === Boolean(b.queued) && Boolean(a.dismissible) === Boolean(b.dismissible)
     && a.tool === b.tool && a.target === b.target && a.error === b.error && a.result === b.result
+    && a.output === b.output
     && a.diff === b.diff && a.added === b.added && a.removed === b.removed
     && a.diff_clipped === b.diff_clipped && a.truncated === b.truncated;
 }
@@ -575,14 +618,16 @@ let historyRequestSequence = 0;
 // characters from the same budget as the prose, so a page reaches less far back. The Tools chip
 // turns them off for exactly that case.
 let history_ = { turns: [], total: 0, hasMore: false, fileTruncated: false,
-                 tools: true, loading: false, silent: false, unavailable: null };
+                 tools: true, loading: false, silent: false, unavailable: null,
+                 unsupportedPanel: false, canRetry: false };
 
 function loadHistory(before, silent = false) {
   if (!ws || ws.readyState !== WebSocket.OPEN || !activePane || relayConnection === 'syncing') return;
   if (history_.loading) return;
   if (!before && !silent) {
     history_ = { turns: [], total: 0, hasMore: false, fileTruncated: false,
-                 tools: history_.tools, loading: true, silent: false, unavailable: null };
+                 tools: history_.tools, loading: true, silent: false, unavailable: null,
+                 unsupportedPanel: false, canRetry: false };
     closeHistoryFind();
     document.getElementById('historyTurns').replaceChildren(histEdge(tr('Loading…')));
   } else if (silent) {
@@ -645,21 +690,26 @@ function receiveHistory(msg) {
     return;
   }
   if (msg.unavailable === 'target-changed') {
-    showLiveConversation();
-    if (!paneById(activePane)?.chat_target) showSendError(tr('The destination changed. Reopen the pane before sending.'));
+    const pane = paneById(activePane);
+    if (!pane?.chat_target) showSendError(tr('The destination changed. Reopen the pane before sending.'));
+    showUnsupportedChat('target-changed', {canRetry: paneHasConversationHistory(pane)});
     return;
   }
   const initial = autoHistoryPending;
   autoHistoryPending = false;
-  if (msg.unavailable && (initial || msg.unavailable !== 'error')) {
-    showLiveConversation();
-    showOmniToast(tr('History unavailable. Showing live output.'));
-    return;
-  }
   const silent = !!history_.silent;
   if (silent && msg.unavailable === 'error' && paneCached.chat) {
     history_.loading = history_.silent = false;
     waitForPaneSync();
+    return;
+  }
+  if (msg.unavailable) {
+    if (initial) {
+      showTerminalMode();
+      return;
+    }
+    const canRetry = msg.unavailable === 'no-log' || msg.unavailable === 'error';
+    showUnsupportedChat(msg.unavailable, {canRetry});
     return;
   }
   const older = !silent && history_.turns.length > 0;
@@ -669,16 +719,17 @@ function receiveHistory(msg) {
     && history_.hasMore === !!msg.has_more && history_.fileTruncated === !!msg.file_truncated;
   history_.loading = false;
   history_.silent = false;
-  history_.unavailable = msg.unavailable || null;
+  history_.unavailable = null;
+  history_.unsupportedPanel = false;
+  history_.canRetry = false;
   history_.total = msg.total || 0;
   history_.hasMore = !!msg.has_more;
   history_.fileTruncated = !!msg.file_truncated;
   const incoming = (msg.messages || []).filter(Boolean);
-  if (!msg.unavailable && Array.isArray(msg.messages) && !older) notePaneSynced('chat');
+  if (Array.isArray(msg.messages) && !older) notePaneSynced('chat');
   const el = document.getElementById('historyContent');
   const nearBottom = el ? (el.scrollHeight - el.scrollTop - el.clientHeight < 96) : true;
-  if (history_.unavailable) { history_.turns = []; }
-  else if (silent) {
+  if (silent) {
     // Merge newest turns on top of any older paged turns without discarding scrolled-back history.
     if (!history_.turns.length) {
       history_.turns = incoming;
@@ -693,11 +744,13 @@ function receiveHistory(msg) {
   } else {
     history_.turns = incoming;
   }
+  renderChatActivity();
   const title = (msg.title || '').trim();
   document.getElementById('historyTitle').textContent = title || document.getElementById('termTitle').textContent;
   // A result can flag an earlier tool as failed without changing the last message.
   if (silent && samePage && previous.length === history_.turns.length
-      && previous.every((turn, i) => sameHistoryTurn(turn, history_.turns[i]))) {
+      && previous.every((turn, i) => sameHistoryTurn(turn, history_.turns[i]))
+      && !(replyTarget?.key && pendingQueuedTurns.has(replyTarget.key))) {
     return;
   }
   // Anchor on content, not on offset: prepending older turns would otherwise yank the page out
@@ -709,9 +762,20 @@ function receiveHistory(msg) {
   if (typeof updateScrollFab === 'function') updateScrollFab();
 }
 
-// Why the history panel is empty, in the user's terms. Each is an ordinary state, not an error.
+// Why the history panel is unavailable, in the user's terms. Each is an ordinary state, not an error.
 const HISTORY_UNAVAILABLE = {
-  'no-session': 'This pane names no agent session, so there is no transcript to read.',
+  'shell': 'Ordinary terminals only support Terminal view.',
+  'no-session': 'This session is not bound to a readable transcript yet.',
+  'agent-hook-needed': 'This session is not bound to a readable transcript yet.',
+  'core-no-binding': 'This session is not bound to a readable transcript yet.',
+  'core-omp-binding': 'This session is not bound to a readable transcript yet.',
+  'rex-no-rule': 'This session is not bound to a readable transcript yet.',
+  'rex-resume-missing': 'This session is not bound to a readable transcript yet.',
+  'rex-resume-untrusted': 'This session is not bound to a readable transcript yet.',
+  'rex-resume-invalid': 'This session is not bound to a readable transcript yet.',
+  'rex-resume-unavailable': 'This session is not bound to a readable transcript yet.',
+  'rex-omp-waiting': 'This session is not bound to a readable transcript yet.',
+  'chat-other-host': 'Chat bubbles are not available for panes on another host.',
   'no-log': 'No transcript file was found for this pane\'s session yet.',
   'target-changed': 'Waiting for the terminal to report the current conversation.',
   'unsupported': 'This relay cannot read this agent\'s transcript format yet.',
@@ -727,9 +791,10 @@ const HISTORY_ROLE_CLASS = { user: 'msg-user', assistant: 'msg-assistant' };
 const historyOpen = new Set();
 
 function historyToolNode(turn, expanded = false) {
-  const row = document.createElement(turn.diff ? 'details' : 'div');
+  const expandable = Boolean(turn.diff || turn.output);
+  const row = document.createElement(expandable ? 'details' : 'div');
   row.className = 'msg tool' + (turn.error ? ' failed' : '');
-  const head = document.createElement(turn.diff ? 'summary' : 'div');
+  const head = document.createElement(expandable ? 'summary' : 'div');
   head.className = 'tool-head';
   const name = document.createElement('span');
   name.className = 'tool-name';
@@ -763,24 +828,37 @@ function historyToolNode(turn, expanded = false) {
     head.appendChild(stat);
   }
   row.appendChild(head);
-  if (expanded && turn.result) {
+  if (expanded && turn.result && !turn.output) {
     const result = document.createElement('div');
     result.className = 'tool-result';
     result.textContent = turn.result;
     row.appendChild(result);
   }
-  if (turn.diff) {
+  if (expandable) {
     row.open = historyOpen.has(turn.uuid);
     row.addEventListener('toggle', () => {
       if (!row.isConnected) return;
       if (row.open) historyOpen.add(turn.uuid); else historyOpen.delete(turn.uuid);
     });
-    row.appendChild(diffFragment(turn.diff));
-    if (turn.diff_clipped) {
-      const edge = document.createElement('div');
-      edge.className = 'diff-edge';
-      edge.textContent = tr('showing the first {count} lines', {count: turn.diff.split('\n').length});
-      row.appendChild(edge);
+    if (turn.diff) {
+      row.appendChild(diffFragment(turn.diff));
+      if (turn.diff_clipped) {
+        const edge = document.createElement('div');
+        edge.className = 'diff-edge';
+        edge.textContent = tr('showing the first {count} lines', {count: turn.diff.split('\n').length});
+        row.appendChild(edge);
+      }
+    } else if (turn.output) {
+      if (!expanded && full && target.textContent !== full) {
+        const cmd = document.createElement('div');
+        cmd.className = 'tool-full-target';
+        cmd.textContent = full;
+        row.appendChild(cmd);
+      }
+      const out = document.createElement('pre');
+      out.className = 'tool-output';
+      out.textContent = turn.output;
+      row.appendChild(out);
     }
   }
   return row;
@@ -872,14 +950,69 @@ function turnStamp(ts) {
   return stamp;
 }
 
+function mergedHistoryTurns() {
+  const base = history_.turns || [];
+  const key = replyTarget?.key;
+  const local = key && typeof pendingQueuedTurns !== 'undefined' ? pendingQueuedTurns.get(key) : null;
+  if (!local || !local.length) return {turns: base, extraCount: 0};
+  const materialized = base
+    .filter(t => t && t.role === 'user' && !t.queued)
+    .map(t => ({uuid: t.uuid, norm: normPromptText(t.text)}));
+  const relayQueued = new Map();
+  for (const t of base) {
+    if (t && t.role === 'user' && t.queued) {
+      const n = normPromptText(t.text);
+      relayQueued.set(n, (relayQueued.get(n) || 0) + 1);
+    }
+  }
+  const claimed = new Set();
+  const kept = [];
+  const extra = [];
+  for (const item of local) {
+    const match = materialized.find(u =>
+      !claimed.has(u.uuid) && u.norm === item.norm
+      && (!item.baselineUuids || !item.baselineUuids.has(u.uuid))
+    );
+    if (match) {
+      claimed.add(match.uuid);
+      continue;
+    }
+    kept.push(item);
+    const rCount = relayQueued.get(item.norm) || 0;
+    if (rCount > 0) {
+      relayQueued.set(item.norm, rCount - 1);
+      continue;
+    }
+    extra.push(item);
+  }
+  if (kept.length) pendingQueuedTurns.set(key, kept);
+  else pendingQueuedTurns.delete(key);
+  return {turns: extra.length ? base.concat(extra) : base, extraCount: extra.length};
+}
+
 function historyTurnNode(turn) {
   const role = turn.role || 'note';
   if (role === 'tool') return historyToolNode(turn);
   const block = document.createElement('div');
-  block.className = `msg ${role}`;
+  block.className = `msg ${role}${turn.queued ? ' queued' : ''}`;
   const head = document.createElement('div');
   head.className = `msg-role ${HISTORY_ROLE_CLASS[role] || ''}`;
   head.textContent = tr(HISTORY_ROLE_LABEL[role] || role);
+  if (turn.queued) {
+    const badge = document.createElement('span');
+    badge.className = 'msg-queued-badge';
+    badge.textContent = tr('Queued');
+    head.appendChild(badge);
+    if (turn.dismissible) {
+      const dismiss = document.createElement('button');
+      dismiss.type = 'button';
+      dismiss.className = 'msg-queued-dismiss';
+      dismiss.textContent = '×';
+      dismiss.setAttribute('aria-label', tr('Dismiss queued message'));
+      dismiss.addEventListener('click', () => dismissQueuedTurn(turn.uuid));
+      head.appendChild(dismiss);
+    }
+  }
   const stamp = turnStamp(turn.ts);
   if (stamp) head.appendChild(stamp);
   block.appendChild(head);
@@ -916,25 +1049,57 @@ function historyTurnNode(turn) {
   return block;
 }
 
+function renderUnsupportedChatNode(reason, canRetry) {
+  const card = document.createElement('div');
+  card.className = 'hist-unsupported';
+  card.setAttribute('role', 'status');
+  const title = document.createElement('div');
+  title.className = 'hist-unsupported-title';
+  title.textContent = tr('Chat bubble mode is not supported yet');
+  const desc = document.createElement('p');
+  desc.className = 'hist-unsupported-desc';
+  desc.textContent = tr(HISTORY_UNAVAILABLE[reason] || 'Conversation history is unavailable.');
+  const actions = document.createElement('div');
+  actions.className = 'hist-unsupported-actions';
+  const toTerm = document.createElement('button');
+  toTerm.type = 'button';
+  toTerm.className = 'hist-unsupported-btn primary';
+  toTerm.textContent = tr('Switch to Terminal');
+  toTerm.addEventListener('click', () => showTerminalMode(true));
+  actions.appendChild(toTerm);
+  if (canRetry) {
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'hist-unsupported-btn';
+    retry.textContent = tr('Retry');
+    retry.addEventListener('click', () => openHistory());
+    actions.appendChild(retry);
+  }
+  card.append(title, desc, actions);
+  return card;
+}
+
 function renderHistory() {
   const el = document.getElementById('historyTurns');
   const count = document.getElementById('historyCount');
+  document.getElementById('termHistory').classList.toggle('unsupported', Boolean(history_.unavailable));
   if (history_.unavailable) {
-    const copy = tr(HISTORY_UNAVAILABLE[history_.unavailable] || 'Conversation history is unavailable.');
-    el.replaceChildren(histEdge(copy));
+    el.replaceChildren(renderUnsupportedChatNode(history_.unavailable, !!history_.canRetry));
     count.textContent = '';
     return;
   }
+  const {turns, extraCount} = mergedHistoryTurns();
+  const totalCount = (history_.total || 0) + extraCount;
   const needle = document.getElementById('historyFind').value.trim().toLowerCase();
   const shown = needle
-    ? history_.turns.filter(t => (t.text || '').toLowerCase().includes(needle))
-    : history_.turns;
+    ? turns.filter(t => (t.text || '').toLowerCase().includes(needle))
+    : turns;
   // Say what the filter covers: turns not yet paged in are not searched, and pretending otherwise
   // would read as "no matches in this conversation".
   count.textContent = needle
-    ? tr('{shown} in {loaded} loaded', {shown: shown.length, loaded: history_.turns.length})
-    : (history_.total ? tr('{loaded} of {total}', {loaded: history_.turns.length, total: history_.total}) : '');
-  if (!history_.turns.length) {
+    ? tr('{shown} in {loaded} loaded', {shown: shown.length, loaded: turns.length})
+    : (totalCount ? tr('{loaded} of {total}', {loaded: turns.length, total: totalCount}) : '');
+  if (!turns.length) {
     el.replaceChildren(histEdge(tr('This conversation has no turns yet.')));
     return;
   }

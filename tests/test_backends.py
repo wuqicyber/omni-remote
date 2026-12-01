@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -657,6 +658,58 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
                 # Detached daemon PID (tty=??) never binds.
                 self.assertEqual(mod._live_proc_chat_binding("rex", bid2, {"pid": 203, "name": "codex"}, "codex"),
                                  (None, None))
+
+    def test_codex_managed_daemon_binds_unambiguously_and_refuses_ambiguity(self):
+        mod = load_backends()
+        tid1 = "11111111-1111-4111-8111-111111111111"
+        tid2 = "22222222-2222-4222-8222-222222222222"
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            daemon_dir = home_path / "app-server-daemon"
+            daemon_dir.mkdir()
+            (daemon_dir / "daemon.pid").write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+            sessions = home_path / "sessions" / "2026" / "12" / "01"
+            locks = home_path / "thread-writer-locks"
+            sessions.mkdir(parents=True)
+            locks.mkdir(parents=True)
+            rollout1 = sessions / f"rollout-2026-12-01T00-00-00-{tid1}.jsonl"
+            rollout2 = sessions / f"rollout-2026-12-01T00-00-01-{tid2}.jsonl"
+            rollout1.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+            rollout2.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+            lock1 = locks / f"{tid1}.lock"
+            lock2 = locks / f"{tid2}.lock"
+            lock1.write_text("", encoding="utf-8")
+            lock2.write_text("", encoding="utf-8")
+
+            db = sqlite3.connect(home_path / "state_5.sqlite")
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT, rollout_path TEXT, archived INTEGER)")
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, 0)", (tid1, "/repo/alpha", "", "Fix mobile layout", str(rollout1)))
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, 0)", (tid2, "/repo/alpha", "", "Audit auth flow", str(rollout2)))
+            db.commit()
+            db.close()
+
+            with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"):
+                # Single active thread in cwd -> binds cleanly.
+                with mock.patch.object(mod, "_open_files_for_pids", return_value=[str(rollout1), str(lock1)]):
+                    ref = mod._probe_codex_daemon_session("/repo/alpha")
+                    self.assertEqual(ref["value"], tid1)
+                    self.assertEqual(ref["transcript_path"], os.path.realpath(rollout1))
+                    # Multiple codex panes in same cwd -> refuses to guess.
+                    self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha", same_cwd_count=2))
+                    # Wrong cwd -> never binds.
+                    self.assertIsNone(mod._probe_codex_daemon_session("/repo/other"))
+
+                # Two active threads in same cwd -> refuses without unique title, binds with unique title match.
+                with mock.patch.object(mod, "_open_files_for_pids", return_value=[str(lock1), str(lock2)]):
+                    self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha"))
+                    ref2 = mod._probe_codex_daemon_session("/repo/alpha", title="Audit auth flow | alpha")
+                    self.assertEqual(ref2["value"], tid2)
+
+            # Non-daemon process on daemon.pid -> never binds.
+            with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_chat_ps", return_value="zsh"):
+                self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha"))
 
 
 if __name__ == "__main__":

@@ -495,9 +495,13 @@ function clearDockIfAnswered() {
 function renderSessionModes(pane) {
   document.getElementById('sessionModes').hidden = !pane;
   const history = paneHasConversationHistory(pane);
-  document.getElementById('historyRetryBtn').hidden = !history;
   if (!history && paneContentMode() === 'chat') {
-    if (pane) showLiveConversation(); else showTerminalMode();
+    if (pane) {
+      const reason = !pane.agent ? 'shell' : (pane.chat_unavailable || 'no-session');
+      if (!history_.unsupportedPanel || history_.unavailable !== reason) showUnsupportedChat(reason);
+    } else {
+      showTerminalMode();
+    }
   }
 }
 
@@ -520,7 +524,6 @@ function openTerminal(paneId) {
   const entering = activePane !== paneId;
   if (entering) {
     terminalViewPinned = false;
-    document.getElementById('terminalView').classList.remove('live-conversation');
     navClose('history', hideHistory);
     resetHistoryDisclosures();
     hideSearch(); clearPaneMirror(); hideSendError();

@@ -15,7 +15,7 @@
 <meta name="theme-color" content="#f5f5f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <!-- Blocking, before the stylesheet: restore a saved appearance before the first paint. -->
-<script src="js/i18n.js?v=omni-launch-1"></script>
+<script src="js/i18n.js?v=codex-mobile-2"></script>
 <script src="js/theme.js?v=themes-1"></script>
 <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
@@ -27,7 +27,7 @@ import { play, bind } from './js/cuelume.js';
 window.cue = play;
 document.addEventListener('DOMContentLoaded', () => bind());
 </script>
-<link rel="stylesheet" href="app.css?v=agy-wrap-1">
+<link rel="stylesheet" href="app.css?v=codex-mobile-2">
 </head>
 <body>
 
@@ -187,13 +187,6 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <div class="term-display-options">
         <button type="button" class="icon-toggle" id="searchBtn" aria-pressed="false" onclick="toggleSearch()" data-i18n="Find in output">Find in output</button>
         <button type="button" onclick="closeTermDisplay(); followPane()" data-i18n="Refresh pane">Refresh pane</button>
-        <div class="term-layout-choice" role="group" aria-labelledby="termLayoutLabel">
-          <span id="termLayoutLabel" data-i18n="Terminal layout">Terminal layout</span>
-          <button type="button" data-term-layout="auto" aria-pressed="true" onclick="setTerminalLayout('auto')" data-i18n="Auto">Auto</button>
-          <button type="button" data-term-layout="original" aria-pressed="false" onclick="setTerminalLayout('original')" data-i18n="Original layout">Original layout</button>
-          <button type="button" data-term-layout="reading" aria-pressed="false" onclick="setTerminalLayout('reading')" data-i18n="Phone reading">Phone reading</button>
-          <p id="termLayoutHint"></p>
-        </div>
         <div class="term-font-option">
           <button type="button" onclick="stepTermFontSize(-1)" aria-label="Smaller terminal text">A−</button>
           <span id="termFontValue"></span>
@@ -201,10 +194,6 @@ document.addEventListener('DOMContentLoaded', () => bind());
         </div>
       </div>
     </details>
-  </div>
-  <div class="session-live-note" id="sessionLiveNote">
-    <span data-i18n="Live output from the original terminal">Live output from the original terminal</span>
-    <button type="button" id="historyRetryBtn" onclick="openHistory()" data-i18n="Chat history" hidden>Chat history</button>
   </div>
   <!-- space > tab > pane, the same three levels herdr itself has. ONE row says the lower two, read
        left to right the way a multiplexer's status line is: every pane in this space, in herdr's
@@ -219,7 +208,6 @@ document.addEventListener('DOMContentLoaded', () => bind());
   </div>
   <div class="core-screen-bar" id="coreScreenBar" hidden>
     <span id="coreScreenLabel"></span>
-    <button type="button" id="coreScreenLayout" onclick="setTerminalLayout(this.dataset.nextLayout)"></button>
   </div>
   <div class="term-history" id="termHistory" style="display:none">
     <div class="hist-bar">
@@ -358,19 +346,19 @@ document.addEventListener('DOMContentLoaded', () => bind());
 </div>
 <div id="omniToast" class="omni-toast" role="status" aria-live="polite" style="display:none"></div>
 
-<script src="js/state.js?v=live-conversation-1"></script>
+<script src="js/state.js?v=codex-mobile-2"></script>
 <script src="js/markdown.js"></script>
-<script src="js/diff.js?v=agy-wrap-1"></script>
+<script src="js/diff.js?v=codex-mobile-2"></script>
 <script src="js/triage.js"></script>
-<script src="js/omni.js?v=agy-wrap-1"></script>
+<script src="js/omni.js?v=codex-mobile-2"></script>
 <script src="js/spaces.js?v=omni-launch-1"></script>
-<script src="js/cards.js?v=live-conversation-1"></script>
+<script src="js/cards.js?v=codex-mobile-2"></script>
 <script src="js/pane-search.js"></script>
-<script src="js/mirror.js?v=live-conversation-1"></script>
-<script src="js/upload.js?v=live-conversation-1"></script>
-<script src="js/replies.js?v=native-tabs-1"></script>
+<script src="js/mirror.js?v=codex-mobile-2"></script>
+<script src="js/upload.js?v=codex-mobile-2"></script>
+<script src="js/replies.js?v=codex-mobile-2"></script>
 <script src="js/nav.js"></script>
-<script src="js/palette.js"></script>
+<script src="js/palette.js?v=codex-mobile-2"></script>
 <script src="js/push.js"></script>
 </body>
 </html>

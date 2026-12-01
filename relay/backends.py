@@ -21,6 +21,7 @@ import os
 import re
 import selectors
 import shutil
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -93,6 +94,7 @@ _AGY_DB_RE = re.compile(rf"(?:^|/)conversations/({_UUID_RE.pattern})\.db(?:-wal|
 _AGY_BRAIN_RE = re.compile(rf"(?:^|/)brain/({_UUID_RE.pattern})(?:/|$)")
 _OMP_LOCK_RE = re.compile(rf"(?:^|/)session-owners/({_UUID_RE.pattern})\.lock$")
 _CODEX_ROLLOUT_RE = re.compile(rf"^rollout-.*-({_UUID_RE.pattern})\.jsonl$")
+_CODEX_LOCK_RE = re.compile(rf"(?:^|/)thread-writer-locks/({_UUID_RE.pattern})\.lock$")
 _CLAUDE_JSONL_RE = re.compile(rf"^({_UUID_RE.pattern})\.jsonl$")
 _KIMI_SESSION_RE = re.compile(rf"(?:^|/)(session_{_UUID_RE.pattern})(?:/|$)")
 
@@ -611,9 +613,105 @@ def _live_agent_owner(foreground: dict | None, ancestors: list | None = None,
     return None, ""
 
 
+def _probe_codex_daemon_session(cwd: str = "", title: str = "", *,
+                                same_cwd_count: int = 1) -> dict | None:
+    """Resolve an active Codex thread owned by the local managed daemon, only when unambiguous."""
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or os.name != "posix":
+        return None
+    sessions_real = os.path.realpath(os.path.expanduser(_CODEX_SESSIONS_DIR))
+    if os.path.basename(sessions_real) != "sessions":
+        return None
+    codex_home = os.path.dirname(sessions_real)
+    pid_file = os.path.join(codex_home, "app-server-daemon", "daemon.pid")
+    state_db = os.path.join(codex_home, "state_5.sqlite")
+    if not os.path.isfile(pid_file) or not os.path.isfile(state_db):
+        return None
+    try:
+        with open(pid_file, "rb") as handle:
+            raw = handle.read(4097)
+        if len(raw) > 4096:
+            return None
+        daemon_pid = json.loads(raw).get("pid")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if type(daemon_pid) is not int or daemon_pid <= 0:
+        return None
+    daemon_args = _chat_ps(daemon_pid, "args")
+    if "codex" not in daemon_args or "app-server" not in daemon_args:
+        return None
+    open_files = _open_files_for_pids([daemon_pid])
+    if not open_files:
+        return None
+    locks_root = os.path.join(codex_home, "thread-writer-locks")
+    active_ids: set[str] = set()
+    open_rollouts: dict[str, str] = {}
+    for path in open_files:
+        if path.endswith(".jsonl"):
+            real = _path_under(path, _CODEX_SESSIONS_DIR)
+            if real and os.path.isfile(real):
+                m = _CODEX_ROLLOUT_RE.match(os.path.basename(real))
+                if m:
+                    sid = m.group(1)
+                    active_ids.add(sid)
+                    open_rollouts[sid] = real
+        elif path.endswith(".lock"):
+            real = _path_under(path, locks_root)
+            if real:
+                m = _CODEX_LOCK_RE.search(real.replace(os.sep, "/"))
+                if m:
+                    active_ids.add(m.group(1))
+    if not active_ids:
+        return None
+    target_cwd = os.path.realpath(cwd)
+    ordered = sorted(active_ids)
+    placeholders = ",".join("?" for _ in ordered)
+    try:
+        with sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=0.4) as conn:
+            rows = conn.execute(
+                f"SELECT id, cwd, name, title, rollout_path FROM threads WHERE id IN ({placeholders})",
+                ordered,
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+    matches = []
+    for sid, row_cwd, row_name, row_title, row_rollout in rows:
+        if not isinstance(row_cwd, str) or not os.path.isabs(row_cwd):
+            continue
+        if os.path.realpath(row_cwd) != target_cwd:
+            continue
+        matches.append((sid, row_name or "", row_title or "", row_rollout or ""))
+    if not matches:
+        return None
+    if len(matches) == 1 and same_cwd_count <= 1:
+        chosen = matches[0]
+    else:
+        clean_title = (title or "").split("|", 1)[0].strip().casefold()
+        if not clean_title:
+            return None
+        narrowed = [
+            row for row in matches
+            if clean_title in (row[1].strip().casefold(), row[2].strip().casefold())
+            or (row[1].strip() and row[1].strip().casefold().startswith(clean_title))
+            or (row[2].strip() and row[2].strip().casefold().startswith(clean_title))
+        ]
+        if len(narrowed) != 1:
+            return None
+        chosen = narrowed[0]
+    sid, _, _, row_rollout = chosen
+    ref = {"agent": "codex", "kind": "id", "value": sid}
+    rollout = open_rollouts.get(sid) or (
+        _path_under(row_rollout, _CODEX_SESSIONS_DIR) if row_rollout and os.path.isfile(row_rollout) else None
+    )
+    if rollout:
+        ref["transcript_path"] = rollout
+    return ref
+
+
 def _live_proc_chat_binding(backend: str, address: str, foreground: dict | None,
                             agent_hint: str = "", *, scope: str = "",
-                            ancestors: list | None = None) -> tuple[dict | None, str | None]:
+                            ancestors: list | None = None,
+                            cwd: str = "", title: str = "",
+                            same_cwd_count: int = 1) -> tuple[dict | None, str | None]:
     """Bind a local pane to its live agent's active transcript without hooks."""
     owner, agent = _live_agent_owner(foreground, ancestors, agent_hint)
     if not owner or not agent:
@@ -623,6 +721,9 @@ def _live_proc_chat_binding(backend: str, address: str, foreground: dict | None,
         children = _child_pids_in_job(owner)
         if children:
             ref = _probe_live_session(agent, children)
+    if not ref and agent == "codex":
+        pane_cwd = cwd or (foreground.get("cwd") if isinstance(foreground, dict) else "") or ""
+        ref = _probe_codex_daemon_session(pane_cwd, title, same_cwd_count=same_cwd_count)
     if not ref:
         return None, None
     # Re-check the process incarnation hasn't changed while inspecting FDs.
@@ -661,7 +762,9 @@ def _hc_chat_binding(hc_bin: str, raw_addr: str, agent: str = "", *,
             return {"agent": "omp", "kind": "path", "value": path}, _opaque_id(raw_addr, pid, nonce, path)
         if type(pid) is int and pid > 0 and _process_matches(fg, "omp", pid):
             return None, None  # Opted-in OMP bridge is active (e.g. awaiting first save after /new).
-    return _live_proc_chat_binding("hc", raw_addr, fg, agent)
+    term_cwd = (fg.get("cwd") if isinstance(fg, dict) else "") or terminal.get("cwd") or ""
+    term_title = (terminal.get("title") or "").strip()
+    return _live_proc_chat_binding("hc", raw_addr, fg, agent, cwd=term_cwd, title=term_title)
 
 
 def core_chat_current(meta: dict, target: str) -> bool:
@@ -1162,6 +1265,7 @@ def _rex_chat_is_current(rex_bin: str, meta: dict, token: str) -> bool:
             agent = (meta.get("session_ref") or {}).get("agent", "")
             _, current = _live_proc_chat_binding(
                 "rex", bid, fg, agent, scope=sid, ancestors=process.get("ancestors") or [],
+                cwd=meta.get("cwd") or "", title=meta.get("title") or "",
             )
         return current == token
     process = _rex_block_call(rex_bin, sid, bid, "process")
@@ -1378,6 +1482,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                                 if not session_ref:
                                     session_ref, chat_target = _live_proc_chat_binding(
                                         "rex", bid, fg, agent_kind, scope=sid, ancestors=ancestors,
+                                        cwd=cwd, title=term_title,
                                     )
                                     if session_ref:
                                         agent_kind = session_ref["agent"]
@@ -1393,6 +1498,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                         "status": status_state,
                         "window_id": wid,
                         "cwd": cwd,
+                        "title": term_title,
                         "session_ref": session_ref,
                         "chat_target": chat_target,
                         "chat_binding": binding,
