@@ -22,9 +22,34 @@
 
 // A link is the one place this view could hand a URL to the browser, so only these become one.
 const MD_HREF_OK = /^(https?:|mailto:)/i;
+const MD_FILE_HREF = /^file:\/\/(\/[^\s#?]+)(?:#L(\d+)(?:-L?(\d+))?)?$/i;
 // Code first, so ``**`x`**`` finds the bold and recurses into the code rather than the reverse.
 const MD_INLINE = /(`+)([\s\S]*?)\1|\*\*(\S[\s\S]*?\S|\S)\*\*|\*(\S[\s\S]*?\S|\S)\*|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
 const MD_MAX_DEPTH = 6;
+
+function mdFileRefNode(label, fileMatch) {
+  const code = document.createElement('code');
+  code.className = 'md-file-ref';
+  let decoded = fileMatch[1];
+  try { decoded = decodeURIComponent(decoded); } catch (e) {}
+  const startLine = fileMatch[2];
+  const endLine = fileMatch[3];
+  const lineSuffix = startLine ? (endLine ? `:${startLine}-${endLine}` : `:${startLine}`) : '';
+  const rawLabel = label.trim().replace(/^`([^`]+)`$/, '$1').trim();
+  let display = rawLabel;
+  if (!display || display.startsWith('/') || display.startsWith('file://')) {
+    display = decoded.split('/').filter(Boolean).pop() || decoded;
+  }
+  if (lineSuffix) {
+    const hasLine = new RegExp(`(?::|L)${startLine}(?:\\b|$)`).test(display);
+    if (!hasLine) display += lineSuffix;
+  }
+  code.textContent = display;
+  code.title = startLine
+    ? `${decoded}#L${startLine}${endLine ? `-L${endLine}` : ''}`
+    : decoded;
+  return code;
+}
 
 function mdInline(parent, text, depth = 0) {
   if (depth >= MD_MAX_DEPTH) { parent.appendChild(document.createTextNode(text)); return; }
@@ -53,8 +78,12 @@ function mdInline(parent, text, depth = 0) {
         mdInline(a, label, depth + 1);
         parent.appendChild(a);
       } else {
-        // Not a link -- and not silently dropped either: the reader still sees what was written.
-        parent.appendChild(document.createTextNode(m[0]));
+        const fileMatch = href.match(MD_FILE_HREF);
+        if (fileMatch) {
+          parent.appendChild(mdFileRefNode(label, fileMatch));
+        } else {
+          parent.appendChild(document.createTextNode(m[0]));
+        }
       }
     }
   }
@@ -70,8 +99,42 @@ const MD_QUOTE = /^\s*>\s?(.*)$/;
 const MD_TABLE_RULE = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)+\|?\s*$/;
 
 function mdCells(line) {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-  return trimmed.split('|').map(cell => cell.trim());
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) {
+    let bs = 0;
+    for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) bs++;
+    if (bs % 2 === 0) s = s.slice(0, -1);
+  }
+  const cells = [];
+  let cur = '';
+  let tickLen = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
+      cur += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      let j = i;
+      while (j < s.length && s[j] === '`') j++;
+      const run = j - i;
+      if (!tickLen) tickLen = run;
+      else if (run === tickLen) tickLen = 0;
+      cur += s.slice(i, j);
+      i = j - 1;
+      continue;
+    }
+    if (ch === '|' && !tickLen) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function mdAlign(line) {
@@ -99,11 +162,12 @@ function mdFragment(text) {
     if (fence) {
       flush();
       const closer = fence[1][0];  // ``` is not closed by ~~~
+      const fenceLen = fence[1].length;
       const body = [];
       i += 1;
       while (i < lines.length) {
         const end = lines[i].match(MD_FENCE);
-        if (end && end[1].startsWith(closer)) break;
+        if (end && end[1][0] === closer && end[1].length >= fenceLen && end[2] === '') break;
         body.push(lines[i]); i += 1;
       }
       i += 1;  // past the closing fence, or past the end of an unclosed block

@@ -9,7 +9,10 @@ function diffFragment(diff) {
   for (const line of String(diff ?? '').split('\n')) {
     const row = document.createElement('div');
     if (line === '...') { row.className = 'diff-line gap'; row.textContent = '⋯'; }
-    else {
+    else if (line.startsWith('=== ')) {
+      row.className = 'diff-line file';
+      row.textContent = line.slice(4);
+    } else {
       const mark = line[0];
       row.className = 'diff-line ' + (mark === '+' ? 'add' : mark === '-' ? 'del' : 'ctx');
       // The leading marker is carried by the row's colour and its own gutter cell, so the text

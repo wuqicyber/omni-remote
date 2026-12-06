@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -565,7 +566,7 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
                  mock.patch.object(mod, "_CORE_CHAT_DIR", str(Path(root) / "no-omp")), \
                  mock.patch.object(mod, "_run_cmd", side_effect=fake_hc), \
                  mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
-                 mock.patch.object(mod, "_open_files_for_pids", side_effect=lambda ps: [f for p in ps for f in open_map.get(p, [])]):
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=lambda ps: {p: list(open_map.get(p, ())) for p in ps}):
                 agents, shells, _, _ = mod.poll_hc()
                 self.assertEqual(shells, [])
                 by_id = {a["pane_id"]: a for a in agents}
@@ -641,7 +642,7 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
                  mock.patch.object(mod, "_rex_block_details", side_effect=lambda _b, _s, bid: details[bid]), \
                  mock.patch.object(mod, "_rex_block_call", side_effect=lambda _b, _s, bid, _m: details[bid]["process"]), \
                  mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
-                 mock.patch.object(mod, "_open_files_for_pids", side_effect=lambda ps: [str(rollout)] if 202 in ps else []):
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=lambda ps: {p: ([str(rollout)] if p == 202 else []) for p in ps}):
                 agents, _, _, _ = mod.poll_rex()
                 by_id = {a["pane_id"]: a for a in agents}
                 self.assertTrue(by_id[f"rex:{bid1}"]["has_session"])
@@ -691,7 +692,7 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
             with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
                  mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"):
                 # Single active thread in cwd -> binds cleanly.
-                with mock.patch.object(mod, "_open_files_for_pids", return_value=[str(rollout1), str(lock1)]):
+                with mock.patch.object(mod, "_open_files_by_pid", return_value={4242: [str(rollout1), str(lock1)]}):
                     ref = mod._probe_codex_daemon_session("/repo/alpha")
                     self.assertEqual(ref["value"], tid1)
                     self.assertEqual(ref["transcript_path"], os.path.realpath(rollout1))
@@ -701,7 +702,7 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
                     self.assertIsNone(mod._probe_codex_daemon_session("/repo/other"))
 
                 # Two active threads in same cwd -> refuses without unique title, binds with unique title match.
-                with mock.patch.object(mod, "_open_files_for_pids", return_value=[str(lock1), str(lock2)]):
+                with mock.patch.object(mod, "_open_files_by_pid", return_value={4242: [str(lock1), str(lock2)]}):
                     self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha"))
                     ref2 = mod._probe_codex_daemon_session("/repo/alpha", title="Audit auth flow | alpha")
                     self.assertEqual(ref2["value"], tid2)
@@ -710,6 +711,684 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
             with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
                  mock.patch.object(mod, "_chat_ps", return_value="zsh"):
                 self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha"))
+
+    def test_poll_hc_and_poll_rex_refuse_ambiguous_codex_daemon_for_same_cwd(self):
+        mod = load_backends()
+        tid_alpha = "11111111-1111-4111-8111-111111111111"
+        tid_beta = "22222222-2222-4222-8222-222222222222"
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            daemon_dir = home_path / "app-server-daemon"
+            daemon_dir.mkdir()
+            (daemon_dir / "daemon.pid").write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+            sessions = home_path / "sessions" / "2026" / "12" / "01"
+            locks = home_path / "thread-writer-locks"
+            sessions.mkdir(parents=True)
+            locks.mkdir(parents=True)
+            r_alpha = sessions / f"rollout-2026-12-01T00-00-00-{tid_alpha}.jsonl"
+            r_beta = sessions / f"rollout-2026-12-01T00-00-01-{tid_beta}.jsonl"
+            r_alpha.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+            r_beta.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+            l_alpha = locks / f"{tid_alpha}.lock"
+            l_beta = locks / f"{tid_beta}.lock"
+            l_alpha.touch()
+            l_beta.touch()
+
+            db = sqlite3.connect(home_path / "state_5.sqlite")
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT, rollout_path TEXT)")
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?)", (tid_alpha, "/repo/alpha", "", "Alpha task", str(r_alpha)))
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?)", (tid_beta, "/repo/beta", "", "Beta task", str(r_beta)))
+            db.commit()
+            db.close()
+
+            procs = {
+                101: {"pid": 101, "ppid": 100, "pgid": 101, "tty": "ttys001", "interactive": True,
+                      "started": "Sun Dec 01 01:00:00 2026", "agent": "codex"},
+                102: {"pid": 102, "ppid": 100, "pgid": 102, "tty": "ttys002", "interactive": True,
+                      "started": "Sun Dec 01 01:00:00 2026", "agent": "codex"},
+                103: {"pid": 103, "ppid": 100, "pgid": 103, "tty": "ttys003", "interactive": True,
+                      "started": "Sun Dec 01 01:00:00 2026", "agent": "codex"},
+            }
+            open_map = {4242: [str(r_alpha), str(l_alpha), str(r_beta), str(l_beta)]}
+
+            hc_terminals = [
+                {"address": "t1", "state": "live", "cwd": "/repo/alpha", "title": "",
+                 "foreground": {"pid": 101, "name": "codex", "argv": ["codex"], "cwd": "/repo/alpha"}},
+                {"address": "t2", "state": "live", "cwd": "/repo/alpha", "title": "",
+                 "foreground": {"pid": 102, "name": "codex", "argv": ["codex"], "cwd": "/repo/alpha"}},
+                {"address": "t3", "state": "live", "cwd": "/repo/beta", "title": "",
+                 "foreground": {"pid": 103, "name": "codex", "argv": ["codex"], "cwd": "/repo/beta"}},
+            ]
+            with mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+                 mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", str(home_path / "no-hooks")), \
+                 mock.patch.object(mod, "_run_cmd", return_value=_proc(json.dumps({"terminals": hc_terminals}))), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_child_pids_in_job", return_value=[]), \
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=lambda ps: {p: list(open_map.get(p, ())) for p in ps}):
+                hc_agents, _, _, _ = mod.poll_hc()
+            hc_by_id = {a["pane_id"]: a for a in hc_agents}
+            self.assertFalse(hc_by_id["hc:t1"]["has_session"])
+            self.assertFalse(hc_by_id["hc:t2"]["has_session"])
+            self.assertTrue(hc_by_id["hc:t3"]["has_session"])
+            self.assertEqual(mod.get_pane_meta("hc:t3")["session_ref"]["value"], tid_beta)
+
+            sid, wid = "session:1", "window:1"
+            rex_view = {"windows": [{"window_id": wid, "layers": [{"kind": "tiled", "blocks": [
+                {"block_id": "block:a1", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+                {"block_id": "block:a2", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+                {"block_id": "block:b1", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            ]}]}]}
+            rex_details = {
+                "block:a1": {"process": {"foreground": {"pid": 101, "name": "codex", "cwd": "/repo/alpha"}},
+                             "status_records": [], "resume_records": [], "title": ""},
+                "block:a2": {"process": {"foreground": {"pid": 102, "name": "codex", "cwd": "/repo/alpha"}},
+                             "status_records": [], "resume_records": [], "title": ""},
+                "block:b1": {"process": {"foreground": {"pid": 103, "name": "codex", "cwd": "/repo/beta"}},
+                             "status_records": [], "resume_records": [], "title": ""},
+            }
+            def fake_rex(argv, timeout=8.0):
+                if "ls" in argv:
+                    return _proc(json.dumps({"sessions": [{"session_id": sid}]}))
+                if "inspect" in argv:
+                    return _proc(json.dumps(rex_view))
+                return _proc("", returncode=1)
+
+            with mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+                 mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_REX_AGENT_CHAT_DIR", str(home_path / "no-hooks")), \
+                 mock.patch.object(mod, "_REX_CHAT_DIR", str(home_path / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=fake_rex), \
+                 mock.patch.object(mod, "_rex_local_host", return_value="host:local"), \
+                 mock.patch.object(mod, "_rex_block_details", side_effect=lambda _b, _s, bid: rex_details[bid]), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_child_pids_in_job", return_value=[]), \
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=lambda ps: {p: list(open_map.get(p, ())) for p in ps}):
+                rex_agents, _, _, _ = mod.poll_rex()
+            rex_by_id = {a["pane_id"]: a for a in rex_agents}
+            self.assertFalse(rex_by_id["rex:block:a1"]["has_session"])
+            self.assertFalse(rex_by_id["rex:block:a2"]["has_session"])
+            self.assertTrue(rex_by_id["rex:block:b1"]["has_session"])
+            self.assertEqual(mod.get_pane_meta("rex:block:b1")["session_ref"]["value"], tid_beta)
+
+    def test_open_files_by_pid_parses_multi_pid_lsof_and_batches_in_poll_hc(self):
+        mod = load_backends()
+        lsof_out = "\n".join([
+            "p101",
+            "f0",
+            "n/dev/ttys001",
+            "f3",
+            "n/tmp/a.lock",
+            "f4",
+            "npipe:1234",
+            "f5",
+            "n/tmp/a.lock",
+            "p202",
+            "f7",
+            "n/tmp/b.jsonl",
+            "p999",
+            "f1",
+            "n/tmp/ignored",
+        ]) + "\n"
+        real_isdir = os.path.isdir
+        with mock.patch.object(os.path, "isdir", side_effect=lambda p: False if p == "/proc" else real_isdir(p)), \
+             mock.patch.object(mod, "_run_cmd", return_value=_proc(lsof_out)) as run:
+            parsed = mod._open_files_by_pid([101, 202, 303])
+        self.assertEqual(parsed, {
+            101: ["/dev/ttys001", "/tmp/a.lock"],
+            202: ["/tmp/b.jsonl"],
+            303: [],
+        })
+        run.assert_called_once_with(["lsof", "-nP", "-Fn", "-a", "-d", "0-1024", "-p", "101,202,303"], timeout=1.5)
+
+        # Verify poll_hc batches both local agent PIDs into a single lsof call.
+        cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        with tempfile.TemporaryDirectory() as root:
+            agy_dir = Path(root) / "agy"
+            tfile = agy_dir / "brain" / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+            tfile.parent.mkdir(parents=True)
+            tfile.write_text('{"step_index":0,"type":"USER_INPUT","content":"hi"}\n')
+            lock_file = agy_dir / "presence" / f"{cid}.lock"
+            lock_file.parent.mkdir(parents=True)
+            lock_file.touch()
+
+            omp_dir = Path(root) / "omp"
+            omp_jsonl = omp_dir / "agent" / "sessions" / "proj" / f"2026-12-01_{cid}.jsonl"
+            omp_jsonl.parent.mkdir(parents=True)
+            omp_jsonl.write_text('{"type":"message"}\n')
+
+            procs = {
+                101: {"pid": 101, "ppid": 100, "pgid": 101, "tty": "ttys001", "interactive": True,
+                      "started": "Sun Dec 01 01:00:00 2026", "agent": "agy"},
+                102: {"pid": 102, "ppid": 100, "pgid": 102, "tty": "ttys002", "interactive": True,
+                      "started": "Sun Dec 01 01:00:00 2026", "agent": "omp"},
+            }
+            hc_terminals = [
+                {"address": "t1", "state": "live", "cwd": "/repo",
+                 "foreground": {"pid": 101, "name": "agy", "argv": ["agy"], "cwd": "/repo"}},
+                {"address": "t2", "state": "live", "cwd": "/repo",
+                 "foreground": {"pid": 102, "name": "omp", "argv": ["omp"], "cwd": "/repo"}},
+            ]
+            lsof_calls = []
+            batched_lsof = f"p101\nf3\nn{lock_file}\np102\nf4\nn{omp_jsonl}\n"
+
+            def fake_run(argv, timeout=8.0):
+                if argv[0] == "lsof":
+                    lsof_calls.append(argv)
+                    return _proc(batched_lsof)
+                return _proc(json.dumps({"terminals": hc_terminals}))
+
+            with mock.patch.object(os.path, "isdir", side_effect=lambda p: False if p == "/proc" else real_isdir(p)), \
+                 mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+                 mock.patch.object(mod, "_AGY_DATA_DIR", str(agy_dir)), \
+                 mock.patch.object(mod, "_OMP_DIR", str(omp_dir)), \
+                 mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", str(Path(root) / "no-hooks")), \
+                 mock.patch.object(mod, "_CORE_CHAT_DIR", str(Path(root) / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=fake_run), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})):
+                agents, _, _, _ = mod.poll_hc()
+            self.assertEqual(len(lsof_calls), 1)
+            self.assertEqual(lsof_calls[0][-1], "101,102")
+            self.assertEqual({a["pane_id"]: a["has_session"] for a in agents}, {"hc:t1": True, "hc:t2": True})
+
+    def test_rex_chat_is_current_runs_inspect_and_process_concurrently(self):
+        mod = load_backends()
+        barrier = threading.Barrier(2, timeout=2.0)
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root) / "session.jsonl"
+            file.touch()
+            record = {"pid": 42, "nonce": "4394937c-b07a-4bd5-b6d0-034e7091ff1f", "path": str(file)}
+            fg = {"pid": 42, "invoked_path": "/fixture/omp", "name": "bun"}
+            view = {"windows": [{"layers": [{"blocks": [{"block_id": "block:a", "host_id": "host:local"}]}]}]}
+            meta = {"chat_binding": "omp-bridge", "session_id": "session:1", "raw_id": "block:a",
+                    "host_id": "host:local"}
+
+            def inspect_call(*_args, **_kwargs):
+                barrier.wait()
+                return view
+
+            def proc_call(*_args, **_kwargs):
+                barrier.wait()
+                return {"foreground": fg}
+
+            with mock.patch.object(mod, "_private_chat_record", return_value=record), \
+                 mock.patch.object(mod, "_run_json", side_effect=inspect_call), \
+                 mock.patch.object(mod, "_rex_block_call", side_effect=proc_call):
+                _, token, _ = mod._rex_omp_binding("session:1", "block:a", fg)
+                self.assertTrue(mod._rex_chat_is_current("rex", meta, token))
+
+    def test_core_chat_current_returns_false_without_hc_bin(self):
+        mod = load_backends()
+        meta = {"raw_id": "t1", "session_ref": {"agent": "codex"}, "same_cwd_count": 2}
+        with mock.patch.object(mod, "find_hc_bin", return_value=None), \
+             mock.patch.object(mod, "_hc_chat_binding") as bind:
+            self.assertFalse(mod.core_chat_current(meta, "target-token"))
+        bind.assert_not_called()
+
+    def test_poll_hc_and_poll_rex_classify_plain_shells_as_shells_never_agents(self):
+        mod = load_backends()
+        hc_terminals = [
+            {"address": "t16", "state": "live", "agent": "zsh", "cwd": "/repo/app",
+             "foreground": {"pid": 16, "name": "zsh", "argv": ["-zsh"], "cwd": "/repo/app"}},
+            {"address": "t17", "state": "live", "cwd": "/repo/app",
+             "status": {"state": "idle", "app": "bash"},
+             "foreground": {"pid": 17, "name": "bash", "argv": ["bash"], "cwd": "/repo/app"}},
+            {"address": "t18", "state": "live", "cwd": "/repo/app",
+             "status": {"state": "idle"},
+             "foreground": {"pid": 18, "name": "/bin/zsh", "argv": ["-zsh"], "cwd": "/repo/app"}},
+        ]
+        with mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+             mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+             mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", "/nonexistent-hooks"), \
+             mock.patch.object(mod, "_CORE_CHAT_DIR", "/nonexistent-omp"), \
+             mock.patch.object(mod, "_run_cmd", return_value=_proc(json.dumps({"terminals": hc_terminals}))):
+            agents, shells, _, _ = mod.poll_hc()
+        self.assertEqual(agents, [])
+        self.assertEqual([s["pane_id"] for s in shells], ["hc:t16", "hc:t17", "hc:t18"])
+
+        sid, wid = "session:1", "window:1"
+        rex_view = {"windows": [{"window_id": wid, "layers": [{"kind": "tiled", "blocks": [
+            {"block_id": "block:s1", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            {"block_id": "block:s2", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            {"block_id": "block:s3", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            {"block_id": "block:s4", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+        ]}]}]}
+        rex_details = {
+            "block:s1": {"process": {"foreground": {"pid": 21, "name": "zsh", "cwd": "/repo/app"}},
+                         "status_records": [{"state": "idle", "app": "zsh"}], "resume_records": [], "title": ""},
+            "block:s2": {"process": {"foreground": {"pid": 22, "name": "fish", "cwd": "/repo/app"}},
+                         "status_records": [{"state": "idle"}], "resume_records": [], "title": ""},
+            # Exited agy (pid 908) leaves stale status_records on a pane that returned to zsh.
+            "block:s3": {"process": {"foreground": {"pid": 72279, "name": "zsh", "cwd": "/repo/app"},
+                                     "ancestors": [{"pid": 72278, "name": "login"}]},
+                         "status_records": [{"state": "idle", "app": "antigravity", "effective_app": "antigravity",
+                                             "owner": {"pid": 908, "name": "agy"}}],
+                         "resume_records": [], "title": ""},
+            # Exited agy replaced by codex: stale agy record must not override codex identity.
+            "block:s4": {"process": {"foreground": {"pid": 80000, "name": "codex", "cwd": "/repo/app"},
+                                     "ancestors": [{"pid": 72279, "name": "zsh"}, {"pid": 72278, "name": "login"}]},
+                         "status_records": [{"state": "done", "app": "antigravity", "effective_app": "antigravity",
+                                             "owner": {"pid": 908, "name": "agy"}}],
+                         "resume_records": [], "title": ""},
+        }
+
+        def fake_rex(argv, timeout=8.0):
+            if "ls" in argv:
+                return _proc(json.dumps({"sessions": [{"session_id": sid}]}))
+            if "inspect" in argv:
+                return _proc(json.dumps(rex_view))
+            return _proc("", returncode=1)
+
+        with mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+             mock.patch.object(mod, "_REX_AGENT_CHAT_DIR", "/nonexistent-hooks"), \
+             mock.patch.object(mod, "_REX_CHAT_DIR", "/nonexistent-omp"), \
+             mock.patch.object(mod, "_run_cmd", side_effect=fake_rex), \
+             mock.patch.object(mod, "_rex_local_host", return_value="host:local"), \
+             mock.patch.object(mod, "_rex_block_details", side_effect=lambda _b, _s, bid: rex_details[bid]), \
+             mock.patch.object(mod, "_chat_process", return_value={}):
+            rex_agents, rex_shells, _, _ = mod.poll_rex()
+        self.assertEqual([(a["pane_id"], a["agent"], a["status"]) for a in rex_agents],
+                         [("rex:block:s4", "codex", "idle")])
+        self.assertEqual([s["pane_id"] for s in rex_shells], ["rex:block:s1", "rex:block:s2", "rex:block:s3"])
+
+    def test_pre_first_turn_agy_binds_via_unique_presence_lock_and_invalidates_on_clear(self):
+        mod = load_backends()
+        cid1 = "aaaaaaaa-1111-4111-8111-111111111111"
+        cid2 = "bbbbbbbb-2222-4222-8222-222222222222"
+        with tempfile.TemporaryDirectory() as root:
+            agy_dir = Path(root) / "agy"
+            lock1 = agy_dir / "presence" / f"{cid1}.lock"
+            lock2 = agy_dir / "presence" / f"{cid2}.lock"
+            db_only = agy_dir / "conversations" / f"{cid1}.db"
+            lock1.parent.mkdir(parents=True)
+            db_only.parent.mkdir(parents=True)
+            lock1.touch()
+            lock2.touch()
+            db_only.touch()
+
+            procs = {
+                101: {"pid": 101, "ppid": 100, "pgid": 101, "tty": "ttys001", "interactive": True,
+                      "started": "Sun Dec  6 12:53:43 2026", "agent": "agy"},
+            }
+            open_map = {101: [str(lock1)]}
+            term = {
+                "address": "t1", "state": "live", "rows": 40, "cwd": "/repo/app", "title": "Antigravity",
+                "foreground": {"pid": 101, "name": "agy", "argv": ["agy"], "cwd": "/repo/app"},
+            }
+
+            def fake_hc(argv, timeout=8.0):
+                if argv[1] == "ls":
+                    return _proc(json.dumps({"terminals": [term]}))
+                if argv[1] == "get":
+                    return _proc(json.dumps(term))
+                return _proc("", returncode=1)
+
+            with mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+                 mock.patch.object(mod, "_AGY_DATA_DIR", str(agy_dir)), \
+                 mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", str(Path(root) / "no-hooks")), \
+                 mock.patch.object(mod, "_CORE_CHAT_DIR", str(Path(root) / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=fake_hc), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=lambda ps: {p: list(open_map.get(p, ())) for p in ps}):
+                # No transcript_full.jsonl exists yet, yet unique presence lock binds immediately.
+                agents, _, _, _ = mod.poll_hc()
+                self.assertEqual(len(agents), 1)
+                self.assertTrue(agents[0]["has_session"])
+                meta1 = mod.get_pane_meta("hc:t1")
+                self.assertEqual(meta1["session_ref"], {"agent": "agy", "kind": "id", "value": cid1})
+                target1 = agents[0]["chat_target"]
+                self.assertTrue(mod.core_chat_current(meta1, target1))
+
+                # After /clear, lock changes to cid2 -> old chat_target invalidates cleanly and new poll binds cid2.
+                open_map[101] = [str(lock2)]
+                self.assertFalse(mod.core_chat_current(meta1, target1))
+                agents2, _, _, _ = mod.poll_hc()
+                self.assertTrue(agents2[0]["has_session"])
+                self.assertEqual(mod.get_pane_meta("hc:t1")["session_ref"]["value"], cid2)
+                self.assertNotEqual(agents2[0]["chat_target"], target1)
+
+                # DB-only handle without a presence lock still requires a transcript on disk.
+                open_map[101] = [str(db_only)]
+                self.assertIsNone(mod._probe_live_session("agy", [101]))
+
+    def test_idle_codex_managed_daemon_binds_via_title_or_started_epoch_and_reports_ambiguity(self):
+        mod = load_backends()
+        tid_old = "11111111-1111-4111-8111-111111111111"
+        tid_new = "22222222-2222-4222-8222-222222222222"
+        tid_arch = "33333333-3333-4333-8333-333333333333"
+        started_str = "Sun Dec  6 12:53:43 2026"
+        started_epoch = mod._parse_lstart_epoch(started_str)
+        self.assertIsNotNone(started_epoch)
+        self.assertEqual(started_epoch, mod._parse_lstart_epoch("Sun Dec 6 12:53:43 2026"))
+
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            daemon_dir = home_path / "app-server-daemon"
+            daemon_dir.mkdir()
+            (daemon_dir / "daemon.pid").write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+            sessions = home_path / "sessions" / "2026" / "12" / "06"
+            sessions.mkdir(parents=True)
+            r_old = sessions / f"rollout-2026-12-06T00-00-00-{tid_old}.jsonl"
+            r_new = sessions / f"rollout-2026-12-06T12-54-00-{tid_new}.jsonl"
+            r_arch = sessions / f"rollout-2026-12-06T12-55-00-{tid_arch}.jsonl"
+            for r in (r_old, r_new, r_arch):
+                r.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+
+            db = sqlite3.connect(home_path / "state_5.sqlite")
+            db.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT, "
+                "rollout_path TEXT, archived INTEGER, updated_at INTEGER)"
+            )
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, 0, ?)",
+                (tid_old, "/repo/alpha", "", "Old task", str(r_old), int(started_epoch) - 3600),
+            )
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, 0, ?)",
+                (tid_new, "/repo/alpha", "", "Active idle task", str(r_new), int(started_epoch) + 10),
+            )
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, 1, ?)",
+                (tid_arch, "/repo/alpha", "", "Archived task", str(r_arch), int(started_epoch) + 99),
+            )
+            db.commit()
+            db.close()
+
+            with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_open_files_by_pid", return_value={4242: []}):
+                # 1. Idle daemon with zero open locks/rollouts binds via started_epoch when same_cwd_count == 1.
+                ref = mod._probe_codex_daemon_session("/repo/alpha", started_epoch=started_epoch)
+                self.assertEqual(ref["value"], tid_new)
+                self.assertEqual(ref["transcript_path"], os.path.realpath(r_new))
+
+                # 2. Refuses stale threads updated before process started.
+                self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha", started_epoch=started_epoch + 500))
+
+                # 3. Unique title match binds even when same_cwd_count == 2, and skips archived threads.
+                ref_title = mod._probe_codex_daemon_session("/repo/alpha", title="Old task | alpha", same_cwd_count=2)
+                self.assertEqual(ref_title["value"], tid_old)
+                self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha", title="Archived task", same_cwd_count=1))
+
+                # 4. Two panes sharing cwd without unique title -> refuses to guess.
+                self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha", same_cwd_count=2, started_epoch=started_epoch))
+                # 5. Generic banner titles never cross-bind.
+                for generic in ("codex", "OpenAI Codex", "New chat"):
+                    self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha", title=generic, same_cwd_count=2))
+
+            # 6. While sibling A holds an active lock, named idle sibling B still binds uniquely by title.
+            lock_new = home_path / "thread-writer-locks" / f"{tid_new}.lock"
+            lock_new.parent.mkdir(parents=True, exist_ok=True)
+            lock_new.touch()
+            with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_open_files_by_pid", return_value={4242: [str(lock_new)]}):
+                ref_sibling = mod._probe_codex_daemon_session("/repo/alpha", title="Old task | alpha", same_cwd_count=2)
+                self.assertEqual(ref_sibling["value"], tid_old)
+
+            # Millisecond updated_at normalization and minimal threads schema compatibility.
+            db = sqlite3.connect(home_path / "state_5.sqlite")
+            db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (int((started_epoch + 5) * 1000), tid_new))
+            db.commit()
+            db.close()
+            with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_open_files_by_pid", return_value={4242: []}):
+                ref_ms = mod._probe_codex_daemon_session("/repo/alpha", started_epoch=started_epoch)
+                self.assertEqual(ref_ms["value"], tid_new)
+
+            db = sqlite3.connect(home_path / "state_5.sqlite")
+            db.execute("DROP TABLE threads")
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT, rollout_path TEXT)")
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?)", (tid_new, "/repo/alpha", "", "Minimal schema", str(r_new)))
+            db.commit()
+            db.close()
+            with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_open_files_by_pid", return_value={4242: []}):
+                self.assertEqual(
+                    mod._probe_codex_daemon_session("/repo/alpha", title="Minimal schema")["value"],
+                    tid_new,
+                )
+                self.assertIsNone(mod._probe_codex_daemon_session("/repo/alpha", started_epoch=started_epoch))
+
+            # Verify poll_hc and poll_rex emit chat_unavailable="multi-pane-ambiguous" for 2 ambiguous Codex panes.
+            procs = {
+                101: {"pid": 101, "ppid": 100, "pgid": 101, "tty": "ttys001", "interactive": True,
+                      "started": started_str, "agent": "codex"},
+                102: {"pid": 102, "ppid": 100, "pgid": 102, "tty": "ttys002", "interactive": True,
+                      "started": started_str, "agent": "codex"},
+            }
+            hc_terminals = [
+                {"address": "t1", "state": "live", "cwd": "/repo/alpha", "title": "",
+                 "foreground": {"pid": 101, "name": "codex", "argv": ["codex"], "cwd": "/repo/alpha"}},
+                {"address": "t2", "state": "live", "cwd": "/repo/alpha", "title": "",
+                 "foreground": {"pid": 102, "name": "codex", "argv": ["codex"], "cwd": "/repo/alpha"}},
+            ]
+            with mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+                 mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", str(home_path / "no-hooks")), \
+                 mock.patch.object(mod, "_run_cmd", return_value=_proc(json.dumps({"terminals": hc_terminals}))), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_child_pids_in_job", return_value=[]), \
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=lambda ps: {p: [] for p in ps}):
+                hc_agents, _, _, _ = mod.poll_hc()
+            self.assertEqual([a["chat_unavailable"] for a in hc_agents],
+                             ["multi-pane-ambiguous", "multi-pane-ambiguous"])
+
+            sid, wid = "session:1", "window:1"
+            rex_view = {"windows": [{"window_id": wid, "layers": [{"kind": "tiled", "blocks": [
+                {"block_id": "block:c1", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+                {"block_id": "block:c2", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            ]}]}]}
+            rex_details = {
+                "block:c1": {"process": {"foreground": {"pid": 101, "name": "codex", "cwd": "/repo/alpha"}},
+                             "status_records": [], "resume_records": [], "title": ""},
+                "block:c2": {"process": {"foreground": {"pid": 102, "name": "codex", "cwd": "/repo/alpha"}},
+                             "status_records": [], "resume_records": [], "title": ""},
+            }
+
+            def fake_rex(argv, timeout=8.0):
+                if "ls" in argv:
+                    return _proc(json.dumps({"sessions": [{"session_id": sid}]}))
+                if "inspect" in argv:
+                    return _proc(json.dumps(rex_view))
+                return _proc("", returncode=1)
+
+            with mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+                 mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_REX_AGENT_CHAT_DIR", str(home_path / "no-hooks")), \
+                 mock.patch.object(mod, "_REX_CHAT_DIR", str(home_path / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=fake_rex), \
+                 mock.patch.object(mod, "_rex_local_host", return_value="host:local"), \
+                 mock.patch.object(mod, "_rex_block_details", side_effect=lambda _b, _s, bid: rex_details[bid]), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_child_pids_in_job", return_value=[]), \
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=lambda ps: {p: [] for p in ps}):
+                rex_agents, _, _, _ = mod.poll_rex()
+            self.assertEqual([a["chat_unavailable"] for a in rex_agents],
+                             ["multi-pane-ambiguous", "multi-pane-ambiguous"])
+
+    def test_live_binding_for_opencode_cursor_and_gemini(self):
+        mod = load_backends()
+        started_str = "Sun Dec  6 12:53:43 2026"
+        started_epoch = mod._parse_lstart_epoch(started_str)
+        oc_old = "ses_old123456789"
+        oc_new = "ses_new123456789"
+        cursor_sid = "11111111-aaaa-4aaa-8aaa-111111111111"
+        gemini_sid = "22222222-bbbb-4bbb-8bbb-222222222222"
+
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            # 1. OpenCode DB
+            oc_db = root_path / "opencode.db"
+            conn = sqlite3.connect(oc_db)
+            conn.execute(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, "
+                "title TEXT, time_created INTEGER, time_updated INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)",
+                (oc_old, "/repo/app", "Fix login flow", int((started_epoch - 600) * 1000), int((started_epoch - 600) * 1000)),
+            )
+            conn.execute(
+                "INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)",
+                (oc_new, "/repo/app", "New session - 2026-12-06T12:54:00", int((started_epoch + 5) * 1000), int((started_epoch + 5) * 1000)),
+            )
+            conn.commit()
+            conn.close()
+
+            # 2. Cursor transcript
+            cursor_dir = root_path / "cursor-projects"
+            cursor_file = cursor_dir / "repo-app" / "agent-transcripts" / cursor_sid / f"{cursor_sid}.jsonl"
+            cursor_file.parent.mkdir(parents=True)
+            cursor_file.write_text('{"role":"user","message":{"content":[{"type":"text","text":"hi"}]}}\n', encoding="utf-8")
+
+            # 3. Gemini transcript
+            gemini_dir = root_path / "gemini-tmp"
+            gemini_file = gemini_dir / "proj" / "chats" / f"session-2026-12-06-{gemini_sid[:8]}.jsonl"
+            gemini_file.parent.mkdir(parents=True)
+            gemini_file.write_text(json.dumps({"sessionId": gemini_sid}) + "\n", encoding="utf-8")
+
+            with mock.patch.object(mod, "_OPENCODE_DB_PATH", str(oc_db)):
+                # Unique title strips "OC | " prefix and binds even across multi-pane.
+                self.assertEqual(
+                    mod._probe_opencode_session("/repo/app", title="OC | Fix login flow | repo", same_cwd_count=2),
+                    {"agent": "opencode", "kind": "id", "value": oc_old},
+                )
+                # Generic titles ("New session", "OpenCode", "OC") never match.
+                for generic in ("OpenCode | New session", "OC | New session - 2026-12-06T12:54:00", "opencode", "OC"):
+                    self.assertIsNone(mod._probe_opencode_session("/repo/app", title=generic, same_cwd_count=2))
+                # Directory and comma-separated DB path overrides work identically to transcript.py.
+                with mock.patch.object(mod, "_OPENCODE_DB_PATH", f"/nonexistent/a.db,{root_path}"):
+                    self.assertEqual(
+                        mod._probe_opencode_session("/repo/app", title="OC | Fix login flow", same_cwd_count=2),
+                        {"agent": "opencode", "kind": "id", "value": oc_old},
+                    )
+                # Single pane binds recent session >= started_epoch - 2, refuses stale/multi-pane.
+                self.assertEqual(
+                    mod._probe_opencode_session("/repo/app", started_epoch=started_epoch),
+                    {"agent": "opencode", "kind": "id", "value": oc_new},
+                )
+                self.assertIsNone(mod._probe_opencode_session("/repo/app", started_epoch=started_epoch + 100))
+                self.assertIsNone(mod._probe_opencode_session("/repo/app", same_cwd_count=2, started_epoch=started_epoch))
+
+            procs = {
+                301: {"pid": 301, "ppid": 100, "pgid": 301, "tty": "ttys001", "interactive": True,
+                      "started": started_str, "agent": "opencode"},
+                302: {"pid": 302, "ppid": 100, "pgid": 302, "tty": "ttys002", "interactive": True,
+                      "started": started_str, "agent": "cursor"},
+                303: {"pid": 303, "ppid": 100, "pgid": 303, "tty": "ttys003", "interactive": True,
+                      "started": started_str, "agent": None},
+            }
+            open_map = {302: [str(cursor_file)], 303: [str(gemini_file)]}
+            hc_terminals = [
+                {"address": "t1", "state": "live", "cwd": "/repo/app", "title": "",
+                 "foreground": {"pid": 301, "name": "opencode", "argv": ["opencode"], "cwd": "/repo/app"}},
+                {"address": "t2", "state": "live", "cwd": "/repo/app", "title": "",
+                 "foreground": {"pid": 302, "name": "cursor-agent", "argv": ["cursor-agent"], "cwd": "/repo/app"}},
+                {"address": "t3", "state": "live", "cwd": "/repo/app", "title": "",
+                 "foreground": {"pid": 303, "name": "node", "argv": ["node", "/opt/homebrew/bin/gemini"], "cwd": "/repo/app"}},
+            ]
+            with mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+                 mock.patch.object(mod, "_OPENCODE_DB_PATH", str(oc_db)), \
+                 mock.patch.object(mod, "_CURSOR_PROJECTS_DIR", str(cursor_dir)), \
+                 mock.patch.object(mod, "_GEMINI_TMP_DIR", str(gemini_dir)), \
+                 mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", str(root_path / "no-hooks")), \
+                 mock.patch.object(mod, "_CORE_CHAT_DIR", str(root_path / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", return_value=_proc(json.dumps({"terminals": hc_terminals}))), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_child_pids_in_job", return_value=[]), \
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=lambda ps: {p: list(open_map.get(p, ())) for p in ps}):
+                agents, _, _, _ = mod.poll_hc()
+            by_id = {a["pane_id"]: a for a in agents}
+            self.assertTrue(by_id["hc:t1"]["has_session"])
+            self.assertEqual(mod.get_pane_meta("hc:t1")["session_ref"], {"agent": "opencode", "kind": "id", "value": oc_new})
+            self.assertTrue(by_id["hc:t2"]["has_session"])
+            self.assertEqual(mod.get_pane_meta("hc:t2")["session_ref"], {"agent": "cursor", "kind": "id", "value": cursor_sid})
+            self.assertTrue(by_id["hc:t3"]["has_session"])
+            self.assertEqual(mod.get_pane_meta("hc:t3")["session_ref"], {"agent": "gemini", "kind": "id", "value": gemini_sid})
+
+            # Ambiguous multi-file open FDs for cursor and gemini must return None.
+            cursor_file2 = cursor_dir / "repo-app" / "agent-transcripts" / "33333333-aaaa-4aaa-8aaa-333333333333.jsonl"
+            cursor_file2.write_text('{"role":"user","message":{"content":[{"type":"text","text":"x"}]}}\n', encoding="utf-8")
+            # Mismatched <uuidA>/<uuidB>.jsonl must never bind.
+            bad_cursor = cursor_dir / "repo-app" / "agent-transcripts" / "33333333-aaaa-4aaa-8aaa-333333333333" / "55555555-aaaa-4aaa-8aaa-555555555555.jsonl"
+            bad_cursor.parent.mkdir(parents=True, exist_ok=True)
+            bad_cursor.write_text('{"role":"user","message":{"content":[{"type":"text","text":"x"}]}}\n', encoding="utf-8")
+            gemini_file2 = gemini_dir / "proj" / "chats" / "session-2026-12-06-44444444.jsonl"
+            gemini_file2.write_text(json.dumps({"sessionId": "44444444-bbbb-4bbb-8bbb-444444444444"}) + "\n", encoding="utf-8")
+            # JSONL line 1 without sessionId must not match a sessionId embedded inside a later message body.
+            bad_gemini = gemini_dir / "proj" / "chats" / "session-2026-12-06-66666666.jsonl"
+            bad_gemini.write_text(
+                json.dumps({"type": "user", "content": "plain"}) + "\n"
+                + json.dumps({"type": "user", "content": 'quoted "sessionId": "66666666-bbbb-4bbb-8bbb-666666666666"'}) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(mod, "_CURSOR_PROJECTS_DIR", str(cursor_dir)), \
+                 mock.patch.object(mod, "_GEMINI_TMP_DIR", str(gemini_dir)):
+                self.assertIsNone(mod._probe_live_session("cursor", [302], open_files_map={302: [str(cursor_file), str(cursor_file2)]}))
+                self.assertIsNone(mod._probe_live_session("cursor", [302], open_files_map={302: [str(bad_cursor)]}))
+                self.assertIsNone(mod._probe_live_session("gemini", [303], open_files_map={303: [str(gemini_file), str(gemini_file2)]}))
+                self.assertIsNone(mod._probe_live_session("gemini", [303], open_files_map={303: [str(bad_gemini)]}))
+
+            # Live Rex title change invalidates a title-bound OpenCode session in _rex_chat_is_current.
+            with mock.patch.object(mod, "_OPENCODE_DB_PATH", str(oc_db)), \
+                 mock.patch.object(mod, "_REX_AGENT_CHAT_DIR", str(root_path / "no-hooks")), \
+                 mock.patch.object(mod, "_REX_CHAT_DIR", str(root_path / "no-omp")), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})):
+                ref_oc, tok_oc = mod._live_proc_chat_binding(
+                    "rex", "block:oc1", {"pid": 301, "name": "opencode"}, "opencode",
+                    scope="session:1", cwd="/repo/app", title="OC | Fix login flow", same_cwd_count=2,
+                )
+                self.assertEqual(ref_oc, {"agent": "opencode", "kind": "id", "value": oc_old})
+                meta_oc = {
+                    "chat_binding": "live-proc", "session_id": "session:1", "raw_id": "block:oc1",
+                    "host_id": "host:local", "cwd": "/repo/app", "title": "OC | Fix login flow",
+                    "same_cwd_count": 2, "session_ref": ref_oc,
+                }
+                view_oc = {"windows": [{"layers": [{"blocks": [{"block_id": "block:oc1", "host_id": "host:local"}]}]}]}
+                live_title = {"title": "OC | Fix login flow"}
+                def fake_block_call(_bin, _sid, _bid, method):
+                    if method == "process":
+                        return {"foreground": {"pid": 301, "name": "opencode"}, "ancestors": []}
+                    if method == "title":
+                        return live_title
+                    return {}
+                with mock.patch.object(mod, "_run_json", return_value=view_oc), \
+                     mock.patch.object(mod, "_rex_block_call", side_effect=fake_block_call):
+                    self.assertTrue(mod._rex_chat_is_current("rex", meta_oc, tok_oc))
+                    live_title = {"title": "OC | New session"}
+                    self.assertFalse(mod._rex_chat_is_current("rex", meta_oc, tok_oc))
+
+            # Two untitled opencode panes sharing cwd emit chat_unavailable="multi-pane-ambiguous".
+            procs[304] = {"pid": 304, "ppid": 100, "pgid": 304, "tty": "ttys004", "interactive": True,
+                          "started": started_str, "agent": "opencode"}
+            two_oc = [
+                {"address": "t1", "state": "live", "cwd": "/repo/app", "title": "",
+                 "foreground": {"pid": 301, "name": "opencode", "argv": ["opencode"], "cwd": "/repo/app"}},
+                {"address": "t4", "state": "live", "cwd": "/repo/app", "title": "",
+                 "foreground": {"pid": 304, "name": "opencode", "argv": ["opencode"], "cwd": "/repo/app"}},
+            ]
+            with mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+                 mock.patch.object(mod, "_OPENCODE_DB_PATH", str(oc_db)), \
+                 mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", str(root_path / "no-hooks")), \
+                 mock.patch.object(mod, "_CORE_CHAT_DIR", str(root_path / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", return_value=_proc(json.dumps({"terminals": two_oc}))), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})):
+                oc_agents, _, _, _ = mod.poll_hc()
+            self.assertEqual([a["chat_unavailable"] for a in oc_agents],
+                             ["multi-pane-ambiguous", "multi-pane-ambiguous"])
 
 
 if __name__ == "__main__":

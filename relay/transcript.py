@@ -13,6 +13,8 @@ locate+parse pair, one line in HARNESSES (plus PATH_HARNESSES if it hands over a
 than an id) and, when its session ids are not bare uuids, one line in ID_VALUE_RES -- nothing else
 in here or in the relay is harness-specific.
 """
+from contextlib import closing
+from dataclasses import dataclass, field
 import difflib
 from datetime import datetime, timezone
 import glob
@@ -24,6 +26,7 @@ import shlex
 import sqlite3
 import subprocess
 import threading
+import weakref
 
 # The session ref herdr reports is `{kind: "id", value: "<uuid>"}`. Everything downstream of this
 # regex participates in a filesystem path or a remote shell word, so nothing that isn't a uuid is
@@ -35,6 +38,7 @@ UUID_RE = re.compile(r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 # as part of the value rather than stripped, exactly as constrained as a bare uuid.
 SESSION_ID_RE = re.compile(r"\Asession_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+OPENCODE_SESSION_ID_RE = re.compile(r"\Ases_[A-Za-z0-9_-]{8,128}\Z")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]")
 
@@ -48,7 +52,7 @@ SHELL_WRAP_RE = re.compile(
 DEFAULT_LIMIT = 200
 MAX_LIMIT = 2000
 TURN_OVERHEAD = 120
-CACHE_SIZE = 4
+CACHE_SIZE = 24
 REMOTE_TIMEOUT = 25
 
 
@@ -93,9 +97,18 @@ OMP_ROOTS = _roots_env("HERDR_OMP_ROOTS", [os.path.expanduser("~/.omp/agent/sess
 KIMI_ROOTS = _roots_env("HERDR_KIMI_ROOTS", [os.path.expanduser("~/.kimi-code/sessions")])
 # Antigravity CLI writes append-only JSONL logs under `<root>/<uuid>/.system_generated/logs/`.
 AGY_ROOTS = _roots_env("HERDR_AGY_ROOTS", [os.path.expanduser("~/.gemini/antigravity-cli/brain")])
+OPENCODE_DB_PATHS = _roots_env("HERDR_OPENCODE_DB", [os.path.expanduser("~/.local/share/opencode/opencode.db")])
+CURSOR_ROOTS = _roots_env("HERDR_CURSOR_ROOTS", [os.path.expanduser("~/.cursor/projects")])
+GEMINI_ROOTS = _roots_env("HERDR_GEMINI_ROOTS", [os.path.expanduser("~/.gemini/tmp")])
 # Remote roots stay unexpanded: they are shell words for the remote host, whose $HOME is not ours.
 REMOTE_ROOTS = _roots_env("HERDR_REMOTE_CLAUDE_ROOTS", ["$HOME/.claude/projects"])
 REMOTE_CODEX_ROOTS = _roots_env("HERDR_REMOTE_CODEX_ROOTS", ["$HOME/.codex/sessions"])
+REMOTE_AGY_ROOTS = _roots_env("HERDR_REMOTE_AGY_ROOTS", ["$HOME/.gemini/antigravity-cli/brain"])
+REMOTE_CURSOR_ROOTS = _roots_env("HERDR_REMOTE_CURSOR_ROOTS", ["$HOME/.cursor/projects"])
+REMOTE_KIMI_ROOTS = _roots_env("HERDR_REMOTE_KIMI_ROOTS", ["$HOME/.kimi-code/sessions"])
+REMOTE_GEMINI_ROOTS = _roots_env("HERDR_REMOTE_GEMINI_ROOTS", ["$HOME/.gemini/tmp"])
+REMOTE_OMP_ROOTS = _roots_env("HERDR_REMOTE_OMP_ROOTS", ["$HOME/.omp/agent/sessions"])
+REMOTE_PI_ROOTS = _roots_env("HERDR_REMOTE_PI_ROOTS", ["$HOME/.pi/agent/sessions"])
 MAX_BYTES = _int_env("HERDR_TRANSCRIPT_MAX_BYTES", 64 * 1024 * 1024)
 TAIL_BYTES = _int_env("HERDR_TRANSCRIPT_TAIL_BYTES", 8 * 1024 * 1024)
 # Remote is stingier than local: the bytes cross a network, and the biggest transcript on this
@@ -137,6 +150,16 @@ DIFF_MAX_CHARS = 8000
 DIFF_CONTEXT = 3
 # The gap between two hunks. Not "@@ -1,4 +1,6 @@": see _diff_lines.
 DIFF_GAP = "..."
+DIFF_FILE_PREFIX = "=== "
+
+_OMP_FILE_HEADER_RE = re.compile(r"^\[([^\[\]#\r\n]+?)#[0-9A-Za-z_-]+\]\s*$")
+_OMP_ANCHOR_RE = re.compile(
+    r"^(?:(?:after|before|at|replace|from|to)\s+)?"
+    r"(?:[><=]*\d+(?:#[0-9A-Za-z_-]+)?(?:\s*(?:\.=|\.\.|-|,|=)\s*\d+(?:#[0-9A-Za-z_-]+)?)?|bof|eof|start|end):?\s*$",
+    re.IGNORECASE,
+)
+_OMP_INLINE_LOC_RE = re.compile(r"^(?:\d+(?:#[0-9A-Za-z_-]+)?\s*[:|]\s*)(.*)$")
+_OMP_NUMBERED_DIFF_RE = re.compile(r"^([ +-]?)\s*\d+\s*\|(.*)$")
 
 
 def _diff_lines(old, new):
@@ -163,6 +186,22 @@ def _diff_lines(old, new):
     return out
 
 
+def _join_file_sections(sections):
+    populated = [(path, sec_lines) for path, sec_lines in sections if sec_lines]
+    if not populated:
+        return []
+    if len(sections) < 2:
+        return list(populated[0][1])
+    out = []
+    for path, sec_lines in populated:
+        if path:
+            out.append(f"{DIFF_FILE_PREFIX}{path}")
+        elif out and out[-1] != DIFF_GAP:
+            out.append(DIFF_GAP)
+        out.extend(sec_lines)
+    return out
+
+
 def _codex_patch_parse(patch_text):
     """Parse Codex `apply_patch` (`*** Begin Patch` ... `*** End Patch`) into (files, diff_lines)."""
     if not isinstance(patch_text, str):
@@ -174,45 +213,163 @@ def _codex_patch_parse(patch_text):
     end = body.find("*** End Patch")
     if end != -1:
         body = body[:end]
-    files, lines = [], []
+    sections = []
     mode = None
     for raw in body.splitlines()[1:]:
         if raw.startswith("*** Update File: "):
             path = raw[len("*** Update File: "):].strip().rstrip("*").strip()
-            if path:
-                files.append(path)
-            if lines:
-                lines.append(DIFF_GAP)
+            sections.append([path, []])
             mode = "update"
         elif raw.startswith("*** Add File: "):
             path = raw[len("*** Add File: "):].strip().rstrip("*").strip()
-            if path:
-                files.append(path)
-            if lines:
-                lines.append(DIFF_GAP)
+            sections.append([path, []])
             mode = "add"
         elif raw.startswith("*** Delete File: "):
             path = raw[len("*** Delete File: "):].strip().rstrip("*").strip()
-            if path:
-                files.append(path)
-            if lines:
-                lines.append(DIFF_GAP)
+            sections.append([path, []])
             mode = "delete"
         elif raw.startswith("*** Move to: "):
             dest = raw[len("*** Move to: "):].strip().rstrip("*").strip()
-            if dest and files:
-                files[-1] = f"{files[-1]} → {dest}"
+            if dest and sections and sections[-1][0]:
+                sections[-1][0] = f"{sections[-1][0]} → {dest}"
         elif raw.startswith("*** End of File"):
             continue
         elif raw.startswith("@@"):
-            if lines and lines[-1] != DIFF_GAP:
-                lines.append(DIFF_GAP)
-        elif mode in ("update", "add", "delete"):
+            if sections and sections[-1][1] and sections[-1][1][-1] != DIFF_GAP:
+                sections[-1][1].append(DIFF_GAP)
+        elif mode in ("update", "add", "delete") and sections:
+            sec_lines = sections[-1][1]
             if raw.startswith(("+", "-", " ")):
-                lines.append(raw)
+                sec_lines.append(raw)
             elif mode == "add" and raw:
-                lines.append("+" + raw)
-    return files, lines
+                sec_lines.append("+" + raw)
+    files = [path for path, _ in sections if path]
+    return files, _join_file_sections(sections)
+
+
+def _omp_patch_parse(patch_text):
+    if not isinstance(patch_text, str):
+        return [], []
+    begin = patch_text.find("*** Begin Patch")
+    if begin == -1:
+        return [], []
+    body = patch_text[begin:]
+    end = body.find("*** End Patch")
+    if end != -1:
+        body = body[:end]
+    sections = []
+    submode = None
+    pending_blanks = 0
+    block_has_lines = False
+
+    def _reset_submode(new_mode):
+        nonlocal submode, pending_blanks, block_has_lines
+        submode = new_mode
+        pending_blanks = 0
+        block_has_lines = False
+
+    def _emit_submode_line(sec_lines, prefix, content):
+        nonlocal pending_blanks, block_has_lines
+        if block_has_lines and pending_blanks:
+            sec_lines.extend([prefix] * pending_blanks)
+        pending_blanks = 0
+        sec_lines.append(content if content.startswith(prefix) else prefix + content)
+        block_has_lines = True
+
+    for raw in body.splitlines()[1:]:
+        hdr = _OMP_FILE_HEADER_RE.match(raw)
+        if hdr:
+            path = hdr.group(1).strip()
+            if path:
+                sections.append([path, []])
+                _reset_submode(None)
+            continue
+        if not sections:
+            continue
+        sec_lines = sections[-1][1]
+        if raw.startswith("@@"):
+            _reset_submode(None)
+            if sec_lines and sec_lines[-1] != DIFF_GAP:
+                sec_lines.append(DIFF_GAP)
+            continue
+        stripped = raw.strip()
+        if stripped in ("END", "END PUT", "END DEL"):
+            _reset_submode(None)
+            continue
+        if raw == "PUT" or raw.startswith("PUT "):
+            rest = raw[4:] if raw.startswith("PUT ") else ""
+            _reset_submode("put")
+            if rest.strip() and not _OMP_ANCHOR_RE.match(rest.strip()):
+                loc_match = _OMP_INLINE_LOC_RE.match(rest)
+                _emit_submode_line(sec_lines, "+", loc_match.group(1) if loc_match else rest)
+            continue
+        if raw in ("DEL", "DELETE") or raw.startswith(("DEL ", "DELETE ")):
+            rest = raw.split(" ", 1)[1] if " " in raw else ""
+            _reset_submode("del")
+            if rest.strip() and not _OMP_ANCHOR_RE.match(rest.strip()):
+                loc_match = _OMP_INLINE_LOC_RE.match(rest)
+                _emit_submode_line(sec_lines, "-", loc_match.group(1) if loc_match else rest)
+            continue
+        if submode == "put":
+            if raw == "":
+                pending_blanks += 1
+            else:
+                _emit_submode_line(sec_lines, "+", raw)
+        elif submode == "del":
+            if raw == "":
+                pending_blanks += 1
+            else:
+                _emit_submode_line(sec_lines, "-", raw)
+        elif raw.startswith(("+", "-", " ")):
+            sec_lines.append(raw)
+    files = [path for path, _ in sections if path]
+    return files, _join_file_sections(sections)
+
+
+def _omp_diff_text_lines(diff_text):
+    if not isinstance(diff_text, str) or not diff_text.strip():
+        return []
+    raw_lines = diff_text.splitlines()
+    if any(_OMP_NUMBERED_DIFF_RE.match(line) for line in raw_lines):
+        out = []
+        for raw in raw_lines:
+            match = _OMP_NUMBERED_DIFF_RE.match(raw)
+            if match:
+                out.append((match.group(1) or " ") + match.group(2))
+            elif not raw.strip() or raw.strip() == DIFF_GAP:
+                if out and out[-1] != DIFF_GAP:
+                    out.append(DIFF_GAP)
+        if out and out[-1] == DIFF_GAP:
+            out.pop()
+        return out
+    return _unified_diff_lines(diff_text)
+
+
+def _omp_details_diff_lines(details):
+    if not isinstance(details, dict):
+        return []
+    per_file = details.get("perFileResults")
+    if isinstance(per_file, list) and per_file:
+        sections = []
+        for item in per_file:
+            if not isinstance(item, dict):
+                continue
+            raw_path = item.get("path") or item.get("file_path") or item.get("file") or ""
+            path = raw_path.strip() if isinstance(raw_path, str) else ""
+            if isinstance(item.get("oldText"), str) and isinstance(item.get("newText"), str):
+                sec_lines = _diff_lines(item["oldText"], item["newText"])
+            elif isinstance(item.get("diff"), str):
+                sec_lines = _omp_diff_text_lines(item["diff"])
+            else:
+                sec_lines = []
+            if sec_lines:
+                sections.append((path, sec_lines))
+        return _join_file_sections(sections)
+    if isinstance(details.get("oldText"), str) and isinstance(details.get("newText"), str):
+        return _diff_lines(details["oldText"], details["newText"])
+    if isinstance(details.get("diff"), str):
+        return _omp_diff_text_lines(details["diff"])
+    return []
 
 
 def _clip_diff_lines(lines):
@@ -253,7 +410,7 @@ def _tool_diff(name, args):
     """(text, added, removed, clipped) for a tool call that describes a file change, or None."""
     if not isinstance(args, dict):
         return None
-    if name == "Edit" and isinstance(args.get("old_string"), str):
+    if name in ("Edit", "StrReplace", "replace") and isinstance(args.get("old_string"), str):
         lines = _diff_lines(args["old_string"], args.get("new_string") or "")
     elif name == "MultiEdit" and isinstance(args.get("edits"), list):
         lines = []
@@ -263,12 +420,23 @@ def _tool_diff(name, args):
             if lines:
                 lines.append(DIFF_GAP)
             lines.extend(_diff_lines(edit["old_string"], edit.get("new_string") or ""))
-    elif name == "Write" and isinstance(args.get("content"), str):
+    elif name in ("Write", "write", "write_file") and isinstance(args.get("content"), str):
         # A whole new file (or a whole replaced one -- the input does not say which, and claiming
         # either would be a guess). Every line is an addition.
         lines = ["+" + line for line in args["content"].splitlines()]
     elif name == "edit_file" and isinstance(args.get("Target"), str):
         lines = _diff_lines(args["Target"], args.get("Replacement") or "")
+    elif name == "edit_file" and isinstance(args.get("Edits"), list):
+        lines = []
+        for edit in args["Edits"]:
+            if not isinstance(edit, dict) or not isinstance(edit.get("Target"), str):
+                continue
+            chunk = _diff_lines(edit["Target"], edit.get("Replacement") or "")
+            if not chunk:
+                continue
+            if lines:
+                lines.append(DIFF_GAP)
+            lines.extend(chunk)
     elif name == "replace_file_content" and isinstance(args.get("TargetContent"), str):
         lines = _diff_lines(args["TargetContent"], args.get("ReplacementContent") or "")
     elif name == "multi_replace_file_content" and isinstance(args.get("ReplacementChunks"), list):
@@ -283,11 +451,23 @@ def _tool_diff(name, args):
         lines = ["+" + line for line in args["Content"].splitlines()]
     elif name == "write_to_file" and isinstance(args.get("CodeContent"), str):
         lines = ["+" + line for line in args["CodeContent"].splitlines()]
-    elif name == "apply_patch" or (
+    elif name == "edit" and isinstance(args.get("oldString"), str):
+        lines = _diff_lines(args["oldString"], args.get("newString") or "")
+    elif name == "edit" and isinstance(args.get("oldText"), str):
+        lines = _diff_lines(args["oldText"], args.get("newText") or "")
+    elif name == "edit" and isinstance(args.get("old_text"), str):
+        lines = _diff_lines(args["old_text"], args.get("new_text") or "")
+    elif name in ("apply_patch", "edit") or (
         isinstance(args.get("command"), str) and "*** Begin Patch" in args["command"]
     ):
-        patch_src = args.get("patch") or args.get("input") or args.get("command") or ""
-        _, lines = _codex_patch_parse(patch_src)
+        patch_src = next(
+            (args[k] for k in ("patch", "input", "command", "diff")
+             if isinstance(args.get(k), str) and "*** Begin Patch" in args[k]),
+            "",
+        )
+        files, lines = _codex_patch_parse(patch_src)
+        if not files and not lines:
+            _, lines = _omp_patch_parse(patch_src)
     else:
         return None
     return _clip_diff_lines(lines)
@@ -327,8 +507,8 @@ def _turn(row, role, text, index, limit=TEXT_LIMIT):
 # The argument that says what a call was about, in the order we would rather have it. Read off the
 # real input shapes: Bash carries `command`, Codex exec_command carries `cmd`, Edit/Read/Write
 # `file_path`, Grep `pattern`, and the rest fall back to their own JSON.
-TOOL_TARGET_KEYS = ("command", "cmd", "file_path", "path", "pattern", "query", "url", "description",
-                    "prompt", "notebook_path", "skill")
+TOOL_TARGET_KEYS = ("command", "cmd", "file_path", "filePath", "filepath", "path", "pattern", "query",
+                    "url", "description", "prompt", "notebook_path", "skill")
 
 
 def _command_arg_text(value):
@@ -347,10 +527,12 @@ def _tool_target(args):
     """The one argument worth showing next to the tool's name, flattened to a single line."""
     if not isinstance(args, dict):
         return ""
-    for patch_key in ("patch", "input", "command"):
+    for patch_key in ("patch", "input", "command", "diff"):
         raw_patch = args.get(patch_key)
         if isinstance(raw_patch, str) and "*** Begin Patch" in raw_patch:
             files, _ = _codex_patch_parse(raw_patch)
+            if not files:
+                files, _ = _omp_patch_parse(raw_patch)
             if files:
                 return ", ".join(files[:3]) + (f" (+{len(files) - 3})" if len(files) > 3 else "")
     if isinstance(args.get("questions"), list):
@@ -399,7 +581,7 @@ def _annotate_tool(turn, block):
 
 
 _OUTPUT_DETAIL_TOOLS = frozenset({
-    "bash", "exec", "exec_command", "shell", "run_command", "local_shell_call",
+    "bash", "exec", "exec_command", "shell", "run_command", "run_shell_command", "local_shell_call",
     "commandexecution", "command_status", "write_stdin",
 })
 
@@ -565,13 +747,37 @@ def _claude_queue_content(raw_content):
     return ""
 
 
-def parse_claude(lines):
-    """(turns, title) from an iterable of JSONL lines. Oldest first."""
-    turns = []
-    tool_turns = {}
-    seen_rows = set()
-    queued = []
-    title = ""
+@dataclass
+class _LocalParseState:
+    harness: str
+    inode: int = 0
+    offset: int = 0
+    committed_offset: int = 0
+    mtime_ns: int = 0
+    file_truncated: bool = False
+    carry: bytes = b""
+    turns: list = field(default_factory=list)
+    tool_turns: dict = field(default_factory=dict)
+    seen_rows: set = field(default_factory=set)
+    queued: list = field(default_factory=list)
+    title: str = ""
+    pending_tools: list = field(default_factory=list)
+    snapshot: tuple | None = None
+
+
+def _assign_fallback_uuids(turns, start):
+    for index in range(start, len(turns)):
+        turn = turns[index]
+        if not turn["uuid"] or turn["uuid"].startswith("#"):
+            turn["uuid"] = f"turn-{index}"
+
+
+def _feed_claude(lines, state):
+    turns = state.turns
+    tool_turns = state.tool_turns
+    seen_rows = state.seen_rows
+    queued = state.queued
+    start = len(turns)
     for raw in lines:
         raw = raw.strip()
         if not raw:
@@ -641,16 +847,26 @@ def parse_claude(lines):
         elif row_type == "ai-title":
             candidate = row.get("aiTitle")
             if isinstance(candidate, str) and candidate.strip():
-                title = candidate.strip()
-    for q_idx, item in enumerate(queued):
+                state.title = candidate.strip()
+    _assign_fallback_uuids(turns, start)
+    state.snapshot = None
+
+
+def _finalize_claude(state):
+    turns = [dict(turn) for turn in state.turns]
+    for q_idx, item in enumerate(state.queued):
         digest = hashlib.sha256(f"{q_idx}:{item['ts']}:{item['text']}".encode()).hexdigest()[:12]
         turn = _turn({"uuid": f"queued-{digest}", "timestamp": item["ts"]}, "user", item["text"], 0)
         turn["queued"] = True
         turns.append(turn)
-    for index, turn in enumerate(turns):
-        if not turn["uuid"] or turn["uuid"].startswith("#"):
-            turn["uuid"] = f"turn-{index}"
-    return turns, title
+    return turns, state.title
+
+
+def parse_claude(lines):
+    """(turns, title) from an iterable of JSONL lines. Oldest first."""
+    state = _LocalParseState(harness="claude")
+    _feed_claude(lines, state)
+    return _finalize_claude(state)
 
 
 # ---------------------------------------------------------------------------- codex parser
@@ -778,9 +994,10 @@ def _codex_timestamp_ms(ms):
     return at.strftime("%Y-%m-%dT%H:%M:%S") + f".{ms % 1000:03d}Z"
 
 
-def parse_codex(lines):
-    """(turns, title) from a Codex rollout JSONL, without duplicating its event stream."""
-    turns, tool_turns, seen_rows = [], {}, set()
+def _feed_codex(lines, state):
+    turns = state.turns
+    tool_turns = state.tool_turns
+    seen_rows = state.seen_rows
     for raw in lines:
         raw = raw.strip()
         if not raw:
@@ -859,7 +1076,18 @@ def parse_codex(lines):
             turns.append(turn)
         elif kind in ("function_call_output", "custom_tool_call_output"):
             _codex_tool_result(payload, tool_turns)
-    return turns, ""
+    state.snapshot = None
+
+
+def _finalize_codex(state):
+    return [dict(turn) for turn in state.turns], state.title
+
+
+def parse_codex(lines):
+    """(turns, title) from a Codex rollout JSONL, without duplicating its event stream."""
+    state = _LocalParseState(harness="codex")
+    _feed_codex(lines, state)
+    return _finalize_codex(state)
 
 
 def _codex_home_for_roots(roots=None):
@@ -874,7 +1102,7 @@ def _codex_home_for_roots(roots=None):
 
 
 def _sqlite_ro(path):
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.4)
+    return closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.4))
 
 
 def _codex_local_title(session_value, codex_home):
@@ -1161,12 +1389,11 @@ def _pi_tool_args(block):
     return {}
 
 
-def parse_pi(lines):
-    """(turns, title) from pi's JSONL. Oldest first, same turn shape as parse_claude."""
-    turns = []
-    title = ""
-    tool_turns = {}
-    seen_rows = set()
+def _feed_pi(lines, state):
+    turns = state.turns
+    tool_turns = state.tool_turns
+    seen_rows = state.seen_rows
+    start = len(turns)
     for raw in lines:
         raw = raw.strip()
         if not raw:
@@ -1178,7 +1405,7 @@ def parse_pi(lines):
         if not isinstance(row, dict):
             continue
         if row.get("type") in {"title", "session"} and isinstance(row.get("title"), str) and row["title"].strip():
-            title = row["title"].strip()
+            state.title = row["title"].strip()
             continue
         if row.get("type") != "message":
             continue
@@ -1229,15 +1456,37 @@ def parse_pi(lines):
                 # thinking: dropped, same as claude -- bulk of the bytes, not the conversation.
         elif role == "toolResult":
             message = row["message"]
+            tool_call_id = message.get("toolCallId") or row.get("toolCallId")
+            turn = tool_turns.get(tool_call_id)
+            details = message.get("details")
+            # OMP's toolResult.details holds the resolved diff after applying the patch, which is
+            # more accurate than any fallback extracted from the patch input alone.
+            if turn is not None and isinstance(details, dict):
+                diff = _clip_diff_lines(_omp_details_diff_lines(details))
+                if diff:
+                    turn["diff"], turn["added"], turn["removed"], clipped = diff
+                    if clipped:
+                        turn["diff_clipped"] = True
+                    else:
+                        turn.pop("diff_clipped", None)
             _fold_tool_result({
-                "tool_use_id": message.get("toolCallId") or row.get("toolCallId"),
+                "tool_use_id": tool_call_id,
                 "content": content,
                 "is_error": message.get("isError") is True,
             }, tool_turns)
-    for index, turn in enumerate(turns):
-        if not turn["uuid"] or turn["uuid"].startswith("#"):
-            turn["uuid"] = f"turn-{index}"
-    return turns, title
+    _assign_fallback_uuids(turns, start)
+    state.snapshot = None
+
+
+def _finalize_pi(state):
+    return [dict(turn) for turn in state.turns], state.title
+
+
+def parse_pi(lines):
+    """(turns, title) from pi's JSONL. Oldest first, same turn shape as parse_claude."""
+    state = _LocalParseState(harness="pi")
+    _feed_pi(lines, state)
+    return _finalize_pi(state)
 
 
 def locate_pi(path_value, roots=None):
@@ -1303,10 +1552,10 @@ def _kimi_spoken(blocks):
     return "\n".join(pieces)
 
 
-def parse_kimi(lines):
-    """(turns, title) from kimi-code's wire.jsonl. Oldest first, same turn shape as parse_claude."""
-    turns = []
-    tool_turns = {}
+def _feed_kimi(lines, state):
+    turns = state.turns
+    tool_turns = state.tool_turns
+    start = len(turns)
     for raw in lines:
         raw = raw.strip()
         if not raw:
@@ -1359,10 +1608,19 @@ def parse_kimi(lines):
             if turn is not None and head:
                 turn["text"], turn["truncated"] = clip(
                     f"{turn['text']} \u2192 {head}", TOOL_TEXT_LIMIT)
-    for index, turn in enumerate(turns):
-        if not turn["uuid"] or turn["uuid"].startswith("#"):
-            turn["uuid"] = f"turn-{index}"
-    return turns, ""
+    _assign_fallback_uuids(turns, start)
+    state.snapshot = None
+
+
+def _finalize_kimi(state):
+    return [dict(turn) for turn in state.turns], ""
+
+
+def parse_kimi(lines):
+    """(turns, title) from kimi-code's wire.jsonl. Oldest first, same turn shape as parse_claude."""
+    state = _LocalParseState(harness="kimi")
+    _feed_kimi(lines, state)
+    return _finalize_kimi(state)
 
 
 def locate_kimi(session_value, roots=None):
@@ -1458,11 +1716,10 @@ def _agy_generic_head(content):
     return ""
 
 
-def parse_agy(lines):
-    """(turns, title) from Antigravity CLI's transcript_full.jsonl (or transcript.jsonl)."""
-    turns = []
-    pending_tools = []
-    seen_steps = set()
+def _feed_agy(lines, state):
+    turns = state.turns
+    pending_tools = state.pending_tools
+    seen_steps = state.seen_rows
     for raw in lines:
         raw = raw.strip()
         if not raw:
@@ -1535,7 +1792,18 @@ def parse_agy(lines):
                 turns.append(_turn(turn_row, "note", err, 0))
         elif row_type == "CHECKPOINT":
             turns.append(_turn(turn_row, "note", "Compacted conversation", 0))
-    return turns, ""
+    state.snapshot = None
+
+
+def _finalize_agy(state):
+    return [dict(turn) for turn in state.turns], ""
+
+
+def parse_agy(lines):
+    """(turns, title) from Antigravity CLI's transcript_full.jsonl (or transcript.jsonl)."""
+    state = _LocalParseState(harness="agy")
+    _feed_agy(lines, state)
+    return _finalize_agy(state)
 
 
 def _agy_transcript_file(session_value, roots):
@@ -1574,6 +1842,20 @@ def _agy_subagent_parent(path):
     return parent
 
 
+def _agy_presence_lock_exists(session_value, roots=None):
+    cid = session_value.lower()
+    for root in (roots if roots is not None else AGY_ROOTS):
+        root_real = os.path.realpath(os.path.expanduser(root))
+        if os.path.basename(root_real) != "brain":
+            continue
+        presence_dir = os.path.join(os.path.dirname(root_real), "presence")
+        candidate = os.path.join(presence_dir, f"{cid}.lock")
+        real = os.path.realpath(candidate)
+        if os.path.commonpath([presence_dir, real]) == presence_dir and os.path.isfile(real):
+            return True
+    return False
+
+
 def locate_agy(session_value, roots=None):
     """Locate an Antigravity CLI transcript, walking subagent sender chains to the parent."""
     active_roots = roots if roots is not None else AGY_ROOTS
@@ -1593,6 +1875,482 @@ def locate_agy(session_value, roots=None):
             break
         current = parent
     return resolved
+
+
+def _apply_tool_outcome(turn, *, diff_text=None, output_text="", is_error=False, error_fallback="error"):
+    if not turn.get("diff") and isinstance(diff_text, str):
+        diff = _clip_diff_lines(_unified_diff_lines(diff_text))
+        if diff:
+            turn["diff"], turn["added"], turn["removed"], clipped = diff
+            if clipped:
+                turn["diff_clipped"] = True
+    cleaned = ANSI_RE.sub("", output_text) if isinstance(output_text, str) else ""
+    if is_error:
+        turn["error"] = True
+        head = _first_line(cleaned) or error_fallback
+        turn["result"] = head[:TOOL_TEXT_LIMIT]
+        turn["text"], turn["truncated"] = clip(f"{turn['text']} ! {head}", TOOL_TEXT_LIMIT)
+        _attach_tool_output(turn, output_text, is_error=True)
+    elif cleaned.strip():
+        head = _first_line(cleaned)
+        if head:
+            turn["text"], turn["truncated"] = clip(f"{turn['text']} \u2192 {head}", TOOL_TEXT_LIMIT)
+        _attach_tool_output(turn, output_text, is_error=False)
+
+
+def locate_opencode(session_value, roots=None):
+    candidates = []
+    for root in (roots if roots is not None else OPENCODE_DB_PATHS):
+        expanded = os.path.expanduser(root)
+        candidate = os.path.join(expanded, "opencode.db") if os.path.isdir(expanded) else expanded
+        if os.path.isfile(candidate):
+            real = os.path.realpath(candidate)
+            if real not in candidates:
+                candidates.append(real)
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    for db_path in candidates:
+        try:
+            with _sqlite_ro(db_path) as conn:
+                if conn.execute("SELECT 1 FROM session WHERE id = ? LIMIT 1", (session_value,)).fetchone():
+                    return db_path
+        except (sqlite3.Error, OSError):
+            continue
+    return candidates[0]
+
+
+def _opencode_file_label(part):
+    for key in ("filename", "name"):
+        val = part.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    url = part.get("url")
+    if isinstance(url, str) and url.strip() and not url.strip().lower().startswith("data:"):
+        base = os.path.basename(url.split("?", 1)[0].rstrip("/"))
+        if base:
+            return base
+    return "file"
+
+
+def _opencode_sqlite_turns(session_value, db_path):
+    try:
+        with _sqlite_ro(db_path) as conn:
+            sess = conn.execute(
+                "SELECT id, parent_id, title FROM session WHERE id = ? LIMIT 1",
+                (session_value,),
+            ).fetchone()
+            if not sess:
+                return None
+            msg_rows = conn.execute(
+                "SELECT id, time_created, data FROM message "
+                "WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+                (session_value,),
+            ).fetchall()
+            part_rows = conn.execute(
+                "SELECT id, message_id, time_created, data FROM part "
+                "WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+                (session_value,),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+
+    title = sess[2].strip() if isinstance(sess[2], str) and sess[2].strip() else ""
+    parts_by_msg = {}
+    for part_id, msg_id, part_tc, part_raw in part_rows:
+        parts_by_msg.setdefault(msg_id, []).append((part_id, part_tc, part_raw))
+
+    turns = []
+    for msg_id, msg_tc, msg_raw in msg_rows:
+        try:
+            msg_data = json.loads(msg_raw) if isinstance(msg_raw, str) else {}
+        except ValueError:
+            msg_data = {}
+        if not isinstance(msg_data, dict):
+            continue
+        role = msg_data.get("role")
+        msg_ts = _codex_timestamp_ms(msg_tc)
+        msg_parts = parts_by_msg.get(msg_id, ())
+
+        if role == "user":
+            text_pieces = []
+            file_pieces = []
+            for _, _, part_raw in msg_parts:
+                try:
+                    part = json.loads(part_raw) if isinstance(part_raw, str) else {}
+                except ValueError:
+                    continue
+                if not isinstance(part, dict) or part.get("ignored") is True:
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    text = part.get("text")
+                    if isinstance(text, str) and text.strip():
+                        text_pieces.append(text.strip())
+                elif ptype == "file":
+                    file_pieces.append(f"[file: {_opencode_file_label(part)}]")
+            body = "\n".join([*text_pieces, *file_pieces])
+            if body:
+                turns.append(_turn({"uuid": str(msg_id), "timestamp": msg_ts}, "user", body, 0))
+        elif role == "assistant":
+            emitted_text = False
+            for part_id, part_tc, part_raw in msg_parts:
+                try:
+                    part = json.loads(part_raw) if isinstance(part_raw, str) else {}
+                except ValueError:
+                    continue
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                part_row = {"uuid": str(part_id), "timestamp": _codex_timestamp_ms(part_tc or msg_tc)}
+                if ptype == "text":
+                    text = part.get("text")
+                    if isinstance(text, str) and text.strip():
+                        turns.append(_turn(part_row, "assistant", text, 0))
+                        emitted_text = True
+                elif ptype == "tool":
+                    tool = part.get("tool")
+                    tool = tool if isinstance(tool, str) and tool else "tool"
+                    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                    inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+                    status = state.get("status")
+                    meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+                    block = {"name": tool, "input": inp}
+                    turn = _turn(part_row, "tool", _tool_summary(block), 0, limit=TOOL_TEXT_LIMIT)
+                    _annotate_tool(turn, block)
+                    if status == "error":
+                        err = state.get("error") or state.get("output") or "error"
+                        _apply_tool_outcome(turn, diff_text=meta.get("diff"), output_text=str(err), is_error=True)
+                    elif status == "completed":
+                        output = state.get("output")
+                        _apply_tool_outcome(
+                            turn,
+                            diff_text=meta.get("diff"),
+                            output_text=output if isinstance(output, str) else "",
+                        )
+                    else:
+                        _apply_tool_outcome(turn, diff_text=meta.get("diff"))
+                    turns.append(turn)
+            err_obj = msg_data.get("error")
+            if isinstance(err_obj, dict) and not emitted_text:
+                err_data = err_obj.get("data") if isinstance(err_obj.get("data"), dict) else {}
+                err_msg = err_data.get("message") or err_obj.get("message") or err_obj.get("name") or ""
+                if isinstance(err_msg, str) and err_msg.strip():
+                    turns.append(_turn({"uuid": f"{msg_id}#error", "timestamp": msg_ts}, "note", err_msg, 0))
+    return turns, title, False
+
+
+CURSOR_USER_QUERY_RE = re.compile(
+    r"(?:^|\n)\s*<user_query>\s*(.*?)\s*</user_query>\s*(?=\n|\Z)", re.S
+)
+
+
+def locate_cursor(session_value, roots=None):
+    for root in (roots if roots is not None else CURSOR_ROOTS):
+        real_root = os.path.realpath(os.path.expanduser(root))
+        escaped = glob.escape(real_root)
+        for pattern in (
+            os.path.join(escaped, "*", "agent-transcripts", session_value, f"{session_value}.jsonl"),
+            os.path.join(escaped, "*", "agent-transcripts", f"{session_value}.jsonl"),
+        ):
+            for path in sorted(glob.glob(pattern)):
+                real = os.path.realpath(path)
+                if os.path.commonpath([real_root, real]) == real_root and os.path.isfile(real):
+                    return real
+    return None
+
+
+def _feed_cursor(lines, state):
+    turns = state.turns
+    tool_turns = state.tool_turns
+    seen_rows = state.seen_rows
+    start = len(turns)
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        row_id = row.get("uuid") or row.get("id")
+        if isinstance(row_id, str) and row_id:
+            if row_id in seen_rows:
+                continue
+            seen_rows.add(row_id)
+        else:
+            row_id = ""
+        message = row.get("message") if isinstance(row.get("message"), dict) else {}
+        role = row.get("role") or message.get("role")
+        content = message.get("content") if "content" in message else row.get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            continue
+        turn_row = {"uuid": row_id, "timestamp": row.get("timestamp") or ""}
+        if role == "user":
+            spoken = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                kind = block.get("type")
+                if kind == "tool_result":
+                    _fold_tool_result(block, tool_turns)
+                elif kind == "text":
+                    piece = block.get("text")
+                    if isinstance(piece, str):
+                        matches = list(CURSOR_USER_QUERY_RE.finditer(piece))
+                        if matches:
+                            piece = matches[-1].group(1)
+                        if piece.strip():
+                            spoken.append(piece.strip())
+            if spoken:
+                turns.append(_turn(turn_row, "user", "\n".join(spoken), 0))
+        elif role == "assistant":
+            for index, block in enumerate(content):
+                if not isinstance(block, dict):
+                    continue
+                kind = block.get("type")
+                if kind == "text":
+                    text = block.get("text")
+                    if isinstance(text, str) and text.strip():
+                        turns.append(_turn(turn_row, "assistant", text, index))
+                elif kind == "tool_use":
+                    turn = _turn(turn_row, "tool", _tool_summary(block), index, limit=TOOL_TEXT_LIMIT)
+                    _annotate_tool(turn, block)
+                    turns.append(turn)
+                    tool_id = block.get("id")
+                    if isinstance(tool_id, str) and tool_id:
+                        tool_turns[tool_id] = turn
+    _assign_fallback_uuids(turns, start)
+    state.snapshot = None
+
+
+def _finalize_cursor(state):
+    return [dict(turn) for turn in state.turns], state.title
+
+
+def parse_cursor(lines):
+    state = _LocalParseState(harness="cursor")
+    _feed_cursor(lines, state)
+    return _finalize_cursor(state)
+
+
+GEMINI_SESSION_FIELD_RE = re.compile(
+    r'"sessionId"\s*:\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"'
+)
+
+
+def _gemini_header_session_id(path):
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(4096).decode("utf-8", "replace")
+    except OSError:
+        return None
+    first_line = next((line.strip() for line in head.splitlines() if line.strip()), "")
+    if first_line:
+        try:
+            obj = json.loads(first_line)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            sid = obj.get("sessionId")
+            return sid if isinstance(sid, str) and UUID_RE.match(sid) else None
+    match = GEMINI_SESSION_FIELD_RE.search(head)
+    return match.group(1) if match else None
+
+
+def locate_gemini(session_value, roots=None):
+    short8 = session_value[:8]
+    patterns_rel = (
+        os.path.join("*", "chats", f"session-*-{short8}.jsonl"),
+        os.path.join("*", "chats", f"session-*-{short8}.json"),
+        os.path.join("*", "chats", f"{session_value}.jsonl"),
+        os.path.join("*", "chats", "*", f"{session_value}.jsonl"),
+    )
+    for root in (roots if roots is not None else GEMINI_ROOTS):
+        real_root = os.path.realpath(os.path.expanduser(root))
+        escaped = glob.escape(real_root)
+        for rel in patterns_rel:
+            for path in sorted(glob.glob(os.path.join(escaped, rel))):
+                real = os.path.realpath(path)
+                if os.path.commonpath([real_root, real]) != real_root or not os.path.isfile(real):
+                    continue
+                if _gemini_header_session_id(real) == session_value:
+                    return real
+    return None
+
+
+def _gemini_content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        pieces = []
+        for part in content:
+            if isinstance(part, str) and part.strip():
+                pieces.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, str) and text.strip():
+                    pieces.append(text)
+        return "\n".join(pieces)
+    return ""
+
+
+def _gemini_extract_response_text(obj):
+    if isinstance(obj, str):
+        return obj
+    if isinstance(obj, dict):
+        if isinstance(obj.get("functionResponse"), dict):
+            return _gemini_extract_response_text(obj["functionResponse"].get("response"))
+        for key in ("error", "output", "text", "result", "content", "message"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+            if isinstance(val, (dict, list)):
+                nested = _gemini_extract_response_text(val)
+                if nested:
+                    return nested
+        return ""
+    if isinstance(obj, list):
+        pieces = []
+        for item in obj:
+            text = _gemini_extract_response_text(item)
+            if text:
+                pieces.append(text)
+        return "\n".join(pieces)
+    return ""
+
+
+def parse_gemini(lines):
+    raw_lines = list(lines)
+    messages = []
+    index_by_id = {}
+    title = ""
+
+    def _apply_row(row):
+        nonlocal title
+        if "$rewindTo" in row:
+            rewind = row.get("$rewindTo")
+            target = (
+                rewind if isinstance(rewind, str)
+                else (rewind.get("id") or rewind.get("messageId") if isinstance(rewind, dict) else None)
+            )
+            if isinstance(target, str) and target in index_by_id:
+                del messages[index_by_id[target]:]
+                index_by_id.clear()
+                for idx, msg in enumerate(messages):
+                    mid = msg.get("id")
+                    if isinstance(mid, str) and mid:
+                        index_by_id[mid] = idx
+            return
+        if isinstance(row.get("$set"), dict):
+            summary = row["$set"].get("summary")
+            if isinstance(summary, str) and summary.strip():
+                title = summary.strip()
+            return
+        if isinstance(row.get("messages"), list):
+            summary = row.get("summary")
+            if isinstance(summary, str) and summary.strip():
+                title = summary.strip()
+            for msg in row["messages"]:
+                if isinstance(msg, dict):
+                    _apply_row(msg)
+            return
+        if "type" in row:
+            mid = row.get("id")
+            if isinstance(mid, str) and mid and mid in index_by_id:
+                messages[index_by_id[mid]] = row
+            else:
+                if isinstance(mid, str) and mid:
+                    index_by_id[mid] = len(messages)
+                messages.append(row)
+            return
+        summary = row.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            title = summary.strip()
+
+    # Legacy Gemini CLI `.json` transcripts are pretty-printed single JSON objects across lines.
+    first_non_empty = next((raw.strip() for raw in raw_lines if raw.strip()), "")
+    loaded_whole = False
+    if first_non_empty:
+        try:
+            json.loads(first_non_empty)
+        except ValueError:
+            try:
+                whole = json.loads("\n".join(raw_lines))
+            except ValueError:
+                whole = None
+            if isinstance(whole, dict):
+                _apply_row(whole)
+                loaded_whole = True
+
+    if not loaded_whole:
+        for raw in raw_lines:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                row = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                _apply_row(row)
+
+    turns = []
+    for msg_idx, msg in enumerate(messages):
+        msg_type = msg.get("type")
+        ts = msg.get("timestamp") or ""
+        mid = msg.get("id")
+        if not isinstance(mid, str) or not mid:
+            mid = f"turn-{msg_idx}"
+        turn_row = {"uuid": mid, "timestamp": ts}
+        if msg_type == "user":
+            text = _gemini_content_text(msg.get("content"))
+            if text.strip():
+                turns.append(_turn(turn_row, "user", text, 0))
+        elif msg_type == "gemini":
+            text = _gemini_content_text(msg.get("content"))
+            if text.strip():
+                turns.append(_turn(turn_row, "assistant", text, 0))
+            tool_calls = msg.get("toolCalls")
+            if isinstance(tool_calls, list):
+                for idx, call in enumerate(tool_calls, start=1):
+                    if not isinstance(call, dict):
+                        continue
+                    name = call.get("name")
+                    name = name if isinstance(name, str) and name else "tool"
+                    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+                    block = {"name": name, "input": args}
+                    call_id = call.get("id")
+                    call_row = {
+                        "uuid": call_id if isinstance(call_id, str) and call_id else f"{mid}#{idx}",
+                        "timestamp": call.get("timestamp") or ts,
+                    }
+                    turn = _turn(call_row, "tool", _tool_summary(block), 0, limit=TOOL_TEXT_LIMIT)
+                    _annotate_tool(turn, block)
+                    result_display = call.get("resultDisplay")
+                    res_text = _gemini_extract_response_text(call.get("result"))
+                    if not res_text and isinstance(result_display, str):
+                        res_text = result_display
+                    status = str(call.get("status") or "").lower()
+                    is_error = status in ("error", "failed", "cancelled")
+                    _apply_tool_outcome(
+                        turn,
+                        diff_text=result_display.get("fileDiff") if isinstance(result_display, dict) else None,
+                        output_text=res_text,
+                        is_error=is_error,
+                        error_fallback=status or "error",
+                    )
+                    turns.append(turn)
+        elif msg_type in ("info", "error"):
+            text = _gemini_content_text(msg.get("content"))
+            if text.strip():
+                turns.append(_turn(turn_row, "note", text, 0))
+    return turns, title
 
 
 # ---------------------------------------------------------------------------- locating
@@ -1638,12 +2396,43 @@ def _locate_reported_transcript(session, path, agent):
 # our $HOME is not theirs -- so it is constrained instead of quoted. It comes from the relay's own
 # environment, never from a client, and a root that does not fit is dropped rather than sent.
 REMOTE_ROOT_RE = re.compile(r"\A[A-Za-z0-9_./~$-]+\Z")
+REMOTE_HARNESSES = {"claude", "codex", "agy", "cursor", "kimi", "gemini", "omp", "pi"}
+_REMOTE_PATH_MARKERS = {
+    "omp": "/.omp/agent/sessions/",
+    "pi": "/.pi/agent/sessions/",
+}
+
+
+def _validate_remote_path(harness, value):
+    marker = _REMOTE_PATH_MARKERS.get(harness)
+    if not marker or not isinstance(value, str) or not value:
+        return False
+    if not value.startswith("/") or not value.endswith(".jsonl"):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    if ".." in value.split("/"):
+        return False
+    return marker in value
+
+
+def _remote_roots_for(harness):
+    return {
+        "claude": REMOTE_ROOTS,
+        "codex": REMOTE_CODEX_ROOTS,
+        "agy": REMOTE_AGY_ROOTS,
+        "cursor": REMOTE_CURSOR_ROOTS,
+        "kimi": REMOTE_KIMI_ROOTS,
+        "gemini": REMOTE_GEMINI_ROOTS,
+        "omp": REMOTE_OMP_ROOTS,
+        "pi": REMOTE_PI_ROOTS,
+    }[harness]
 
 
 def remote_probe_script(session_value, roots, expected_size, tail_bytes, harness="claude"):
     """A POSIX script that answers NOFILE / CACHED / SIZE+tail in one round trip.
 
-    Only `ls`, `wc`, `tail` and `head` -- no python on the far side. `wc -c < file` is read through
+    Only standard POSIX shell tools -- no python on the far side. `wc -c < file` is read through
     `set --` because BSD wc pads its output with spaces and GNU wc does not.
 
     `expected_size` is what our cache last saw. When the file has not grown, the answer is CACHED
@@ -1653,17 +2442,76 @@ def remote_probe_script(session_value, roots, expected_size, tail_bytes, harness
     safe_roots = [root for root in roots if REMOTE_ROOT_RE.match(root)]
     if not safe_roots:
         raise ValueError("no usable remote transcript root")
-    if harness not in {"claude", "codex"} or not UUID_RE.match(session_value):
+    if harness not in REMOTE_HARNESSES:
         raise ValueError("no usable remote transcript ref")
-    suffixes = (f"*/*/*/rollout-*-{session_value}.jsonl", f"rollout-*-{session_value}.jsonl") \
-        if harness == "codex" else (f"*/{session_value}.jsonl",)
-    candidates = " ".join(f"{root}/{suffix}" for root in safe_roots for suffix in suffixes)
+
+    if harness in _REMOTE_PATH_MARKERS:
+        if not _validate_remote_path(harness, session_value):
+            raise ValueError("no usable remote transcript ref")
+        quoted = shlex.quote(session_value)
+        roots_str = " ".join(safe_roots)
+        select = (
+            f'p={quoted}; f=""; '
+            f'for r in {roots_str}; do r="${{r%/}}"; '
+            'case "$p" in "$r"/*) [ -f "$p" ] && [ ! -L "$p" ] && { f="$p"; break; } ;; esac; done; '
+        )
+    elif harness == "kimi":
+        if not isinstance(session_value, str) or not SESSION_ID_RE.match(session_value):
+            raise ValueError("no usable remote transcript ref")
+        main_cands = " ".join(f"{root}/*/{session_value}/agents/main/wire.jsonl" for root in safe_roots)
+        flat_cands = " ".join(f"{root}/*/{session_value}/wire.jsonl" for root in safe_roots)
+        select = (
+            f'f=$(ls -1 {main_cands} 2>/dev/null | head -1); '
+            f'[ -n "$f" ] || f=$(ls -1 {flat_cands} 2>/dev/null | head -1); '
+        )
+    else:
+        if not isinstance(session_value, str) or not UUID_RE.match(session_value):
+            raise ValueError("no usable remote transcript ref")
+        if harness == "claude":
+            candidates = " ".join(f"{root}/*/{session_value}.jsonl" for root in safe_roots)
+            select = f'f=$(ls -1 {candidates} 2>/dev/null | head -1); '
+        elif harness == "codex":
+            suffixes = (f"*/*/*/rollout-*-{session_value}.jsonl", f"rollout-*-{session_value}.jsonl")
+            candidates = " ".join(f"{root}/{suffix}" for root in safe_roots for suffix in suffixes)
+            select = f'f=$(ls -1 {candidates} 2>/dev/null | head -1); '
+        elif harness == "agy":
+            cid = session_value.lower()
+            full_cands = " ".join(f"{root}/{cid}/.system_generated/logs/transcript_full.jsonl" for root in safe_roots)
+            compact_cands = " ".join(f"{root}/{cid}/.system_generated/logs/transcript.jsonl" for root in safe_roots)
+            # Check full log first so `ls` sorting does not pick truncated `transcript.jsonl`.
+            select = (
+                f'f=$(ls -1 {full_cands} 2>/dev/null | head -1); '
+                f'[ -n "$f" ] || f=$(ls -1 {compact_cands} 2>/dev/null | head -1); '
+            )
+        elif harness == "cursor":
+            nested = " ".join(f"{root}/*/agent-transcripts/{session_value}/{session_value}.jsonl" for root in safe_roots)
+            flat = " ".join(f"{root}/*/agent-transcripts/{session_value}.jsonl" for root in safe_roots)
+            select = (
+                f'f=$(ls -1 {nested} 2>/dev/null | head -1); '
+                f'[ -n "$f" ] || f=$(ls -1 {flat} 2>/dev/null | head -1); '
+            )
+        elif harness == "gemini":
+            short8 = session_value[:8]
+            suffixes = (
+                f"*/chats/session-*-{short8}.jsonl",
+                f"*/chats/{session_value}.jsonl",
+                f"*/chats/*/{session_value}.jsonl",
+                f"*/chats/session-*-{short8}.json",
+            )
+            cands = " ".join(f"{root}/{suffix}" for root in safe_roots for suffix in suffixes)
+            # Verify the full UUID inside the header so 8-char prefix collisions never cross-bind.
+            select = (
+                f'f=""; for p in {cands}; do [ -f "$p" ] || continue; '
+                'h=$(dd if="$p" bs=4096 count=1 2>/dev/null); '
+                f'case "$h" in *\'"sessionId"\'*\'"' + session_value + '"\'*) f="$p"; break ;; esac; done; '
+            )
+
     shortcut = (
         f'[ "$s" = "{int(expected_size)}" ] && {{ echo CACHED; exit 0; }}; '
         if expected_size > 0 else ""
     )
     return (
-        f'f=$(ls -1 {candidates} 2>/dev/null | head -1); '
+        select +
         '[ -n "$f" ] || { echo NOFILE; exit 0; }; '
         'set -- $(wc -c < "$f"); s=$1; '
         + shortcut +
@@ -1710,8 +2558,20 @@ def read_local(path):
 # Invalidated on size (plus mtime locally). A transcript is append-only, so a size that has not
 # moved means nothing was added -- which is also what lets the remote probe answer CACHED.
 
+class _KeyLock:
+    """Weak-referenceable per-path lock so concurrent readers of distinct transcripts do not block."""
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+
 _cache = {}
 _cache_order = []
+_local_cache = {}
+_local_cache_order = []
+_local_key_locks = weakref.WeakValueDictionary()
+_cache_epoch = 0
 _cache_lock = threading.Lock()
 
 
@@ -1746,9 +2606,121 @@ def cache_peek_size(key):
 
 
 def cache_clear():
+    global _cache_epoch
     with _cache_lock:
+        _cache_epoch += 1
         _cache.clear()
         _cache_order.clear()
+        _local_cache.clear()
+        _local_cache_order.clear()
+
+
+def _local_key_lock(key):
+    with _cache_lock:
+        holder = _local_key_locks.get(key)
+        if holder is None:
+            holder = _KeyLock()
+            _local_key_locks[key] = holder
+        return holder, _cache_epoch
+
+
+def _local_state_get(key):
+    with _cache_lock:
+        state = _local_cache.get(key)
+        if state is not None:
+            _local_cache_order.remove(key)
+            _local_cache_order.append(key)
+        return state
+
+
+def _local_state_put(key, state, epoch):
+    with _cache_lock:
+        if epoch != _cache_epoch:
+            return
+        if key in _local_cache:
+            _local_cache_order.remove(key)
+        _local_cache[key] = state
+        _local_cache_order.append(key)
+        while len(_local_cache_order) > CACHE_SIZE:
+            _local_cache.pop(_local_cache_order.pop(0), None)
+
+
+def _clone_parse_state(state):
+    turns_copy = [dict(turn) for turn in state.turns]
+    id_map = {id(orig): copy for orig, copy in zip(state.turns, turns_copy)}
+    return _LocalParseState(
+        harness=state.harness,
+        inode=state.inode,
+        offset=state.offset,
+        committed_offset=state.committed_offset,
+        mtime_ns=state.mtime_ns,
+        file_truncated=state.file_truncated,
+        carry=b"",
+        turns=turns_copy,
+        tool_turns={k: id_map.get(id(v), dict(v)) for k, v in state.tool_turns.items()},
+        seen_rows=set(state.seen_rows),
+        queued=[dict(q) for q in state.queued],
+        title=state.title,
+        pending_tools=[id_map.get(id(t), dict(t)) for t in state.pending_tools],
+    )
+
+
+def _tail_carry(path):
+    with open(path, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        size = st.st_size
+        if size == 0:
+            return 0, b"", st
+        handle.seek(size - 1)
+        if handle.read(1) == b"\n":
+            return size, b"", st
+        chunk_size = 8192
+        pos = size
+        tail = b""
+        while pos > 0:
+            step = min(chunk_size, pos)
+            pos -= step
+            handle.seek(pos)
+            chunk = handle.read(step)
+            idx = chunk.rfind(b"\n")
+            if idx != -1:
+                return pos + idx + 1, chunk[idx + 1:] + tail, st
+            tail = chunk + tail
+        return 0, tail, st
+
+
+def _finalize_state(state, feeder, finalize):
+    if state.snapshot is None:
+        if state.carry:
+            raw = state.carry.decode("utf-8", "replace").strip()
+            valid_tail = False
+            if raw:
+                try:
+                    json.loads(raw)
+                    valid_tail = True
+                except ValueError:
+                    pass
+            if valid_tail:
+                temp = _clone_parse_state(state)
+                feeder([raw], temp)
+                state.snapshot = finalize(temp)
+            else:
+                state.snapshot = finalize(state)
+        else:
+            state.snapshot = finalize(state)
+    turns, title = state.snapshot
+    return [dict(turn) for turn in turns], title
+
+
+_HARNESS_FEEDERS = {
+    "claude": (_feed_claude, _finalize_claude),
+    "codex": (_feed_codex, _finalize_codex),
+    "pi": (_feed_pi, _finalize_pi),
+    "omp": (_feed_pi, _finalize_pi),
+    "kimi": (_feed_kimi, _finalize_kimi),
+    "agy": (_feed_agy, _finalize_agy),
+    "cursor": (_feed_cursor, _finalize_cursor),
+}
 
 
 # ---------------------------------------------------------------------------- pagination
@@ -1796,15 +2768,16 @@ def _unavailable(reason, agent=""):
     }
 
 
-# Each harness is (locate, parse). PATH_HARNESSES also names the session-ref kind it accepts:
-# claude, codex and kimi use "id" (a value we glob for), pi uses "path" (an absolute file it hands over).
+# Each entry is (locate, parse); PATH_HARNESSES accept kind "path" instead of "id".
 HARNESSES = {"claude": (locate_claude, parse_claude), "codex": (locate_codex, parse_codex),
              "pi": (locate_pi, parse_pi), "omp": (locate_omp, parse_pi),
-             "kimi": (locate_kimi, parse_kimi), "agy": (locate_agy, parse_agy)}
+             "kimi": (locate_kimi, parse_kimi), "agy": (locate_agy, parse_agy),
+             "opencode": (locate_opencode, None),
+             "cursor": (locate_cursor, parse_cursor), "gemini": (locate_gemini, parse_gemini)}
 PATH_HARNESSES = {"pi", "omp"}
 # The shape an "id" value must take, per harness. Anything absent defaults to a bare uuid, so an
 # unlisted harness keeps the tightest rule until somebody writes its reader.
-ID_VALUE_RES = {"kimi": SESSION_ID_RE}
+ID_VALUE_RES = {"kimi": SESSION_ID_RE, "opencode": OPENCODE_SESSION_ID_RE}
 
 
 def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tools=False,
@@ -1834,8 +2807,7 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
             if log and session:
                 log.info("transcript: session ref kind %r not supported", kind)
             return _unavailable("no-session", agent)
-        # kimi's ids carry a `session_` prefix (see SESSION_ID_RE); every other id harness is a
-        # bare uuid. The pattern is what keeps the value safe to glue into a path.
+        # Every id ref is validated against its harness pattern before reaching any path or shell.
         if not isinstance(value, str) or not ID_VALUE_RES.get(harness, UUID_RE).match(value):
             return _unavailable("no-session", agent)
     entry = HARNESSES.get(harness)
@@ -1851,9 +2823,11 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
         reported_path = session["transcript_path"]
         explicit_path = True
         locate = lambda sid: _locate_reported_transcript(sid, reported_path, harness)
-    # Remote lookup needs a harness-specific path, not another harness's glob (or a raw path ref).
-    if remote and harness not in {"claude", "codex"}:
+    # Remote lookup needs a harness-specific probe; SQLite stores (opencode) are local-only.
+    if remote and harness not in REMOTE_HARNESSES:
         return _unavailable("unsupported", harness)
+    if remote and harness in PATH_HARNESSES and not _validate_remote_path(harness, value):
+        return _unavailable("no-session", agent)
 
     try:
         limit = int(limit)
@@ -1895,8 +2869,23 @@ def _file_stamp(path):
 
 def _load_local(value, locate, parse, harness="", explicit_path=False):
     path = locate(value)
+    if harness == "opencode":
+        if not path:
+            return None
+        key = (None, "opencode-sqlite", value)
+        fingerprint = (_file_stamp(path), _file_stamp(path + "-wal"))
+        cached = cache_get(key, fingerprint)
+        if cached is not None:
+            return cached
+        parsed = _opencode_sqlite_turns(value, path)
+        if parsed is None:
+            return None
+        cache_put(key, fingerprint, parsed)
+        return parsed
     codex_home = _codex_home_for_roots() if harness == "codex" else None
     if not path:
+        if harness == "agy" and _agy_presence_lock_exists(value):
+            return [], "", False
         if harness == "codex" and not explicit_path and codex_home:
             hist_db = os.path.join(codex_home, "thread_history_1.sqlite")
             queue_db = os.path.join(codex_home, "queue_1.sqlite")
@@ -1918,6 +2907,61 @@ def _load_local(value, locate, parse, harness="", explicit_path=False):
                 cache_put(key, fingerprint, parsed)
                 return parsed
         return None
+    feeder_pair = _HARNESS_FEEDERS.get(harness)
+    if feeder_pair is not None:
+        feeder, finalize = feeder_pair
+        key = (harness, path)
+        holder, epoch = _local_key_lock(key)
+        with holder.lock:
+            st = os.stat(path)
+            state = _local_state_get(key)
+            if (state is not None
+                    and st.st_ino == state.inode
+                    and st.st_size == state.offset
+                    and st.st_mtime_ns == state.mtime_ns):
+                turns, title = _finalize_state(state, feeder, finalize)
+                file_truncated = state.file_truncated
+            elif (state is not None
+                    and st.st_ino == state.inode
+                    and st.st_size > state.offset
+                    and not state.file_truncated
+                    and st.st_size <= MAX_BYTES):
+                reloaded = False
+                with open(path, "rb") as handle:
+                    st_open = os.fstat(handle.fileno())
+                    if st_open.st_ino == state.inode and st_open.st_size >= state.committed_offset:
+                        handle.seek(state.committed_offset)
+                        delta = handle.read()
+                        new_end = state.committed_offset + len(delta)
+                        last_nl = delta.rfind(b"\n")
+                        if last_nl != -1:
+                            feeder(_decode(delta[:last_nl + 1]), state)
+                            state.committed_offset += last_nl + 1
+                            state.carry = delta[last_nl + 1:]
+                        else:
+                            state.carry = delta
+                        state.offset = new_end
+                        state.mtime_ns = st_open.st_mtime_ns
+                        state.snapshot = None
+                        if harness == "codex" and not state.title and codex_home:
+                            state.title = _codex_local_title(value, codex_home)
+                        reloaded = True
+                if not reloaded:
+                    state = _cold_load_state(path, harness, feeder, value, codex_home)
+                _local_state_put(key, state, epoch)
+                turns, title = _finalize_state(state, feeder, finalize)
+                file_truncated = state.file_truncated
+            else:
+                state = _cold_load_state(path, harness, feeder, value, codex_home)
+                _local_state_put(key, state, epoch)
+                turns, title = _finalize_state(state, feeder, finalize)
+                file_truncated = state.file_truncated
+        if harness == "codex" and codex_home:
+            queued = _filter_materialized_codex_queue(turns, _codex_queued_turns(value, codex_home))
+            if queued:
+                turns = [*turns, *queued]
+        return turns, title, file_truncated
+
     stat = os.stat(path)
     key = (None, path)
     fingerprint = (stat.st_size, stat.st_mtime_ns)
@@ -1938,10 +2982,75 @@ def _load_local(value, locate, parse, harness="", explicit_path=False):
     return turns, title, file_truncated
 
 
+def _cold_load_state(path, harness, feeder, value, codex_home):
+    st_before = os.stat(path)
+    lines, file_truncated = read_local(path)
+    if file_truncated:
+        st_after = os.stat(path)
+        state = _LocalParseState(
+            harness=harness,
+            inode=st_after.st_ino,
+            offset=st_after.st_size,
+            committed_offset=st_after.st_size,
+            mtime_ns=st_after.st_mtime_ns,
+            file_truncated=True,
+        )
+        feeder(lines, state)
+    else:
+        committed, carry, st_after = _tail_carry(path)
+        if (st_after.st_ino == st_before.st_ino
+                and st_after.st_size == st_before.st_size
+                and st_after.st_mtime_ns == st_before.st_mtime_ns):
+            committed_lines = (lines[:-1] if committed > 0 else []) if carry else lines
+            state = _LocalParseState(
+                harness=harness,
+                inode=st_after.st_ino,
+                offset=st_after.st_size,
+                committed_offset=committed,
+                mtime_ns=st_after.st_mtime_ns,
+                file_truncated=False,
+                carry=carry,
+            )
+            feeder(committed_lines, state)
+        else:
+            with open(path, "rb") as handle:
+                st_sync = os.fstat(handle.fileno())
+                if st_sync.st_size <= MAX_BYTES:
+                    blob = handle.read()
+                    last_nl = blob.rfind(b"\n")
+                    committed = last_nl + 1 if last_nl != -1 else 0
+                    state = _LocalParseState(
+                        harness=harness,
+                        inode=st_sync.st_ino,
+                        offset=len(blob),
+                        committed_offset=committed,
+                        mtime_ns=st_sync.st_mtime_ns,
+                        file_truncated=False,
+                        carry=blob[committed:],
+                    )
+                    if committed:
+                        feeder(_decode(blob[:committed]), state)
+                else:
+                    handle.seek(-min(TAIL_BYTES, st_sync.st_size), os.SEEK_END)
+                    blob = drop_partial_line(handle.read())
+                    state = _LocalParseState(
+                        harness=harness,
+                        inode=st_sync.st_ino,
+                        offset=st_sync.st_size,
+                        committed_offset=st_sync.st_size,
+                        mtime_ns=st_sync.st_mtime_ns,
+                        file_truncated=True,
+                    )
+                    feeder(_decode(blob), state)
+    if harness == "codex" and not state.title and codex_home:
+        state.title = _codex_local_title(value, codex_home)
+    return state
+
+
 def _load_remote(value, parse, remote, ssh_args, remote_runner, harness="claude"):
     """Read the harness's own path shape, keeping its remote parse cache separate too."""
     key = (remote, harness, value)
-    roots = REMOTE_CODEX_ROOTS if harness == "codex" else REMOTE_ROOTS
+    roots = _remote_roots_for(harness)
     runner = remote_runner or _default_remote_runner
     script = remote_probe_script(value, roots, cache_peek_size(key), REMOTE_TAIL_BYTES, harness=harness)
     returncode, blob = runner(remote, script, ssh_args)

@@ -3825,6 +3825,116 @@ class RelayPaneFieldTests(unittest.TestCase):
                 self.assertEqual(request("live")["unavailable"], "target-changed")
                 self.assertEqual(history.call_args.args, (ref,))
 
+    def test_get_history_not_modified_skips_second_live_check_while_changes_keep_it(self):
+        for pane_id, check, binding in (
+            ("hc:t42", "core_chat_current", "live-proc"),
+            ("rex:block:test", "rex_bridge_chat_current", "live-proc"),
+        ):
+            with self.subTest(pane_id=pane_id), loaded_relay() as relay:
+                relay.known_panes.add(pane_id)
+                ref = {"agent": "agy", "kind": "id", "value": "11111111-1111-4111-8111-111111111111"}
+                state = {"messages": [{"uuid": "u1", "role": "user", "text": "hi"}],
+                         "total": 1, "has_more": False, "title": "", "agent": "agy",
+                         "file_truncated": False, "unavailable": None}
+
+                def request(req_id, **extra):
+                    ws = _FakeWebSocket([json.dumps({
+                        "type": "get_history", "pane_id": pane_id,
+                        "request_id": req_id, "chat_target": "live", **extra,
+                    })])
+                    asyncio.run(relay.handle_client(ws))
+                    return json.loads(ws.sent[-1])
+
+                with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                     mock.patch.object(relay.backends, "get_pane_meta",
+                                       return_value={"chat_target": "live", "session_ref": ref,
+                                                     "chat_binding": binding}), \
+                     mock.patch.object(relay.backends, check, return_value=True) as live_check, \
+                     mock.patch.object(relay.transcript, "history", side_effect=lambda *a, **k: dict(state, messages=[dict(m) for m in state["messages"]])):
+                    first = request(1)
+                    self.assertEqual(live_check.call_count, 2)
+                    rev = first["revision"]
+
+                    live_check.reset_mock()
+                    same = request(2, if_revision=rev)
+                    self.assertEqual(same, {"type": "history", "pane_id": pane_id,
+                                            "request_id": 2, "not_modified": True})
+                    self.assertEqual(live_check.call_count, 1)
+
+                    state["messages"].append({"uuid": "a1", "role": "assistant", "text": "hello"})
+                    state["total"] = 2
+                    live_check.reset_mock()
+                    changed = request(3, if_revision=rev)
+                    self.assertEqual(len(changed["messages"]), 2)
+                    self.assertEqual(live_check.call_count, 2)
+
+    def test_get_history_delta_returns_upserts_and_order_for_append_and_in_place_update(self):
+        pane_id = "w0:p1"
+        with loaded_relay() as relay:
+            relay.known_panes.add(pane_id)
+            state = {
+                "messages": [
+                    {"uuid": "u1", "role": "user", "text": "run tests"},
+                    {"uuid": "t1", "role": "tool", "tool": "Bash", "text": "Bash(pytest)"},
+                ],
+                "total": 2, "has_more": False, "title": "Fix bug", "agent": "claude",
+                "file_truncated": False, "unavailable": None,
+            }
+
+            def request(req_id, **extra):
+                ws = _FakeWebSocket([json.dumps({
+                    "type": "get_history", "pane_id": pane_id,
+                    "request_id": req_id, "include_tools": True, **extra,
+                })])
+                asyncio.run(relay.handle_client(ws))
+                return json.loads(ws.sent[-1])
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.transcript, "history",
+                                   side_effect=lambda *a, **k: dict(state, messages=[dict(m) for m in state["messages"]])):
+                initial = request(1, delta=True)
+                self.assertNotIn("delta", initial)
+                self.assertEqual(len(initial["messages"]), 2)
+                rev1 = initial["revision"]
+
+                # 1. Append a new turn -> delta ships only the appended turn + full order.
+                state["messages"].append({"uuid": "a1", "role": "assistant", "text": "all green"})
+                state["total"] = 3
+                appended = request(2, if_revision=rev1, delta=True)
+                self.assertTrue(appended["delta"])
+                self.assertNotIn("messages", appended)
+                self.assertEqual(appended["order"], ["u1", "t1", "a1"])
+                self.assertEqual(appended["upserts"], [{"uuid": "a1", "role": "assistant", "text": "all green"}])
+                self.assertEqual(appended["total"], 3)
+                self.assertEqual(appended["title"], "Fix bug")
+                self.assertEqual(appended["agent"], "claude")
+                self.assertIsNone(appended["unavailable"])
+                rev2 = appended["revision"]
+                self.assertNotEqual(rev2, rev1)
+
+                # 2. In-place tool_result fold -> delta ships only the mutated tool turn.
+                state["messages"][1] = {"uuid": "t1", "role": "tool", "tool": "Bash", "text": "Bash(pytest) → 12 passed"}
+                updated = request(3, if_revision=rev2, delta=True)
+                self.assertTrue(updated["delta"])
+                self.assertEqual(updated["order"], ["u1", "t1", "a1"])
+                self.assertEqual(updated["upserts"], [state["messages"][1]])
+                rev3 = updated["revision"]
+
+                # 3. Unknown if_revision -> falls back to full messages.
+                fallback = request(4, if_revision="stale-unknown-revision", delta=True)
+                self.assertNotIn("delta", fallback)
+                self.assertEqual(fallback["messages"], state["messages"])
+                self.assertEqual(fallback["revision"], rev3)
+
+                # 4. reset_pane_state clears history_revision_cache so stale revisions fall back.
+                relay.reset_pane_state()
+                relay.known_panes.add(pane_id)
+                state["messages"].append({"uuid": "u2", "role": "user", "text": "next"})
+                state["total"] = 4
+                after_reset = request(5, if_revision=rev3, delta=True)
+                self.assertNotIn("delta", after_reset)
+                self.assertEqual(len(after_reset["messages"]), 4)
+
     def test_get_history_reads_codex_rollouts_locally_and_over_ssh(self):
         pane_id = "w0:p1"
         session_id = "1b3d9f8a-2c4e-4a6b-8d0f-112233445566"
@@ -5937,6 +6047,47 @@ class PendingQueuedPromptTests(unittest.TestCase):
                 ws_roundtrip({"type": "dismiss_queued", "pane_id": pane_id, "uuid": cancel_uuid})
                 h5 = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 6})[-1]
                 self.assertEqual([m for m in h5["messages"] if m.get("queued")], [])
+
+
+class HerdrLocalProbeTests(unittest.TestCase):
+    def test_list_panes_from_host_probes_local_opencode_and_marks_multi_pane_ambiguous(self):
+        with loaded_relay() as relay:
+            panes = [
+                {"pane_id": "w1:p1", "agent": "opencode", "agent_status": "idle",
+                 "cwd": "/repo/solo", "terminal_title_stripped": "OC | Solo task"},
+                {"pane_id": "w1:p2", "agent": "opencode", "agent_status": "idle",
+                 "cwd": "/repo/shared", "terminal_title_stripped": ""},
+                {"pane_id": "w1:p3", "agent": "opencode", "agent_status": "idle",
+                 "cwd": "/repo/shared", "terminal_title_stripped": ""},
+            ]
+            listing = json.dumps({"result": {"panes": panes}})
+            probe_calls = []
+
+            def fake_opencode_probe(cwd="", title="", *, same_cwd_count=1, started_epoch=None):
+                probe_calls.append((cwd, title, same_cwd_count))
+                if cwd == "/repo/solo":
+                    return {"agent": "opencode", "kind": "id", "value": "ses_solo12345678"}
+                return None
+
+            with mock.patch.object(relay, "run_herdr",
+                                   side_effect=lambda *a, remote=None: listing if a[:2] == ("pane", "list") else ""), \
+                 mock.patch.object(relay.backends, "_probe_opencode_session", side_effect=fake_opencode_probe):
+                agents, _ = relay.list_panes_from_host()
+
+            by_id = {a["pane_id"]: a for a in agents}
+            self.assertEqual(probe_calls, [
+                ("/repo/solo", "OC | Solo task", 1),
+                ("/repo/shared", "", 2),
+                ("/repo/shared", "", 2),
+            ])
+            self.assertTrue(by_id["w1:p1"]["has_session"])
+            self.assertNotIn("chat_unavailable", by_id["w1:p1"])
+            self.assertEqual(relay.pane_session_map["w1:p1"],
+                             {"agent": "opencode", "kind": "id", "value": "ses_solo12345678"})
+            self.assertFalse(by_id["w1:p2"]["has_session"])
+            self.assertEqual(by_id["w1:p2"]["chat_unavailable"], "multi-pane-ambiguous")
+            self.assertFalse(by_id["w1:p3"]["has_session"])
+            self.assertEqual(by_id["w1:p3"]["chat_unavailable"], "multi-pane-ambiguous")
 
 
 if __name__ == "__main__":

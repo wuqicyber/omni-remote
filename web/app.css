@@ -481,9 +481,12 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 /* Conversation controls use one short row; the title already lives in the session header. */
 .term-history .hist-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 5px 12px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .term-history.unsupported .hist-bar { display: none; }
-.hist-working { display: inline-flex; align-items: center; gap: 8px; margin-top: 8px; padding: 7px 11px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--green); font: 600 .78rem system-ui, sans-serif; }
+.hist-working { display: flex; align-items: center; gap: 8px; max-width: 100%; margin-top: 8px; padding: 7px 10px 7px 11px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--green); font: 600 .78rem system-ui, sans-serif; }
 .hist-working[hidden] { display: none; }
-.hist-working::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.hist-working::before { content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.hist-working-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-stop-btn { flex: none; padding: 3px 9px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--red) 45%, var(--border)); background: color-mix(in srgb, var(--red) 10%, var(--bg)); color: var(--red); font: 600 .72rem system-ui, sans-serif; cursor: pointer; }
+.hist-stop-btn:active { transform: scale(0.95); }
 @media (prefers-reduced-motion: no-preference) {
   .hist-working::before { animation: chat-working-pulse 1.4s ease-in-out infinite; }
   @keyframes chat-working-pulse { 50% { opacity: .35; } }
@@ -519,6 +522,8 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .term-history .hist-unsupported-btn.primary { background: var(--blue); border-color: var(--blue); color: var(--on-accent); }
 .term-history .msg.assistant { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 12px 14px; margin: 4px 0 8px; box-shadow: var(--shadow-sm); }
 .term-history .msg.assistant + .msg.assistant .msg-role { display: none; }
+.term-history .msg-copy { margin-left: auto; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg); color: var(--muted); font: 600 0.62rem var(--font-mono); text-transform: none; letter-spacing: 0; cursor: pointer; transition: color 0.12s, border-color 0.12s; }
+.term-history .msg-copy:hover, .term-history .msg-copy.copied { color: var(--green); border-color: var(--green); }
 .term-history .msg.note { max-width: 92%; margin: 4px auto; }
 .term-history .msg.note .msg-text { color: var(--muted); font-size: 0.78rem; border-left: 2px solid var(--border); padding-left: 10px; }
 .term-history .msg-clip { color: var(--orange); font-size: 0.65rem; }
@@ -532,6 +537,7 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .term-history .msg-text .md-h3 { font-size: 0.92rem; }
 .term-history .msg-text .md-h4, .term-history .msg-text .md-h5, .term-history .msg-text .md-h6 { font-size: 0.82rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .term-history .msg-text code { font-family: var(--font-mono); font-size: 0.8em; background: color-mix(in srgb, var(--text) 8%, transparent); border-radius: 5px; padding: 1.5px 5px; overflow-wrap: anywhere; word-break: break-word; }
+.term-history .msg-text code.md-file-ref { background: color-mix(in srgb, var(--blue) 11%, transparent); border: 1px solid color-mix(in srgb, var(--blue) 26%, var(--border)); color: var(--blue); font-weight: 500; }
 .term-history .history-code { margin: 0 0 10px; background: color-mix(in srgb, var(--text) 5%, var(--bg)); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .term-history .code-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px 4px 12px; border-bottom: 1px solid var(--border); background: var(--bg); color: var(--muted); font: 0.68rem var(--font-mono); }
 .term-history .code-header span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -565,6 +571,8 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .term-history .msg.tool .stat-del { color: var(--red); }
 .term-history .history-tool-group { margin: 4px 0 8px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); }
 .term-history .history-tool-group > summary { display: flex; align-items: center; gap: 7px; min-height: 36px; padding: 5px 10px; color: var(--muted); font: 600 0.75rem system-ui, sans-serif; cursor: pointer; list-style: none; }
+.term-history .history-tool-group .tool-group-count { flex-shrink: 0; }
+.term-history .history-tool-group .tool-group-summary { flex: 1; min-width: 0; margin-left: -4px; font-weight: 400; font-family: var(--font-mono); font-size: 0.68rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .term-history .history-tool-group > summary::-webkit-details-marker { display: none; }
 .term-history .history-tool-group > summary::before { content: '\25b8'; }
 .term-history .history-tool-group[open] > summary::before { transform: rotate(90deg); }
@@ -587,6 +595,9 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .term-history .diff-line.del::before { color: var(--red); }
 .term-history .diff-line.gap { color: var(--muted); text-align: center; background: color-mix(in srgb, var(--text) 4%, transparent); }
 .term-history .diff-line.gap::before { content: none; }
+.term-history .diff-line.file { padding: 4px 8px; color: var(--muted); font-weight: 600; background: color-mix(in srgb, var(--text) 6%, var(--bg)); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.term-history .diff-line.file:first-child { border-top: none; }
+.term-history .diff-line.file::before { content: none; }
 .term-history .diff-edge { font-size: 0.65rem; color: var(--orange); margin: -4px 0 8px 14px; }
 .term-search { display: flex; align-items: center; gap: 6px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); }
 .term-search input { flex: 1; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 16px; }
@@ -629,6 +640,8 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 /* Not a button: the pane is waiting for typed text, and the only thing to do is type. It sits
    in the row the option buttons would have filled, so the card does not change height. */
 .qa-hint { flex: 1 1 100%; padding: 8px 12px; border-radius: 8px; font-size: 0.8rem; font-weight: 600; text-align: center; color: var(--muted); border: 1px dashed var(--border); }
+.terminal-view:not(.chat-view) .qa-prompt { display: none; }
+.chat-view .qa-prompt { flex: 1 1 100%; max-height: 120px; overflow-y: auto; padding: 8px 10px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--orange) 38%, var(--border)); background: color-mix(in srgb, var(--orange) 7%, var(--surface)); color: var(--text); font-family: var(--font-mono); font-size: 0.74rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A refused toggle. Solid rather than dashed, and in the red the "no" answers already own, so it
    reads as something that happened rather than as another waiting-for-you hint beside it. */
 .send-error { margin: 4px 8px 0; }
@@ -653,7 +666,9 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .term-input input { flex: 1; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 16px; font-family: var(--font-term); min-width: 0; }
 .chat-view .term-input input { font-family: system-ui, sans-serif; }
 .chat-view .term-keys, .chat-view #quickDock { display: none !important; }
-.term-cmd { padding: 6px 11px; border-radius: 6px; border: 1px solid var(--blue); background: var(--bg); color: var(--blue); font-weight: 700; font-size: 14px; flex-shrink: 0; cursor: pointer; }
+.term-cmd, .chat-cmd { padding: 6px 11px; border-radius: 6px; border: 1px solid var(--blue); background: var(--bg); color: var(--blue); font-weight: 700; font-size: 14px; flex-shrink: 0; cursor: pointer; }
+.term-input .chat-cmd { padding: 0 10px; min-width: 34px; display: flex; align-items: center; justify-content: center; }
+.terminal-view:not(.chat-view) .chat-cmd { display: none; }
 .term-send { padding: 6px 13px; border-radius: 6px; border: none; background: var(--blue); color: var(--on-accent); flex-shrink: 0; cursor: pointer; display: flex; align-items: center; box-shadow: 0 1px 6px -1px color-mix(in srgb, var(--blue) 50%, transparent); transition: transform 0.12s var(--ease), box-shadow 0.18s var(--ease), filter 0.18s var(--ease); }
 .term-send:hover { filter: brightness(1.08); box-shadow: 0 2px 10px -1px color-mix(in srgb, var(--blue) 60%, transparent); }
 .term-send:active { transform: scale(0.94); box-shadow: none; }

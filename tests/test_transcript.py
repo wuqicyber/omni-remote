@@ -8,6 +8,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -476,9 +478,9 @@ class LocateTests(unittest.TestCase):
         self.assertEqual(body["unavailable"], "no-session")
 
     def test_a_harness_with_no_reader_says_unsupported_not_no_session(self):
-        body = transcript.history({"kind": "id", "value": SESSION, "agent": "opencode"})
+        body = transcript.history({"kind": "id", "value": SESSION, "agent": "aider"})
         self.assertEqual(body["unavailable"], "unsupported")
-        self.assertEqual(body["agent"], "opencode")
+        self.assertEqual(body["agent"], "aider")
 
 
 class ReadAndCacheTests(unittest.TestCase):
@@ -527,6 +529,134 @@ class ReadAndCacheTests(unittest.TestCase):
         self.assertEqual(turns[-1]["text"], "message 49")
         # The tail starts mid-line; that fragment must not reach the parser as a torn row.
         self.assertTrue(all(t["text"].startswith("message ") for t in turns))
+
+    def test_incremental_append_reuses_state_without_full_reread_or_snapshot_mutation(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = write_transcript(root, [
+                user_row("start", uuid="u1"),
+                assistant_row([{"type": "tool_use", "id": "t1", "name": "Bash",
+                                "input": {"command": "echo hi"}}], uuid="a1"),
+            ])
+            with mock.patch.object(transcript, "LOCAL_ROOTS", [root]), \
+                 mock.patch.object(transcript, "read_local", wraps=transcript.read_local) as reader:
+                first = transcript.history({"kind": "id", "value": SESSION}, agent="claude", include_tools=True)
+                self.assertEqual(reader.call_count, 1)
+                self.assertEqual(first["messages"][1]["text"], "Bash(echo hi)")
+
+                # Exact hit does no disk read.
+                exact = transcript.history({"kind": "id", "value": SESSION}, agent="claude", include_tools=True)
+                self.assertEqual(reader.call_count, 1)
+                self.assertEqual(exact["messages"], first["messages"])
+
+                # Appending a tool_result and assistant reply parses only the tail without re-calling read_local.
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(user_row([
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "hi\nsecond line"},
+                    ], uuid="u2")) + "\n")
+                    handle.write(json.dumps(assistant_row([{"type": "text", "text": "all set"}], uuid="a2")) + "\n")
+                second = transcript.history({"kind": "id", "value": SESSION}, agent="claude", include_tools=True)
+                self.assertEqual(reader.call_count, 1)
+
+            # Prior snapshot must not have been mutated in place when tool_result folded.
+            self.assertEqual(first["messages"][1]["text"], "Bash(echo hi)")
+            self.assertEqual(second["messages"][1]["text"], "Bash(echo hi) → hi")
+            self.assertEqual([m["role"] for m in second["messages"]], ["user", "tool", "assistant"])
+            self.assertEqual(second["messages"][2]["text"], "all set")
+
+    def test_incremental_handles_no_trailing_newline_and_torn_line_completion(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "-proj"
+            directory.mkdir()
+            path = directory / f"{SESSION}.jsonl"
+            line1 = json.dumps(user_row("one", uuid="u1"))
+            line2 = json.dumps(user_row("two", uuid="u2"))
+            # Initial file has a complete JSON row with no trailing newline.
+            path.write_text(line1, encoding="utf-8")
+            with mock.patch.object(transcript, "LOCAL_ROOTS", [root]), \
+                 mock.patch.object(transcript, "read_local", wraps=transcript.read_local) as reader:
+                first = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual([m["text"] for m in first["messages"]], ["one"])
+                self.assertEqual(reader.call_count, 1)
+
+                # Complete line 1 with newline, plus a torn prefix of line 2.
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write("\n" + line2[:20])
+                mid = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual([m["text"] for m in mid["messages"]], ["one"])
+                self.assertEqual(reader.call_count, 1)
+
+                # Finish line 2 without trailing newline yet; it should still parse once.
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write(line2[20:])
+                almost = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual([m["text"] for m in almost["messages"]], ["one", "two"])
+                self.assertEqual(reader.call_count, 1)
+
+                # Finally append the newline + third row; line 2 must not duplicate.
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write("\n" + json.dumps(user_row("three", uuid="u3")) + "\n")
+                final = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual([m["text"] for m in final["messages"]], ["one", "two", "three"])
+                self.assertEqual(reader.call_count, 1)
+
+    def test_incremental_falls_back_on_truncate_and_inode_replacement(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = write_transcript(root, [
+                user_row("very long original message " + ("x" * 100), uuid="u1"),
+                user_row("second original message", uuid="u2"),
+            ])
+            with mock.patch.object(transcript, "LOCAL_ROOTS", [root]), \
+                 mock.patch.object(transcript, "read_local", wraps=transcript.read_local) as reader:
+                first = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual(len(first["messages"]), 2)
+                self.assertEqual(reader.call_count, 1)
+
+                # Truncate & rewrite smaller in place -> falls back to full read_local.
+                path.write_text(json.dumps(user_row("rewritten", uuid="u9")) + "\n", encoding="utf-8")
+                after_trunc = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual([m["text"] for m in after_trunc["messages"]], ["rewritten"])
+                self.assertEqual(reader.call_count, 2)
+
+                # Atomic replace with a new inode (even if larger) -> falls back to full read_local.
+                replacement = path.with_suffix(".tmp")
+                replacement.write_text(
+                    json.dumps(user_row("replaced atomic payload " + ("y" * 200), uuid="u10")) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(replacement, path)
+                after_replace = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual([m["uuid"] for m in after_replace["messages"]], ["u10"])
+                self.assertEqual(reader.call_count, 3)
+
+    def test_incremental_claude_queued_turns_reconcile_across_appends(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = write_transcript(root, [
+                user_row("first", uuid="u1"),
+                {"type": "queue-operation", "operation": "enqueue",
+                 "timestamp": "2026-08-21T00:00:02Z", "content": "queued follow-up"},
+                {"type": "queue-operation", "operation": "enqueue",
+                 "timestamp": "2026-08-21T00:00:03Z", "content": "second queued"},
+            ])
+            with mock.patch.object(transcript, "LOCAL_ROOTS", [root]), \
+                 mock.patch.object(transcript, "read_local", wraps=transcript.read_local) as reader:
+                before = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual([(m["text"], bool(m.get("queued"))) for m in before["messages"]], [
+                    ("first", False),
+                    ("queued follow-up", True),
+                    ("second queued", True),
+                ])
+
+                # Materialize first queued prompt and dequeue second in an incremental append.
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(user_row("queued follow-up", uuid="u2")) + "\n")
+                    handle.write(json.dumps({"type": "queue-operation", "operation": "dequeue",
+                                             "timestamp": "2026-08-21T00:00:05Z"}) + "\n")
+                after = transcript.history({"kind": "id", "value": SESSION}, agent="claude")
+                self.assertEqual(reader.call_count, 1)
+                self.assertEqual([(m["text"], bool(m.get("queued"))) for m in after["messages"]], [
+                    ("first", False),
+                    ("queued follow-up", False),
+                ])
 
 
 class DegradationTests(unittest.TestCase):
@@ -770,6 +900,119 @@ class PiTests(unittest.TestCase):
                                   agent="claude")
         self.assertEqual(body["unavailable"], "no-session")
 
+    def test_omp_lowercase_write_produces_addition_diff(self):
+        turns, _ = self.parse_pi([
+            pi_message("assistant", [
+                {"type": "toolCall", "id": "tc1", "name": "write",
+                 "arguments": {"path": "src/new.py", "content": "x = 1\ny = 2\n"}},
+            ], mid="m1"),
+        ])
+        tool = turns[0]
+        self.assertEqual(tool["target"], "src/new.py")
+        self.assertEqual(tool["diff"].splitlines(), ["+x = 1", "+y = 2"])
+        self.assertEqual((tool["added"], tool["removed"]), (2, 0))
+
+    def test_omp_edit_patch_extracts_clean_targets_and_fallback_diff(self):
+        patch = "\n".join([
+            "*** Begin Patch",
+            "[relay/a.py#deadbeef]",
+            "DEL 10#ab",
+            "old_a = 1",
+            "PUT 10#ab",
+            "new_a = 2",
+            "[relay/b.py#1234abcd]",
+            "PUT 1#00",
+            "added_b = 3",
+            "*** End Patch",
+        ])
+        turns, _ = self.parse_pi([
+            pi_message("assistant", [
+                {"type": "toolCall", "id": "tc1", "name": "edit",
+                 "arguments": {"patch": patch}},
+            ], mid="m1"),
+        ])
+        tool = turns[0]
+        self.assertEqual(tool["target"], "relay/a.py, relay/b.py")
+        self.assertNotIn("Begin Patch", tool["text"])
+        self.assertEqual(tool["diff"].splitlines(), [
+            "=== relay/a.py",
+            "-old_a = 1",
+            "+new_a = 2",
+            "=== relay/b.py",
+            "+added_b = 3",
+        ])
+        # `=== <path>` headers must never inflate added/removed counts.
+        self.assertEqual((tool["added"], tool["removed"]), (2, 1))
+
+    def test_omp_edit_patch_real_range_anchors_do_not_double_prefix(self):
+        patch = "\n".join([
+            "*** Begin Patch",
+            "[src/PrestoConfig.java#5D9A]",
+            "PUT 39.=43:",
+            "+        return new SimpleDriverDataSource(driver);",
+            "[src/app.yml#655F]",
+            "PUT >18:",
+            "+      show-components: always",
+            "*** End Patch",
+        ])
+        turns, _ = self.parse_pi([
+            pi_message("assistant", [
+                {"type": "toolCall", "id": "tc1", "name": "edit",
+                 "arguments": {"input": patch}},
+            ], mid="m1"),
+        ])
+        tool = turns[0]
+        self.assertEqual(tool["target"], "src/PrestoConfig.java, src/app.yml")
+        self.assertEqual(tool["diff"].splitlines(), [
+            "=== src/PrestoConfig.java",
+            "+        return new SimpleDriverDataSource(driver);",
+            "=== src/app.yml",
+            "+      show-components: always",
+        ])
+        self.assertEqual((tool["added"], tool["removed"]), (2, 0))
+
+    def test_omp_toolresult_details_override_fallback_diff(self):
+        # 1. oldText / newText details
+        call_patch = "*** Begin Patch\n[src/app.py#ab12]\nPUT 1#00\nweak\n*** End Patch"
+        res_old_new = pi_message("toolResult", [{"type": "text", "text": "Updated src/app.py"}], mid="r1")
+        res_old_new["message"].update(toolCallId="tc1", details={
+            "oldText": "alpha = 1\nbeta = 2\n",
+            "newText": "alpha = 1\nbeta = 3\n",
+        })
+        # 2. numbered diff with blank gap line
+        res_numbered = pi_message("toolResult", [{"type": "text", "text": "Updated src/lib.py"}], mid="r2")
+        res_numbered["message"].update(toolCallId="tc2", details={
+            "diff": " 38|keep_one\n-39|old_one\n+39|new_one\n\n 80|keep_two\n-81|old_two\n+81|new_two\n",
+        })
+        # 3. multi-file perFileResults mixing diff and oldText/newText
+        res_multi = pi_message("toolResult", [{"type": "text", "text": "Updated 2 files"}], mid="r3")
+        res_multi["message"].update(toolCallId="tc3", details={
+            "perFileResults": [
+                {"path": "a.py", "oldText": "x = 1\n", "newText": "x = 2\n"},
+                {"path": "b.py", "diff": " 1|top\n-2|drop\n+2|add1\n+3|add2"},
+            ],
+        })
+        turns, _ = self.parse_pi([
+            pi_message("assistant", [
+                {"type": "toolCall", "id": "tc1", "name": "edit", "arguments": {"patch": call_patch}},
+                {"type": "toolCall", "id": "tc2", "name": "edit", "arguments": {"path": "src/lib.py"}},
+                {"type": "toolCall", "id": "tc3", "name": "edit", "arguments": {"patch": call_patch}},
+            ], mid="m1"),
+            res_old_new,
+            res_numbered,
+            res_multi,
+        ])
+        self.assertEqual(turns[0]["diff"].splitlines(), [" alpha = 1", "-beta = 2", "+beta = 3"])
+        self.assertEqual((turns[0]["added"], turns[0]["removed"]), (1, 1))
+        self.assertEqual(turns[1]["diff"].splitlines(), [
+            " keep_one", "-old_one", "+new_one", transcript.DIFF_GAP, " keep_two", "-old_two", "+new_two",
+        ])
+        self.assertEqual((turns[1]["added"], turns[1]["removed"]), (2, 2))
+        self.assertEqual(turns[2]["diff"].splitlines(), [
+            "=== a.py", "-x = 1", "+x = 2", "=== b.py", " top", "-drop", "+add1", "+add2",
+        ])
+        self.assertEqual((turns[2]["added"], turns[2]["removed"]), (3, 2))
+
 
 KIMI_SESSION = f"session_{SESSION}"
 KIMI_TIME = 1791219687380  # epoch ms, the shape every kimi row is stamped with
@@ -1005,6 +1248,29 @@ class AgyTests(unittest.TestCase):
         self.assertEqual(turns[2]["text"], "Compacted conversation")
         self.assertEqual(turns[3]["text"], "API error: EOF")
 
+    def test_edit_file_with_edits_list_produces_multi_hunk_diff(self):
+        rows = [{
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-11-30T07:48:00Z",
+            "tool_calls": [{
+                "name": "edit_file",
+                "args": {
+                    "Path": "/repo/app.py",
+                    "Edits": [
+                        {"Target": "one = 1\n", "Replacement": "one = 10\n"},
+                        {"Target": "two = 2\n", "Replacement": ""},
+                    ],
+                },
+            }],
+        }]
+        turns, _ = transcript.parse_agy([json.dumps(r) for r in rows])
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(turns[0]["target"], "/repo/app.py")
+        self.assertEqual(turns[0]["diff"].splitlines(), [
+            "-one = 1", "+one = 10", transcript.DIFF_GAP, "-two = 2",
+        ])
+        self.assertEqual((turns[0]["added"], turns[0]["removed"]), (1, 2))
+
     def test_compact_transcript_fallback_decodes_json_string_args(self):
         with tempfile.TemporaryDirectory() as root:
             write_agy_transcript(root, self.PARENT_ID, [
@@ -1048,6 +1314,553 @@ class AgyTests(unittest.TestCase):
             self.assertEqual(mod.history({"agent": "agy", "kind": "id", "value": self.PARENT_ID})["unavailable"], "no-log")
             self.assertEqual(mod.history({"agent": "agy", "kind": "id", "value": "../bad"})["unavailable"], "no-session")
             self.assertEqual(mod.history({"agent": "agy", "kind": "id", "value": self.CHILD_ID})["unavailable"], "no-log")
+
+    def test_active_presence_lock_without_transcript_returns_empty_ready_history(self):
+        with tempfile.TemporaryDirectory() as data_dir, tempfile.TemporaryDirectory() as outside:
+            brain = Path(data_dir) / "brain"
+            presence = Path(data_dir) / "presence"
+            brain.mkdir()
+            presence.mkdir()
+            (presence / f"{self.PARENT_ID}.lock").write_text("", encoding="utf-8")
+            escaped = Path(outside) / "escape.lock"
+            escaped.write_text("", encoding="utf-8")
+            os.symlink(escaped, presence / f"{self.CHILD_ID}.lock")
+
+            mod = load_transcript({"HERDR_AGY_ROOTS": str(brain)})
+            ready = mod.history({"agent": "agy", "kind": "id", "value": self.PARENT_ID}, agent="agy")
+            self.assertIsNone(ready["unavailable"])
+            self.assertEqual(ready["messages"], [])
+            self.assertEqual(ready["total"], 0)
+            self.assertEqual(ready["agent"], "agy")
+
+            # Absent lock and symlink escaping data_dir still report no-log.
+            absent_id = "33333333-3333-4333-8333-333333333333"
+            self.assertEqual(
+                mod.history({"agent": "agy", "kind": "id", "value": absent_id}, agent="agy")["unavailable"],
+                "no-log",
+            )
+            self.assertEqual(
+                mod.history({"agent": "agy", "kind": "id", "value": self.CHILD_ID}, agent="agy")["unavailable"],
+                "no-log",
+            )
+
+
+def _create_opencode_db(path):
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, "
+        "title TEXT, time_created INTEGER, time_updated INTEGER)"
+    )
+    conn.execute(
+        "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT)"
+    )
+    return conn
+
+
+class OpenCodeTests(unittest.TestCase):
+    SID = "ses_01ABCDEF12345678"
+
+    def test_sqlite_parser_renders_turns_diffs_errors_files_and_caches(self):
+        with tempfile.TemporaryDirectory() as root:
+            db_path = Path(root) / "opencode.db"
+            conn = _create_opencode_db(db_path)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)",
+                (self.SID, "/repo/app", "Polish chat UI", 1765000000000, 1765000010000),
+            )
+            conn.executemany(
+                "INSERT INTO message VALUES (?, ?, ?, ?)",
+                [
+                    ("m1", self.SID, 1765000001000, json.dumps({"role": "user"})),
+                    ("m2", self.SID, 1765000002000, json.dumps({"role": "assistant"})),
+                    ("m3", self.SID, 1765000005000, json.dumps({"role": "user"})),
+                    ("m4", self.SID, 1765000006000, json.dumps({
+                        "role": "assistant", "error": {"name": "APIError", "data": {"message": "rate limited"}},
+                    })),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO part VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("p1", "m1", self.SID, 1765000001000, json.dumps({"type": "text", "text": "Fix edit diff"})),
+                    ("p2", "m2", self.SID, 1765000002001, json.dumps({"type": "reasoning", "text": "hidden chain"})),
+                    ("p3", "m2", self.SID, 1765000002002, json.dumps({"type": "step-start"})),
+                    ("p4", "m2", self.SID, 1765000002003, json.dumps({
+                        "type": "tool", "tool": "edit",
+                        "state": {
+                            "status": "completed",
+                            "input": {"filePath": "/repo/app/a.py", "oldString": "x = 1", "newString": "x = 2"},
+                            "output": "Edited /repo/app/a.py",
+                        },
+                    })),
+                    ("p5", "m2", self.SID, 1765000002004, json.dumps({
+                        "type": "tool", "tool": "write",
+                        "state": {
+                            "status": "completed",
+                            "input": {"filePath": "/repo/app/new.py", "content": "a = 1\nb = 2\n"},
+                            "output": "Wrote file",
+                        },
+                    })),
+                    ("p6", "m2", self.SID, 1765000002005, json.dumps({
+                        "type": "tool", "tool": "apply",
+                        "state": {
+                            "status": "completed",
+                            "input": {"filepath": "/repo/app/b.py"},
+                            "metadata": {"diff": "@@ -1 +1 @@\n-old\n+new\n"},
+                        },
+                    })),
+                    ("p7", "m2", self.SID, 1765000002006, json.dumps({
+                        "type": "tool", "tool": "bash",
+                        "state": {
+                            "status": "completed",
+                            "input": {"command": "pytest -q"},
+                            "output": "line 1\nline 2\nline 3",
+                        },
+                    })),
+                    ("p8", "m2", self.SID, 1765000002007, json.dumps({
+                        "type": "tool", "tool": "bash",
+                        "state": {
+                            "status": "error",
+                            "input": {"command": "false"},
+                            "error": "command failed\ndetail line",
+                        },
+                    })),
+                    ("p9", "m2", self.SID, 1765000002008, json.dumps({"type": "patch", "files": ["/repo/app/a.py"]})),
+                    ("p10", "m2", self.SID, 1765000002009, json.dumps({"type": "step-finish"})),
+                    ("p11", "m2", self.SID, 1765000002010, json.dumps({"type": "text", "text": "All fixed."})),
+                    ("p12", "m3", self.SID, 1765000005000, json.dumps({
+                        "type": "file", "filename": "screenshot.png",
+                        "url": "data:image/png;base64,SECRETBASE64PAYLOAD",
+                    })),
+                ],
+            )
+            conn.commit()
+
+            mod = load_transcript({"HERDR_OPENCODE_DB": str(db_path)})
+            with mock.patch.object(mod, "_opencode_sqlite_turns", wraps=mod._opencode_sqlite_turns) as reader:
+                first = mod.history({"agent": "opencode", "kind": "id", "value": self.SID},
+                                    include_tools=True, agent="opencode")
+                second = mod.history({"agent": "opencode", "kind": "id", "value": self.SID},
+                                     include_tools=True, agent="opencode")
+                self.assertEqual(reader.call_count, 1)
+                self.assertEqual(first, second)
+
+                self.assertIsNone(first["unavailable"])
+                self.assertEqual(first["title"], "Polish chat UI")
+                self.assertEqual(first["agent"], "opencode")
+                msgs = first["messages"]
+                self.assertEqual([m["role"] for m in msgs], [
+                    "user", "tool", "tool", "tool", "tool", "tool", "assistant", "user", "note",
+                ])
+                self.assertEqual(msgs[0]["text"], "Fix edit diff")
+                self.assertEqual(msgs[1]["target"], "/repo/app/a.py")
+                self.assertEqual(msgs[1]["diff"].splitlines(), ["-x = 1", "+x = 2"])
+                self.assertEqual(msgs[2]["diff"].splitlines(), ["+a = 1", "+b = 2"])
+                self.assertEqual(msgs[3]["diff"].splitlines(), ["-old", "+new"])
+                self.assertEqual(msgs[4]["output"], "line 1\nline 2\nline 3")
+                self.assertTrue(msgs[5]["error"])
+                self.assertEqual(msgs[5]["result"], "command failed")
+                self.assertEqual(msgs[5]["output"], "command failed\ndetail line")
+                self.assertEqual(msgs[6]["text"], "All fixed.")
+                self.assertEqual(msgs[7]["text"], "[file: screenshot.png]")
+                self.assertNotIn("SECRETBASE64PAYLOAD", json.dumps(first))
+                self.assertNotIn("hidden chain", json.dumps(first))
+                self.assertEqual(msgs[8]["text"], "rate limited")
+
+                # Appending a new turn updates DB/WAL stamp and invalidates cache.
+                conn.execute("INSERT INTO message VALUES (?, ?, ?, ?)",
+                             ("m5", self.SID, 1765000009000, json.dumps({"role": "user"})))
+                conn.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?)",
+                             ("p13", "m5", self.SID, 1765000009000, json.dumps({"type": "text", "text": "Thanks!"})))
+                conn.commit()
+                third = mod.history({"agent": "opencode", "kind": "id", "value": self.SID}, agent="opencode")
+                self.assertEqual(reader.call_count, 2)
+                self.assertEqual(third["messages"][-1]["text"], "Thanks!")
+
+            conn.close()
+            self.assertEqual(
+                mod.history({"agent": "opencode", "kind": "id", "value": "ses_missing1234"}, agent="opencode")["unavailable"],
+                "no-log",
+            )
+            self.assertEqual(
+                mod.history({"agent": "opencode", "kind": "id", "value": "bad-id"}, agent="opencode")["unavailable"],
+                "no-session",
+            )
+            self.assertEqual(
+                mod.history({"agent": "opencode", "kind": "id", "value": self.SID}, remote="box", agent="opencode")["unavailable"],
+                "unsupported",
+            )
+
+    def test_text_plus_file_and_multi_db_lookup(self):
+        sid2 = "ses_seconddb123456"
+        with tempfile.TemporaryDirectory() as root:
+            db1 = Path(root) / "empty.db"
+            db2_dir = Path(root) / "sub"
+            db2_dir.mkdir()
+            db2 = db2_dir / "opencode.db"
+            for path in (db1, db2):
+                c = sqlite3.connect(path)
+                c.execute("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER)")
+                c.execute("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)")
+                c.execute("CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT)")
+                c.commit()
+                c.close()
+            c2 = sqlite3.connect(db2)
+            c2.execute("INSERT INTO session VALUES (?, NULL, '/repo', 'Second DB', 1765000000000, 1765000001000)", (sid2,))
+            c2.execute("INSERT INTO message VALUES ('m1', ?, 1765000000100, ?)", (sid2, json.dumps({"role": "user"})))
+            c2.execute("INSERT INTO part VALUES ('p1', 'm1', ?, 1765000000101, ?)", (sid2, json.dumps({"type": "text", "text": "See image"})))
+            c2.execute("INSERT INTO part VALUES ('p2', 'm1', ?, 1765000000102, ?)", (sid2, json.dumps({"type": "file", "filename": "ui.png"})))
+            c2.commit()
+            c2.close()
+            mod = load_transcript({"HERDR_OPENCODE_DB": f"{db1},{db2_dir}"})
+            res = mod.history({"agent": "opencode", "kind": "id", "value": sid2}, agent="opencode")
+            self.assertIsNone(res["unavailable"])
+            self.assertEqual(res["title"], "Second DB")
+            self.assertEqual([m["text"] for m in res["messages"]], ["See image\n[file: ui.png]"])
+
+
+class CursorTests(unittest.TestCase):
+    SID = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+
+    def test_locator_parser_diffs_and_incremental_append(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            path = Path(root) / "proj-a" / "agent-transcripts" / self.SID / f"{self.SID}.jsonl"
+            path.parent.mkdir(parents=True)
+            rows = [
+                {"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>\nFix auth\n</user_query>"}]}},
+                {"role": "assistant", "message": {"content": [
+                    {"type": "thinking", "text": "private"},
+                    {"type": "tool_use", "id": "t1", "name": "StrReplace",
+                     "input": {"file_path": "/repo/auth.py", "old_string": "ok = False", "new_string": "ok = True"}},
+                ]}},
+                {"role": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "Applied replacement"},
+                ]}},
+            ]
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+            # Symlink escaping root must be rejected.
+            escaped_sid = "bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb"
+            secret = Path(outside) / f"{escaped_sid}.jsonl"
+            secret.write_text('{"role":"user","message":{"content":[{"type":"text","text":"secret"}]}}\n', encoding="utf-8")
+            esc_dir = Path(root) / "proj-a" / "agent-transcripts"
+            os.symlink(secret, esc_dir / f"{escaped_sid}.jsonl")
+
+            mod = load_transcript({"HERDR_CURSOR_ROOTS": root})
+            with mock.patch.object(mod, "read_local", wraps=mod.read_local) as reader:
+                first = mod.history({"agent": "cursor", "kind": "id", "value": self.SID},
+                                    include_tools=True, agent="cursor")
+                self.assertIsNone(first["unavailable"])
+                self.assertEqual([m["role"] for m in first["messages"]], ["user", "tool"])
+                self.assertEqual(first["messages"][0]["text"], "Fix auth")
+                self.assertEqual(first["messages"][1]["tool"], "StrReplace")
+                self.assertEqual(first["messages"][1]["diff"].splitlines(), ["-ok = False", "+ok = True"])
+                self.assertIn("→ Applied replacement", first["messages"][1]["text"])
+                self.assertEqual(reader.call_count, 1)
+
+                # Incremental append parses only delta without full re-read.
+                with path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({
+                        "role": "assistant",
+                        "message": {"content": [{"type": "text", "text": "Fixed auth."}]},
+                    }) + "\n")
+                second = mod.history({"agent": "cursor", "kind": "id", "value": self.SID},
+                                     include_tools=True, agent="cursor")
+                self.assertEqual(reader.call_count, 1)
+                self.assertEqual(second["messages"][0]["uuid"], first["messages"][0]["uuid"])
+                self.assertEqual(second["messages"][-1]["text"], "Fixed auth.")
+
+            self.assertEqual(
+                mod.history({"agent": "cursor", "kind": "id", "value": escaped_sid}, agent="cursor")["unavailable"],
+                "no-log",
+            )
+
+    def test_attached_files_prefix_is_stripped_leaving_user_query(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "proj-a" / "agent-transcripts" / self.SID / f"{self.SID}.jsonl"
+            path.parent.mkdir(parents=True)
+            rows = [
+                {"role": "user", "message": {"content": [{"type": "text", "text": (
+                    '<attached_files>\n\n'
+                    '<code_selection path="/repo/a.py" lines="1-5">\n'
+                    'L1: <user_query>decoy inside selection</user_query>\n'
+                    '</code_selection>\n\n'
+                    '</attached_files>\n'
+                    '<user_query>\n@a.py:1-5 Fix the crash\n</user_query>'
+                )}]}},
+                {"role": "user", "message": {"content": [{"type": "text", "text": (
+                    "Explain what <user_query>foo</user_query> means inline"
+                )}]}},
+            ]
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            mod = load_transcript({"HERDR_CURSOR_ROOTS": root})
+            body = mod.history({"agent": "cursor", "kind": "id", "value": self.SID}, agent="cursor")
+            self.assertIsNone(body["unavailable"])
+            self.assertEqual([m["text"] for m in body["messages"]], [
+                "@a.py:1-5 Fix the crash",
+                "Explain what <user_query>foo</user_query> means inline",
+            ])
+
+    def test_repeated_identical_idless_rows_are_not_dropped(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "proj-a" / "agent-transcripts" / self.SID / f"{self.SID}.jsonl"
+            path.parent.mkdir(parents=True)
+            row = json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "<user_query>yes</user_query>"}]}})
+            path.write_text(f"{row}\n{row}\n", encoding="utf-8")
+            mod = load_transcript({"HERDR_CURSOR_ROOTS": root})
+            body = mod.history({"agent": "cursor", "kind": "id", "value": self.SID}, agent="cursor")
+            self.assertIsNone(body["unavailable"])
+            self.assertEqual([m["text"] for m in body["messages"]], ["yes", "yes"])
+            self.assertEqual(len({m["uuid"] for m in body["messages"]}), 2)
+
+
+class GeminiTests(unittest.TestCase):
+    SID_A = "abcdef12-1111-4111-8111-111111111111"
+    SID_B = "abcdef12-2222-4222-8222-222222222222"
+
+    def test_jsonl_rewind_set_tool_diffs_and_prefix_collision_safety(self):
+        with tempfile.TemporaryDirectory() as root:
+            chats = Path(root) / "projhash" / "chats"
+            chats.mkdir(parents=True)
+            # Decoy file sharing the exact same 8-char prefix (`abcdef12`) but a different full UUID.
+            decoy = chats / "session-2026-12-06T00-00-abcdef12.jsonl"
+            decoy.write_text(
+                json.dumps({"sessionId": self.SID_B, "summary": "Wrong session"}) + "\n"
+                + json.dumps({"id": "d1", "type": "user", "content": "wrong"}) + "\n",
+                encoding="utf-8",
+            )
+            target = chats / "session-2026-12-06T01-00-abcdef12.jsonl"
+            rows = [
+                {"sessionId": self.SID_A, "projectHash": "projhash", "summary": "Initial title"},
+                {"id": "m1", "timestamp": "2026-12-06T01:00:00Z", "type": "user",
+                 "content": [{"text": "Update config"}]},
+                {"id": "m2", "timestamp": "2026-12-06T01:00:01Z", "type": "gemini",
+                 "content": "Trying wrong path", "thoughts": [{"description": "hidden"}]},
+                {"$rewindTo": "m2"},
+                {"id": "m3", "timestamp": "2026-12-06T01:00:02Z", "type": "gemini",
+                 "content": "Updated cleanly.",
+                 "toolCalls": [
+                     {"id": "tc1", "name": "replace",
+                      "args": {"file_path": "/repo/cfg.py", "old_string": "v = 1", "new_string": "v = 2"},
+                      "status": "success",
+                      "result": [{"functionResponse": {"response": {"output": "Replaced 1 occurrence"}}}]},
+                     {"id": "tc2", "name": "write_file",
+                      "args": {"file_path": "/repo/new.py", "content": "ok = True\n"},
+                      "status": "success"},
+                     {"id": "tc3", "name": "run_shell_command",
+                      "args": {"command": "pytest"},
+                      "status": "error",
+                      "result": [{"functionResponse": {"response": {"error": "1 failed\ndetail"}}}]},
+                 ]},
+                {"id": "m4", "timestamp": "2026-12-06T01:00:03Z", "type": "info", "content": "Context compacted"},
+                {"$set": {"summary": "Final Gemini Summary"}},
+            ]
+            target.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+            mod = load_transcript({"HERDR_GEMINI_ROOTS": root})
+            body = mod.history({"agent": "gemini", "kind": "id", "value": self.SID_A},
+                               include_tools=True, agent="gemini")
+            self.assertIsNone(body["unavailable"])
+            self.assertEqual(body["title"], "Final Gemini Summary")
+            self.assertEqual(body["agent"], "gemini")
+            msgs = body["messages"]
+            self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool", "tool", "note"])
+            self.assertEqual(msgs[0]["text"], "Update config")
+            self.assertEqual(msgs[1]["text"], "Updated cleanly.")
+            self.assertNotIn("Trying wrong path", json.dumps(body))
+            self.assertEqual(msgs[2]["diff"].splitlines(), ["-v = 1", "+v = 2"])
+            self.assertIn("→ Replaced 1 occurrence", msgs[2]["text"])
+            self.assertEqual(msgs[3]["diff"].splitlines(), ["+ok = True"])
+            self.assertTrue(msgs[4]["error"])
+            self.assertEqual(msgs[4]["result"], "1 failed")
+            self.assertEqual(msgs[4]["output"], "1 failed\ndetail")
+            self.assertEqual(msgs[5]["text"], "Context compacted")
+
+            # Missing third UUID with same prefix must never bind to decoy/target.
+            other = "abcdef12-9999-4999-8999-999999999999"
+            self.assertEqual(
+                mod.history({"agent": "gemini", "kind": "id", "value": other}, agent="gemini")["unavailable"],
+                "no-log",
+            )
+
+    def test_legacy_pretty_printed_json_format(self):
+        with tempfile.TemporaryDirectory() as root:
+            chats = Path(root) / "legacyhash" / "chats"
+            chats.mkdir(parents=True)
+            legacy_file = chats / "session-2026-01-01T00-00-abcdef12.json"
+            legacy_file.write_text(json.dumps({
+                "sessionId": self.SID_A,
+                "summary": "Legacy Session",
+                "messages": [
+                    {"id": "u1", "timestamp": "2026-01-01T00:00:00Z", "type": "user", "content": "Hello"},
+                    {"id": "g1", "timestamp": "2026-01-01T00:00:01Z", "type": "gemini", "content": "Hi there"},
+                ],
+            }, indent=2), encoding="utf-8")
+            mod = load_transcript({"HERDR_GEMINI_ROOTS": root})
+            body = mod.history({"agent": "gemini", "kind": "id", "value": self.SID_A}, agent="gemini")
+            self.assertIsNone(body["unavailable"])
+            self.assertEqual(body["title"], "Legacy Session")
+            self.assertEqual([(m["role"], m["text"]) for m in body["messages"]], [
+                ("user", "Hello"), ("assistant", "Hi there"),
+            ])
+
+    def test_legacy_json_with_single_line_objects_and_duplicate_idless_messages(self):
+        with tempfile.TemporaryDirectory() as root:
+            chats = Path(root) / "legacyhash" / "chats"
+            chats.mkdir(parents=True)
+            legacy_file = chats / "session-2026-01-02T00-00-abcdef12.json"
+            legacy_file.write_text(
+                '{\n'
+                f'  "sessionId": "{self.SID_A}",\n'
+                '  "summary": "Compact Inner",\n'
+                '  "messages": [\n'
+                '    {"type": "user", "content": "ok"},\n'
+                '    {"type": "user", "content": "ok"}\n'
+                '  ]\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            mod = load_transcript({"HERDR_GEMINI_ROOTS": root})
+            body = mod.history({"agent": "gemini", "kind": "id", "value": self.SID_A}, agent="gemini")
+            self.assertIsNone(body["unavailable"])
+            self.assertEqual(body["title"], "Compact Inner")
+            self.assertEqual([m["text"] for m in body["messages"]], ["ok", "ok"])
+            self.assertEqual(len({m["uuid"] for m in body["messages"]}), 2)
+
+
+class ExtendedRemoteTests(unittest.TestCase):
+    def setUp(self):
+        transcript.cache_clear()
+        self.addCleanup(transcript.cache_clear)
+
+    @unittest.skipIf(os.name == "nt", "remote probes require a POSIX shell")
+    def test_remote_probe_and_load_for_agy_cursor_kimi_gemini_omp_and_pi(self):
+        def run_local_sh(_remote, script, _ssh_args=()):
+            proc = subprocess.run(["sh", "-c", script], capture_output=True, check=False)
+            return proc.returncode, proc.stdout
+
+        with tempfile.TemporaryDirectory() as root:
+            # 1. agy: prefers transcript_full.jsonl over transcript.jsonl
+            agy_root = Path(root) / "agy"
+            write_agy_transcript(str(agy_root), SESSION, [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>from compact</USER_REQUEST>"},
+            ], filename="transcript.jsonl")
+            write_agy_transcript(str(agy_root), SESSION, [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>from full</USER_REQUEST>"},
+            ], filename="transcript_full.jsonl")
+            with mock.patch.object(transcript, "REMOTE_AGY_ROOTS", [str(agy_root)]):
+                agy = transcript.history({"agent": "agy", "kind": "id", "value": SESSION},
+                                         remote="box", remote_runner=run_local_sh)
+            self.assertIsNone(agy["unavailable"])
+            self.assertEqual([m["text"] for m in agy["messages"]], ["from full"])
+
+            # agy falls back to transcript.jsonl when transcript_full.jsonl is absent.
+            compact_only = "44444444-4444-4444-8444-444444444444"
+            write_agy_transcript(str(agy_root), compact_only, [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>compact only</USER_REQUEST>"},
+            ], filename="transcript.jsonl")
+            with mock.patch.object(transcript, "REMOTE_AGY_ROOTS", [str(agy_root)]):
+                agy_fb = transcript.history({"agent": "agy", "kind": "id", "value": compact_only},
+                                            remote="box", remote_runner=run_local_sh)
+            self.assertIsNone(agy_fb["unavailable"])
+            self.assertEqual([m["text"] for m in agy_fb["messages"]], ["compact only"])
+
+            # 2. cursor
+            cursor_root = Path(root) / "cursor"
+            cursor_file = cursor_root / "p1" / "agent-transcripts" / SESSION / f"{SESSION}.jsonl"
+            cursor_file.parent.mkdir(parents=True)
+            cursor_file.write_text(json.dumps({
+                "role": "user", "message": {"content": [{"type": "text", "text": "<user_query>hi cursor</user_query>"}]},
+            }) + "\n", encoding="utf-8")
+            with mock.patch.object(transcript, "REMOTE_CURSOR_ROOTS", [str(cursor_root)]):
+                cur = transcript.history({"agent": "cursor", "kind": "id", "value": SESSION},
+                                         remote="box", remote_runner=run_local_sh)
+            self.assertIsNone(cur["unavailable"])
+            self.assertEqual([m["text"] for m in cur["messages"]], ["hi cursor"])
+
+            # 3. kimi
+            kimi_root = Path(root) / "kimi"
+            write_kimi_wire(str(kimi_root), [kimi_appended("user", [{"type": "text", "text": "hi kimi"}])])
+            with mock.patch.object(transcript, "REMOTE_KIMI_ROOTS", [str(kimi_root)]):
+                km = transcript.history({"agent": "kimi", "kind": "id", "value": KIMI_SESSION},
+                                        remote="box", remote_runner=run_local_sh)
+            self.assertIsNone(km["unavailable"])
+            self.assertEqual([m["text"] for m in km["messages"]], ["hi kimi"])
+
+            # 4. gemini (with 8-char prefix collision decoy!)
+            gem_root = Path(root) / "gemini"
+            gem_chats = gem_root / "proj" / "chats"
+            gem_chats.mkdir(parents=True)
+            short8 = SESSION[:8]
+            other_same_prefix = f"{short8}-9999-4999-8999-999999999999"
+            (gem_chats / f"session-2026-01-01-{short8}.jsonl").write_text(
+                json.dumps({"sessionId": other_same_prefix}) + "\n"
+                + json.dumps({"id": "x1", "type": "user", "content": "decoy"}) + "\n",
+                encoding="utf-8",
+            )
+            (gem_chats / f"session-2026-01-02-{short8}.jsonl").write_text(
+                json.dumps({"sessionId": SESSION, "summary": "Remote Gem"}) + "\n"
+                + json.dumps({"id": "g1", "type": "user", "content": "hi gemini"}) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(transcript, "REMOTE_GEMINI_ROOTS", [str(gem_root)]):
+                gm = transcript.history({"agent": "gemini", "kind": "id", "value": SESSION},
+                                        remote="box", remote_runner=run_local_sh)
+            self.assertIsNone(gm["unavailable"])
+            self.assertEqual(gm["title"], "Remote Gem")
+            self.assertEqual([m["text"] for m in gm["messages"]], ["hi gemini"])
+
+            # 5. omp & pi
+            omp_sessions = Path(root) / ".omp" / "agent" / "sessions"
+            omp_file = omp_sessions / "proj" / "s1.jsonl"
+            omp_file.parent.mkdir(parents=True)
+            omp_file.write_text(json.dumps(pi_message("user", [{"type": "text", "text": "hi omp"}])) + "\n",
+                                encoding="utf-8")
+            with mock.patch.object(transcript, "REMOTE_OMP_ROOTS", [str(omp_sessions)]):
+                omp = transcript.history({"agent": "omp", "kind": "path", "value": str(omp_file)},
+                                         remote="box", remote_runner=run_local_sh)
+            self.assertIsNone(omp["unavailable"])
+            self.assertEqual([m["text"] for m in omp["messages"]], ["hi omp"])
+
+            pi_sessions = Path(root) / ".pi" / "agent" / "sessions"
+            pi_file = pi_sessions / "proj" / "s2.jsonl"
+            pi_file.parent.mkdir(parents=True)
+            pi_file.write_text(json.dumps(pi_message("user", [{"type": "text", "text": "hi pi"}])) + "\n",
+                               encoding="utf-8")
+            with mock.patch.object(transcript, "REMOTE_PI_ROOTS", [str(pi_sessions)]):
+                pi = transcript.history({"agent": "pi", "kind": "path", "value": str(pi_file)},
+                                        remote="box", remote_runner=run_local_sh)
+            self.assertIsNone(pi["unavailable"])
+            self.assertEqual([m["text"] for m in pi["messages"]], ["hi pi"])
+
+    def test_remote_path_harnesses_reject_traversal_and_unsafe_paths(self):
+        bad_cases = [
+            ("omp", "/home/u/.omp/agent/sessions/../../etc/passwd.jsonl"),
+            ("omp", "/home/u/.pi/agent/sessions/wrong_harness.jsonl"),
+            ("omp", "relative/.omp/agent/sessions/a.jsonl"),
+            ("omp", "/home/u/.omp/agent/sessions/a.txt"),
+            ("omp", "/home/u/.omp/agent/sessions/a.jsonl\nid"),
+            ("pi", "/tmp/outside.jsonl"),
+            ("pi", "/home/u/.pi/agent/sessions/../escape.jsonl"),
+            ("pi", "/home/u/.pi/agent/sessions/a\x00.jsonl"),
+        ]
+        for harness, bad_path in bad_cases:
+            with self.subTest(harness=harness, path=bad_path):
+                with self.assertRaises(ValueError):
+                    transcript.remote_probe_script(
+                        bad_path, [f"$HOME/.{harness}/agent/sessions"], 0, 4096, harness=harness,
+                    )
+                runner = mock.Mock()
+                body = transcript.history(
+                    {"agent": harness, "kind": "path", "value": bad_path},
+                    remote="box", remote_runner=runner,
+                )
+                self.assertEqual(body["unavailable"], "no-session")
+                runner.assert_not_called()
 
 
 if __name__ == "__main__":

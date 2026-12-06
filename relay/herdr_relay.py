@@ -314,6 +314,8 @@ pane_session_map = {}
 # have not yet appeared as materialized `user` turns in its transcript. Universal across all CLIs.
 pending_agent_prompts = {}
 last_history_user_uuids = {}
+HISTORY_REVISION_CACHE_SIZE = 12
+history_revision_cache = {}
 known_panes = set()
 # pane_id -> the record broadcast for a non-agent pane. Separate from agent_cache because the
 # handlers need to tell the two apart: a shell pane has no question to detect, no approval to
@@ -1388,10 +1390,14 @@ def list_panes_from_host(remote=None):
     agent_names = get_agent_names(remote=remote) if panes else {}
 
     agents, shells = [], []
-    local_codex_cwds = Counter(
-        os.path.realpath(p.get("cwd", ""))
+    local_agent_cwds = Counter(
+        (
+            p.get("agent") or (p.get("agent_session") or {}).get("agent", ""),
+            os.path.realpath(p.get("cwd", "")),
+        )
         for p in panes
-        if remote is None and p.get("agent") == "codex"
+        if remote is None
+        and (p.get("agent") or (p.get("agent_session") or {}).get("agent", "")) in ("codex", "opencode")
         and isinstance(p.get("cwd"), str) and os.path.isabs(p.get("cwd", ""))
     )
     for order, p in enumerate(panes):
@@ -1412,14 +1418,24 @@ def list_panes_from_host(remote=None):
                 shells.append(shell_pane_record(p, host_label, remote, order))
             continue
         session = pane_session_ref(p)
-        if session is None and remote is None and p.get("agent") == "codex":
+        same_cwd_count = 1
+        pane_agent = p.get("agent") or (p.get("agent_session") or {}).get("agent", "")
+        if session is None and remote is None and pane_agent in ("codex", "opencode"):
             cwd_raw = p.get("cwd", "")
             if isinstance(cwd_raw, str) and os.path.isabs(cwd_raw):
-                session = backends._probe_codex_daemon_session(
-                    cwd_raw,
-                    p.get("terminal_title_stripped") or "",
-                    same_cwd_count=local_codex_cwds[os.path.realpath(cwd_raw)],
-                )
+                same_cwd_count = local_agent_cwds[(pane_agent, os.path.realpath(cwd_raw))]
+                if pane_agent == "codex":
+                    session = backends._probe_codex_daemon_session(
+                        cwd_raw,
+                        p.get("terminal_title_stripped") or "",
+                        same_cwd_count=same_cwd_count,
+                    )
+                else:
+                    session = backends._probe_opencode_session(
+                        cwd_raw,
+                        p.get("terminal_title_stripped") or "",
+                        same_cwd_count=same_cwd_count,
+                    )
         refs[p["pane_id"]] = uploads.ref_key(session)
         if session:
             pane_session_map[p["pane_id"]] = session
@@ -1433,8 +1449,7 @@ def list_panes_from_host(remote=None):
         scroll = p.get("scroll") or {}
         agents.append({
             "pane_id": p["pane_id"],
-            "agent": p.get("agent")
-                or (p.get("agent_session") or {}).get("agent", ""),
+            "agent": pane_agent,
             # The agent's name first, the pane's label second. herdr keeps the two apart and
             # `pane list` only carries the latter, which nothing sets by default -- so this field
             # was empty for every agent on the host and clients fell back to the pane id.
@@ -1465,6 +1480,7 @@ def list_panes_from_host(remote=None):
             # Whether this pane names a transcript at all -- the client's cue for offering a
             # history view. The ref itself stays in pane_session_map.
             "has_session": session is not None,
+            **({"chat_unavailable": "multi-pane-ambiguous"} if session is None and same_cwd_count > 1 else {}),
             "source": "herdr",
             "source_label": "Herdr TUI",
         })
@@ -1710,6 +1726,8 @@ def update_pane_maps(agents, shells=None):
             pane_session_map.pop(pane_id, None)
             pending_agent_prompts.pop(pane_id, None)
             last_history_user_uuids.pop(pane_id, None)
+            history_revision_cache.pop((pane_id, False), None)
+            history_revision_cache.pop((pane_id, True), None)
             last_statuses.pop(pane_id, None)
             last_blocked_prompts.pop(pane_id, None)
             agent_cache.pop(pane_id, None)
@@ -1749,6 +1767,7 @@ def reset_pane_state():
     last_blocked_prompts.clear()
     pending_agent_prompts.clear()
     last_history_user_uuids.clear()
+    history_revision_cache.clear()
     _session_list_cache.clear()
     while True:
         try:
@@ -3863,6 +3882,22 @@ def _record_pending_prompt(pane_id, text, request_id=None):
     })
 
 
+def _history_cache_get(key):
+    entry = history_revision_cache.get(key)
+    if entry is not None:
+        history_revision_cache.pop(key, None)
+        history_revision_cache[key] = entry
+    return entry
+
+
+def _history_cache_put(key, revision, messages):
+    history_revision_cache.pop(key, None)
+    snapshot = [dict(m) if isinstance(m, dict) else m for m in messages]
+    history_revision_cache[key] = (revision, snapshot)
+    while len(history_revision_cache) > HISTORY_REVISION_CACHE_SIZE:
+        history_revision_cache.pop(next(iter(history_revision_cache)), None)
+
+
 def _merge_pending_prompts(pane_id, session_key, body):
     messages = body.get("messages") or []
     user_uuids = frozenset(
@@ -4389,18 +4424,35 @@ async def handle_client(ws):
                     await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
                     continue
                 # Off the event loop: local parsing and remote SSH reads must not hold up input.
+                include_tools = bool(msg.get("include_tools"))
                 body = await asyncio.to_thread(
                     transcript.history,
                     meta.get("session_ref") if extra else pane_session_map.get(pane_id),
                     remote=remote,
                     limit=limit,
                     before=before or None,
-                    include_tools=bool(msg.get("include_tools")),
+                    include_tools=include_tools,
                     agent=pane.get("agent", ""),
                     ssh_args=SSH_BASE_ARGS,
                     remote_runner=transcript_ssh,
                     log=log,
                 )
+                if target and (pane_id not in known_panes
+                               or (backends.get_pane_meta(pane_id) or {}).get("chat_target") != target):
+                    await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
+                    continue
+                if not before and not body.get("unavailable"):
+                    body = _merge_pending_prompts(pane_id, _pending_session_key(pane_id), body)
+                if_revision = msg.get("if_revision")
+                revision = (
+                    hashlib.blake2s(json.dumps(body, sort_keys=True).encode(), digest_size=16).hexdigest()
+                    if correlated and not before and not body.get("unavailable")
+                    else None
+                )
+                if revision is not None and if_revision == revision:
+                    _history_cache_get((pane_id, include_tools))
+                    await ws.send(json.dumps({**reply, "not_modified": True}))
+                    continue
                 if live_check and target and not await asyncio.to_thread(live_check, meta, target):
                     await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
                     continue
@@ -4408,17 +4460,37 @@ async def handle_client(ws):
                                or (backends.get_pane_meta(pane_id) or {}).get("chat_target") != target):
                     await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
                     continue
-                if not before and not body.get("unavailable"):
-                    body = _merge_pending_prompts(pane_id, _pending_session_key(pane_id), body)
-                if correlated and not before and not body.get("unavailable"):
-                    # Compare the whole latest page, not just its last UUID: earlier turns and
-                    # tool results can be edited without appending to the transcript.
-                    revision = hashlib.blake2s(json.dumps(body, sort_keys=True).encode(),
-                                              digest_size=16).hexdigest()
-                    if msg.get("if_revision") == revision:
-                        await ws.send(json.dumps({**reply, "not_modified": True}))
-                        continue
+                if revision is not None:
                     reply["revision"] = revision
+                    cache_key = (pane_id, include_tools)
+                    curr_msgs = body.get("messages") or []
+                    if msg.get("delta") is True and if_revision:
+                        cached_entry = _history_cache_get(cache_key)
+                        if cached_entry is not None and cached_entry[0] == if_revision:
+                            prev_by_uuid = {
+                                m["uuid"]: m for m in cached_entry[1]
+                                if isinstance(m, dict) and m.get("uuid")
+                            }
+                            order = [m.get("uuid") if isinstance(m, dict) else None for m in curr_msgs]
+                            if all(order) and len(set(order)) == len(order):
+                                upserts = [m for m in curr_msgs if prev_by_uuid.get(m["uuid"]) != m]
+                                if len(upserts) < len(curr_msgs):
+                                    _history_cache_put(cache_key, revision, curr_msgs)
+                                    await ws.send(json.dumps({
+                                        **reply,
+                                        "delta": True,
+                                        "upserts": upserts,
+                                        "order": order,
+                                        "total": body.get("total", len(curr_msgs)),
+                                        "has_more": body.get("has_more", False),
+                                        "title": body.get("title", ""),
+                                        "agent": body.get("agent", ""),
+                                        "file_truncated": body.get("file_truncated", False),
+                                        "unavailable": None,
+                                        "revision": revision,
+                                    }, ensure_ascii=False))
+                                    continue
+                    _history_cache_put(cache_key, revision, curr_msgs)
                 await ws.send(json.dumps({**reply, **body}, ensure_ascii=False))
             elif msg_type == "dismiss_queued":
                 pane_id = msg.get("pane_id")

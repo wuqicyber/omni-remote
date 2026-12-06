@@ -195,6 +195,44 @@ class CodexParseTests(unittest.TestCase):
         self.assertIn("-dead = True", turn["diff"])
         self.assertFalse(turn.get("error", False))
 
+    def test_apply_patch_emits_file_headers_only_for_multifile_patches(self):
+        single_patch = "\n".join([
+            "*** Begin Patch",
+            "*** Update File: relay/transcript.py",
+            "@@ -1,2 +1,2 @@",
+            " keep",
+            "-old = 1",
+            "+new = 2",
+            "*** End Patch",
+        ])
+        multi_patch = "\n".join([
+            "*** Begin Patch",
+            "*** Update File: relay/a.py",
+            "@@ -1,2 +1,2 @@",
+            "-a = 1",
+            "+a = 2",
+            "*** Update File: relay/b.py",
+            "@@ -1,2 +1,2 @@",
+            "-b = 1",
+            "+b = 2",
+            "+c = 3",
+            "*** End Patch",
+        ])
+        turns = self.parse([
+            codex_item("custom_tool_call", name="apply_patch", call_id="c1", input=single_patch),
+            codex_item("custom_tool_call", name="apply_patch", call_id="c2", input=multi_patch),
+        ])
+        single, multi = turns
+        self.assertEqual(single["diff"].splitlines(), [" keep", "-old = 1", "+new = 2"])
+        self.assertFalse(any(line.startswith(transcript.DIFF_FILE_PREFIX) for line in single["diff"].splitlines()))
+        self.assertEqual((single["added"], single["removed"]), (1, 1))
+
+        self.assertEqual(multi["diff"].splitlines(), [
+            "=== relay/a.py", "-a = 1", "+a = 2",
+            "=== relay/b.py", "-b = 1", "+b = 2", "+c = 3",
+        ])
+        self.assertEqual((multi["added"], multi["removed"]), (3, 2))
+
     def test_modern_tool_targets_exit_codes_and_noise_stripping(self):
         turns = self.parse([
             codex_item("function_call", name="shell", call_id="c1",
@@ -349,8 +387,8 @@ class CodexHistoryTests(unittest.TestCase):
                 transcript.remote_probe_script(value, roots, 0, 4096, harness="codex")
 
     def test_harnesses_without_remote_locators_do_not_probe_another_harness_tree(self):
-        for agent, kind, value in (("pi", "path", "/tmp/session.jsonl"),
-                                   ("kimi", "id", f"session_{SESSION}")):
+        for agent, kind, value in (("opencode", "id", "ses_12345678abcd"),
+                                   ("aider", "id", SESSION)):
             with self.subTest(agent=agent):
                 runner = mock.Mock()
                 body = transcript.history({"agent": agent, "kind": kind, "value": value},

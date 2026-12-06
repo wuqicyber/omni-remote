@@ -137,6 +137,50 @@ class WebRendererTests(unittest.TestCase):
         # Not silently dropped either -- the reader still sees what was written.
         self.assertEqual(self.text(bad), bad)
 
+    def test_file_links_render_as_inert_code_badges_never_anchors(self):
+        src = "see [file.py](file:///Users/a/file.py#L10-L20) and [/Users/a/my%20doc.py](file:///Users/a/my%20doc.py#L7)"
+        self.assertNotIn("a", self.tags(src))
+        refs = self.page.evaluate("""source => {
+          const host = document.createElement('div');
+          host.appendChild(mdFragment(source));
+          return [...host.querySelectorAll('code.md-file-ref')].map(el => ({
+            text: el.textContent,
+            title: el.title,
+          }));
+        }""", src)
+        self.assertEqual(refs, [
+            {"text": "file.py:10-20", "title": "/Users/a/file.py#L10-L20"},
+            {"text": "my doc.py:7", "title": "/Users/a/my doc.py#L7"},
+        ])
+        already_lined = self.page.evaluate("""() => {
+          const host = document.createElement('div');
+          host.appendChild(mdFragment('[transcript.py:270-271](file:///repo/relay/transcript.py#L270-L271)'));
+          const el = host.querySelector('code.md-file-ref');
+          return el ? {text: el.textContent, title: el.title} : null;
+        }""")
+        self.assertEqual(already_lined, {
+            "text": "transcript.py:270-271",
+            "title": "/repo/relay/transcript.py#L270-L271",
+        })
+
+    def test_a_longer_fence_wraps_a_shorter_inner_fence_without_closing_early(self):
+        source = "````markdown\n```python\nprint(1)\n```\n````"
+        nodes = self.md(source)
+        self.assertEqual([n["tag"] for n in nodes], ["pre"])
+        self.assertEqual(self.text(source), "```python\nprint(1)\n```")
+
+    def test_table_cells_keep_pipes_inside_inline_code_and_escaped_pipes(self):
+        source = ("| expr | note |\n"
+                  "|------|------|\n"
+                  "| `a | b` | x \\| y |")
+        nodes = self.md(source)
+        table = nodes[0]["kids"][0]
+        row = table["kids"][1]["kids"][0]
+        self.assertEqual(len(row["kids"]), 2)
+        self.assertEqual(row["kids"][0]["kids"][0]["tag"], "code")
+        self.assertEqual(row["kids"][0]["kids"][0]["kids"][0]["text"], "a | b")
+        self.assertEqual(row["kids"][1]["kids"][0]["text"], "x | y")
+
     # ------------------------------------------------------------------ the escaping boundary
 
     def test_markup_in_a_transcript_stays_text(self):
@@ -234,6 +278,16 @@ class WebRendererTests(unittest.TestCase):
         rows = self.diff("-one\n...\n+two")
         self.assertEqual(rows[1]["cls"], "diff-line gap")
         self.assertEqual(rows[1]["text"], "⋯")
+
+    def test_a_multi_file_diff_header_renders_as_a_file_band_without_gutter_mark(self):
+        rows = self.diff("=== relay/a.py\n-old\n+new\n=== web/b.js\n+added")
+        self.assertEqual([r["cls"] for r in rows], [
+            "diff-line file", "diff-line del", "diff-line add", "diff-line file", "diff-line add",
+        ])
+        self.assertEqual(rows[0]["text"], "relay/a.py")
+        self.assertEqual(rows[0]["mark"], "")
+        self.assertEqual(rows[3]["text"], "web/b.js")
+        self.assertEqual(rows[3]["mark"], "")
 
     # ------------------------------------------------------------------ turns
 
@@ -774,6 +828,43 @@ class WebHistoryPanelTests(unittest.TestCase):
             self.assertEqual(queued.count(), 0)
             self.assertEqual(page.locator("#historyTurns .msg.user").count(), 2)
             self.assertIn("next step", page.locator("#historyTurns .msg.user").last.inner_text())
+
+            page.fill("#termInput", "third step")
+            page.locator("#termSendBtn").click()
+            handoff = page.evaluate("""() => {
+              const req = sent.findLast(m => m.type === 'agent_prompt');
+              handleMessage({type: 'command_result', command: 'agent_prompt',
+                             request_id: req.request_id, ok: true, delivery: 'written'});
+              const beforeKey = pendingQueuedTurns.has(replyTarget.key);
+              const beforeUuid = pendingQueuedTurns.get(replyTarget.key)?.[0]?.uuid;
+              const pendingUuid = 'pending-' + req.request_id;
+              const hReq = sent.findLast(m => m.type === 'get_history');
+              const msgs = [
+                {uuid: 'u1', role: 'user', text: 'continue', ts: '2026-12-01T00:00:00Z'},
+                {uuid: 'a1', role: 'assistant', text: 'still working', ts: '2026-12-01T00:00:01Z'},
+                {uuid: 'u2', role: 'user', text: 'next step', ts: '2026-12-01T00:00:10Z'},
+                {uuid: pendingUuid, role: 'user', text: 'third step', queued: true, dismissible: true},
+              ];
+              handleMessage({type: 'history', pane_id: 'w1:p1', request_id: hReq.request_id,
+                             revision: 'r4', total: 4, messages: msgs});
+              const afterKey = pendingQueuedTurns.has(replyTarget.key);
+              const queuedNode = document.querySelector('#historyTurns .msg.user.queued');
+              loadHistory(null, true);
+              const hReq2 = sent.findLast(m => m.type === 'get_history');
+              handleMessage({type: 'history', pane_id: 'w1:p1', request_id: hReq2.request_id,
+                             revision: 'r4', total: 4, messages: msgs});
+              return {
+                beforeKey,
+                matchedUuid: beforeUuid === pendingUuid,
+                afterKey,
+                queuedCount: document.querySelectorAll('#historyTurns .msg.user.queued').length,
+                nodeKept: queuedNode === document.querySelector('#historyTurns .msg.user.queued'),
+              };
+            }""")
+            self.assertEqual(handoff, {
+                "beforeKey": True, "matchedUuid": True, "afterKey": False,
+                "queuedCount": 1, "nodeKept": True,
+            })
         finally:
             page.close()
 
@@ -815,6 +906,448 @@ class WebHistoryPanelTests(unittest.TestCase):
         tool.locator("summary").click()
         self.assertTrue(tool.locator(".tool-output").is_visible())
         self.assertIn("full traceback line 3", tool.locator(".tool-output").inner_text())
+
+    def test_blocked_approval_prompt_is_visible_in_chat_and_hidden_in_terminal(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              ws = {readyState: 1, send: () => {}};
+              agents = [{
+                pane_id: 'w1:p1', project: 'api', agent: 'claude', status: 'blocked',
+                has_session: true, prompt_id: 'pr-1',
+                prompt: 'Allow bash command: rm -rf ./tmp-cache ?',
+                options: ['Yes', 'No'],
+              }];
+              openTerminal('w1:p1');
+              clearInterval(refreshInterval);
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', total: 1,
+                messages: [{uuid: 'u1', role: 'user', text: 'clean cache'}],
+              });
+            }""")
+            prompt_el = page.locator("#quickActions .qa-prompt")
+            self.assertTrue(page.locator("#termHistory").is_visible())
+            self.assertTrue(prompt_el.is_visible())
+            self.assertEqual(prompt_el.inner_text(), "Allow bash command: rm -rf ./tmp-cache ?")
+            # Chat panel sits above the quick-actions dock so the prompt is never covered.
+            hist_box = page.locator("#termHistory").bounding_box()
+            qa_box = page.locator("#quickActions").bounding_box()
+            self.assertLessEqual(hist_box["y"] + hist_box["height"], qa_box["y"] + 1)
+            # Switching to Terminal hides the duplicate prompt while keeping the buttons.
+            page.locator("#terminalModeBtn").click()
+            self.assertFalse(prompt_el.is_visible())
+            self.assertTrue(page.locator("#quickActions button").first.is_visible())
+            # Clearing blocked status removes the dock.
+            page.evaluate("() => handleMessage({type: 'agents', panes: [], agents: [{...agents[0], status: 'working'}]})")
+            self.assertEqual(page.locator("#quickActions .qa-prompt").count(), 0)
+        finally:
+            page.close()
+
+    def test_working_indicator_shows_live_title_stop_sends_escape_and_chat_cmd_opens_palette(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              relayConnection = 'connected';
+              agents = [{
+                pane_id: 'w1:p1', project: 'api', agent: 'claude', status: 'working',
+                title: 'Running unit tests', has_session: true,
+              }];
+              openTerminal('w1:p1');
+              clearInterval(refreshInterval);
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: sent[0].request_id,
+                total: 1, messages: [{uuid: 'u1', role: 'user', text: 'run tests'}],
+              });
+            }""")
+            self.assertTrue(page.locator("#historyWorking").is_visible())
+            self.assertEqual(page.locator("#historyWorkingLabel").inner_text(), "Working · Running unit tests")
+            # Live pane.title update refreshes the label while remaining visible.
+            page.evaluate("""() => handleMessage({
+              type: 'agents', panes: [], agents: [{...agents[0], title: 'Formatting diff'}],
+            })""")
+            self.assertEqual(page.locator("#historyWorkingLabel").inner_text(), "Working · Formatting diff")
+            page.locator("#historyStopBtn").click()
+            self.assertEqual(page.evaluate("sent.at(-1)"), {
+                "type": "send_keys", "pane_id": "w1:p1", "keys": ["Escape"],
+            })
+            # Chat `/` button is visible in Chat, keeps .term-input short, opens palette, and hides in Terminal.
+            cmd_btn = page.locator("#chatCmdBtn")
+            self.assertTrue(cmd_btn.is_visible())
+            input_h = page.evaluate("() => document.querySelector('.term-input').getBoundingClientRect().height")
+            self.assertLess(input_h, 47)
+            cmd_btn.click()
+            self.assertTrue(page.locator("#cmdPalette").is_visible())
+            page.evaluate("closePalette()")
+            page.locator("#terminalModeBtn").click()
+            self.assertFalse(cmd_btn.is_visible())
+        finally:
+            page.close()
+
+    def test_keyed_reconciliation_preserves_dom_identity_and_defers_updates_during_selection(self):
+        self.open_panel([
+            {"uuid": "u1", "role": "user", "text": "first prompt"},
+            {"uuid": "a1", "role": "assistant", "text": "first reply"},
+            {"uuid": "t1", "role": "tool", "tool": "Read", "text": "a.py"},
+            {"uuid": "t2", "role": "tool", "tool": "Read", "text": "b.py"},
+        ])
+        self.page.evaluate("""() => {
+          const msgs = document.querySelectorAll('#historyTurns .msg');
+          window.__u1Node = msgs[0];
+          window.__a1Node = msgs[1];
+          window.__groupNode = document.querySelector('#historyTurns .history-tool-group');
+          window.__groupNode.open = true;
+        }""")
+        # Appending a new routine tool and a new assistant turn keeps earlier nodes and the open group intact.
+        self.page.evaluate("""() => {
+          loadHistory(null, true);
+          receiveHistory({
+            total: 6,
+            messages: [
+              {uuid: 'u1', role: 'user', text: 'first prompt'},
+              {uuid: 'a1', role: 'assistant', text: 'first reply'},
+              {uuid: 't1', role: 'tool', tool: 'Read', text: 'a.py'},
+              {uuid: 't2', role: 'tool', tool: 'Read', text: 'b.py'},
+              {uuid: 't3', role: 'tool', tool: 'Bash', text: 'pytest'},
+              {uuid: 'a2', role: 'assistant', text: 'second reply'},
+            ],
+          });
+        }""")
+        same = self.page.evaluate("""() => {
+          const turns = [...document.querySelectorAll('#historyTurns > .msg')];
+          const group = document.querySelector('#historyTurns .history-tool-group');
+          return {
+            u1Kept: turns[0] === window.__u1Node,
+            a1Kept: turns[1] === window.__a1Node,
+            groupKept: group === window.__groupNode,
+            groupOpen: group.open,
+            groupTools: group.querySelectorAll('.msg.tool').length,
+            tailText: turns[2]?.querySelector('.msg-text')?.textContent || '',
+          };
+        }""")
+        self.assertEqual(same, {
+            "u1Kept": True, "a1Kept": True, "groupKept": True,
+            "groupOpen": True, "groupTools": 3, "tailText": "second reply",
+        })
+
+        # Active selection inside #historyContent defers silent DOM mutation until selection clears.
+        selected = self.page.evaluate("""() => {
+          const walker = document.createTreeWalker(window.__a1Node, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode()) && !node.data.includes('first reply')) {}
+          const range = document.createRange();
+          range.setStart(node, 0);
+          range.setEnd(node, 11);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          loadHistory(null, true);
+          receiveHistory({
+            total: 7,
+            messages: [
+              {uuid: 'u1', role: 'user', text: 'first prompt'},
+              {uuid: 'a1', role: 'assistant', text: 'first reply'},
+              {uuid: 't1', role: 'tool', tool: 'Read', text: 'a.py'},
+              {uuid: 't2', role: 'tool', tool: 'Read', text: 'b.py'},
+              {uuid: 't3', role: 'tool', tool: 'Bash', text: 'pytest'},
+              {uuid: 'a2', role: 'assistant', text: 'second reply'},
+              {uuid: 'a3', role: 'assistant', text: 'deferred reply'},
+            ],
+          });
+          return {
+            selectionText: sel.toString(),
+            pending: history_.pendingRender,
+            hasDeferredNow: document.getElementById('historyTurns').textContent.includes('deferred reply'),
+          };
+        }""")
+        self.assertEqual(selected, {
+            "selectionText": "first reply", "pending": True, "hasDeferredNow": False,
+        })
+        self.page.evaluate("window.getSelection().removeAllRanges()")
+        self.page.wait_for_function(
+            "() => document.getElementById('historyTurns').textContent.includes('deferred reply')")
+        self.assertFalse(self.page.evaluate("history_.pendingRender"))
+
+    def test_delta_history_sync_upserts_in_place_and_refetches_on_missing_uuid(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              agents = [{pane_id: 'w1:p1', project: 'api', agent: 'claude', status: 'working', has_session: true}];
+              openTerminal('w1:p1');
+              clearInterval(refreshInterval);
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: sent[0].request_id, revision: 'rev-1',
+                total: 2, messages: [
+                  {uuid: 'u1', role: 'user', text: 'check build'},
+                  {uuid: 't1', role: 'tool', tool: 'Bash', target: 'make', text: 'Bash(make)'},
+                ],
+              });
+              window.__u1Node = document.querySelector('#historyTurns .msg.user');
+              mirrorTick();
+            }""")
+            req = page.evaluate("sent.at(-1)")
+            self.assertEqual(req["type"], "get_history")
+            self.assertEqual(req["if_revision"], "rev-1")
+            self.assertTrue(req["delta"])
+
+            # Delta updates earlier tool turn in place and appends new assistant turn without recreating u1.
+            page.evaluate("""() => {
+              const req = sent.at(-1);
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: req.request_id,
+                revision: 'rev-2', delta: true, total: 3,
+                order: ['u1', 't1', 'a1'],
+                upserts: [
+                  {uuid: 't1', role: 'tool', tool: 'Bash', target: 'make', text: 'Bash(make) ! fail',
+                   error: true, result: 'exit 2'},
+                  {uuid: 'a1', role: 'assistant', text: 'Build failed'},
+                ],
+              });
+            }""")
+            state = page.evaluate("""() => ({
+              u1Kept: document.querySelector('#historyTurns .msg.user') === window.__u1Node,
+              text: document.getElementById('historyTurns').textContent,
+              rev: history_.revision,
+            })""")
+            self.assertTrue(state["u1Kept"])
+            self.assertEqual(state["rev"], "rev-2")
+            self.assertIn("exit 2", state["text"])
+            self.assertIn("Build failed", state["text"])
+
+            # Missing UUID in `order` drops revision and triggers an immediate full non-delta refetch.
+            page.evaluate("""() => {
+              mirrorTick();
+              const req = sent.at(-1);
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: req.request_id,
+                revision: 'rev-3', delta: true, total: 2,
+                order: ['unknown-uuid', 'a1'],
+                upserts: [{uuid: 'a1', role: 'assistant', text: 'Build failed'}],
+              });
+            }""")
+            fallback = page.evaluate("sent.at(-1)")
+            self.assertEqual(fallback["type"], "get_history")
+            self.assertNotIn("if_revision", fallback)
+            self.assertNotIn("delta", fallback)
+        finally:
+            page.close()
+
+    def test_adaptive_polling_throttles_scheduled_ticks_but_never_direct_calls(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            result = page.evaluate("""() => {
+              const sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              agents = [{pane_id: 'w1:p1', agent: 'claude', status: 'idle', has_session: true}];
+              openTerminal('w1:p1');
+              clearInterval(refreshInterval);
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: sent[0].request_id,
+                revision: 'r1', total: 1, messages: [{uuid: 'u1', role: 'user', text: 'hi'}],
+              });
+              sent.length = 0;
+              const idleInterval = mirrorTickIntervalMs();
+              // Scheduled tick right after open is throttled.
+              mirrorTick(true);
+              const afterThrottled = sent.length;
+              // Direct tick always executes immediately.
+              mirrorTick();
+              const afterDirect = sent.length;
+              handleMessage({type: 'history', pane_id: 'w1:p1', request_id: sent.at(-1).request_id, not_modified: true});
+              // Working Chat switches to 1000ms cadence; Terminal uses 3000ms cadence.
+              agents[0].status = 'working';
+              const workingInterval = mirrorTickIntervalMs();
+              lastMirrorTickAt = Date.now() - 1050;
+              mirrorTick(true);
+              const afterWorkingElapsed = sent.length;
+              showTerminalMode(true);
+              const termInterval = mirrorTickIntervalMs();
+              return {idleInterval, workingInterval, termInterval,
+                      afterThrottled, afterDirect, afterWorkingElapsed};
+            }""")
+            self.assertEqual(result, {
+                "idleInterval": 5000, "workingInterval": 1000, "termInterval": 3000,
+                "afterThrottled": 0, "afterDirect": 1, "afterWorkingElapsed": 2,
+            })
+        finally:
+            page.close()
+
+    def test_tool_group_summary_assistant_copy_and_expanded_history_find(self):
+        self.open_panel([
+            {"uuid": "t1", "role": "tool", "tool": "Read", "target": "/repo/a.py", "text": "Read(a.py)"},
+            {"uuid": "t2", "role": "tool", "tool": "Read", "target": "/repo/b.py", "text": "Read(b.py)"},
+            {"uuid": "t3", "role": "tool", "tool": "Bash", "target": "pytest", "text": "Bash(pytest)"},
+            {"uuid": "e1", "role": "tool", "tool": "Edit", "target": "/repo/x.py",
+             "text": "Edit(x.py)", "diff": "-old_unique_symbol\n+new_unique_symbol", "added": 1, "removed": 1},
+            {"uuid": "o1", "role": "tool", "tool": "Bash", "target": "run", "text": "Bash(run)",
+             "error": True, "result": "exit 1", "output": "AssertionError: OUTPUT_MATCH_TOKEN"},
+            {"uuid": "a1", "role": "assistant", "text": "Final **markdown** reply"},
+            {"uuid": "u1", "role": "user", "text": "thanks"},
+        ])
+        group = self.page.locator(".history-tool-group")
+        summary_text = group.locator("summary").inner_text()
+        self.assertIn("3 tool actions", summary_text)
+        self.assertIn("Read ×2, Bash", summary_text)
+        # Clicking `"3 tool actions"` still opens the group.
+        group.get_by_text("3 tool actions").click()
+        self.assertTrue(group.evaluate("el => el.open"))
+
+        # Assistant bubble has a Copy button that copies raw markdown; user bubble does not.
+        self.assertEqual(self.page.locator("#historyTurns .msg.user .msg-copy").count(), 0)
+        copied = self.page.evaluate("""async () => {
+          let captured = null;
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {writeText: text => { captured = text; return Promise.resolve(); }},
+          });
+          const btn = document.querySelector('#historyTurns .msg.assistant .msg-copy');
+          btn.click();
+          await Promise.resolve();
+          return {captured, label: btn.textContent};
+        }""")
+        self.assertEqual(copied["captured"], "Final **markdown** reply")
+        self.assertIn("Copied", copied["label"])
+
+        # Expanded historyFind matches synchronously across diff and output fields too.
+        self.page.locator("#historyFindBtn").click()
+        self.page.fill("#historyFind", "new_unique_symbol")
+        self.assertEqual(self.page.locator("#historyTurns .msg").count(), 1)
+        self.page.fill("#historyFind", "OUTPUT_MATCH_TOKEN")
+        self.assertEqual(self.page.locator("#historyTurns .msg").count(), 1)
+        self.page.locator("#historyFindBtn").click()
+
+    def test_multi_pane_ambiguous_notice_localizes_and_auto_upgrades_when_bound(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            # Core pane flipping from multi-pane-ambiguous to bound (with chat_target).
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              const pane = {
+                pane_id: 'hc:t7', source: 'herdr-core', agent: 'codex', status: 'idle',
+                has_session: false, chat_unavailable: 'multi-pane-ambiguous',
+              };
+              agents = [pane];
+              openTerminal(pane.pane_id);
+              clearInterval(refreshInterval);
+            }""")
+            chat = page.locator("#termHistory")
+            notice = page.locator("#termHistory .hist-unsupported")
+            self.assertFalse(chat.is_visible())
+            page.locator("#historyBtn").click()
+            self.assertTrue(chat.is_visible())
+            self.assertTrue(notice.is_visible())
+            self.assertIn(
+                "Multiple panes for this agent share the same folder. Name the session or open it in Herdr TUI to bind chat bubbles safely.",
+                notice.inner_text(),
+            )
+            self.assertTrue(notice.get_by_role("button", name="Switch to Terminal").is_visible())
+            self.assertEqual(notice.get_by_role("button", name="Retry").count(), 0)
+
+            page.evaluate("setAppLanguage('zh-CN')")
+            self.assertIn(
+                "同目录有多个同类会话，无法安全区分；给会话命名或在 Herdr TUI 中打开后即可启用气泡。",
+                notice.inner_text(),
+            )
+            self.assertTrue(notice.get_by_role("button", name="切换到终端").is_visible())
+
+            page.evaluate("""() => {
+              setAppLanguage('en');
+              handleMessage({type: 'agents', panes: [], agents: [
+                {...agents[0], has_session: true, chat_unavailable: null, chat_target: 'codex:named-1'},
+              ]});
+            }""")
+            self.assertEqual(page.evaluate("sent.at(-1).type"), "get_history")
+            page.evaluate("""() => {
+              const req = sent.findLast(m => m.type === 'get_history');
+              handleMessage({
+                type: 'history', pane_id: 'hc:t7', request_id: req.request_id, total: 1,
+                messages: [{uuid: 'a1', role: 'assistant', text: 'Bound bubbles active'}],
+              });
+            }""")
+            self.assertTrue(chat.is_visible())
+            self.assertEqual(notice.count(), 0)
+            self.assertIn("Bound bubbles active", page.locator("#historyTurns").inner_text())
+
+            # Generic pane without chat_target also auto-upgrades when has_session flips true.
+            page.evaluate("""() => {
+              window.sent = [];
+              const pane = {
+                pane_id: 'w2:p4', agent: 'codex', status: 'idle',
+                has_session: false, chat_unavailable: 'multi-pane-ambiguous',
+              };
+              agents = [pane];
+              openTerminal(pane.pane_id);
+              clearInterval(refreshInterval);
+            }""")
+            page.locator("#historyBtn").click()
+            self.assertTrue(notice.is_visible())
+            page.evaluate("""() => {
+              handleMessage({type: 'agents', panes: [], agents: [
+                {...agents[0], has_session: true, chat_unavailable: null},
+              ]});
+              const req = sent.findLast(m => m.type === 'get_history');
+              handleMessage({
+                type: 'history', pane_id: 'w2:p4', request_id: req.request_id, total: 1,
+                messages: [{uuid: 'a2', role: 'assistant', text: 'Upgraded without chat_target'}],
+              });
+            }""")
+            self.assertEqual(notice.count(), 0)
+            self.assertIn("Upgraded without chat_target", page.locator("#historyTurns").inner_text())
+        finally:
+            page.close()
+
+    def test_opencode_cursor_and_gemini_chat_command_palette_presets(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            cases = [
+                ("w1:op1", "opencode", ["/new", "/sessions", "/models", "/compact", "/undo", "/redo", "/share"], ["/help"]),
+                ("w1:cu1", "cursor", ["/new", "/compress", "/model", "/mode", "/clear"], []),
+                ("w1:cu2", "cursor-agent", ["/new", "/compress", "/model", "/mode", "/clear"], []),
+                ("w1:ge1", "gemini", ["/clear", "/compress", "/chat", "/model", "/stats", "/help"], []),
+            ]
+            for pane_id, agent_name, common_cmds, searchable_cmds in cases:
+                with self.subTest(agent=agent_name):
+                    page.evaluate("""([paneId, agentName]) => {
+                      window.sent = [];
+                      ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+                      agents = [{pane_id: paneId, project: 'app', agent: agentName, status: 'idle', has_session: true}];
+                      openTerminal(paneId);
+                      clearInterval(refreshInterval);
+                      const req = sent.findLast(m => m.type === 'get_history');
+                      handleMessage({
+                        type: 'history', pane_id: paneId, request_id: req.request_id, total: 1,
+                        messages: [{uuid: 'u1', role: 'user', text: 'hello'}],
+                      });
+                    }""", [pane_id, agent_name])
+                    self.assertTrue(page.locator("#termHistory").is_visible())
+                    page.locator("#chatCmdBtn").click()
+                    palette = page.locator("#cmdPalette")
+                    self.assertTrue(palette.is_visible())
+                    shown = page.locator("#cmdList").inner_text()
+                    for cmd in common_cmds:
+                        self.assertIn(cmd, shown)
+                    for cmd in searchable_cmds:
+                        page.fill("#cmdSearch", cmd.lstrip("/"))
+                        self.assertIn(cmd, page.locator("#cmdList").inner_text())
+                    if agent_name == "cursor":
+                        page.fill("#cmdSearch", "")
+                        page.locator("#cmdList [role='button']", has_text="/compress").click()
+                        self.assertFalse(palette.is_visible())
+                        self.assertEqual(
+                            page.evaluate("sent.slice(-2)"),
+                            [
+                                {"type": "send_text", "pane_id": pane_id, "text": "/compress"},
+                                {"type": "send_keys", "pane_id": pane_id, "keys": ["Enter"]},
+                            ],
+                        )
+                    else:
+                        page.evaluate("closePalette()")
+        finally:
+            page.close()
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -457,6 +457,7 @@ function submitQuestion(promptId) {
   ws.send(JSON.stringify({type:'question_submit', pane_id:activePane, prompt_id:promptId||''}));
   document.getElementById('quickActions').replaceChildren();
   document.getElementById('actionKeys').replaceChildren();
+  if (typeof positionHistoryPanel === 'function') positionHistoryPanel();
   setTimeout(refreshPane, 500);
 }
 
@@ -486,8 +487,10 @@ function clearDockIfAnswered() {
   if (a && a.status === 'blocked') return;
   const qa = document.getElementById('quickActions');
   const ak = document.getElementById('actionKeys');
-  if (qa && qa.firstChild) qa.replaceChildren();
-  if (ak && ak.firstChild) ak.replaceChildren();
+  let cleared = false;
+  if (qa && qa.firstChild) { qa.replaceChildren(); cleared = true; }
+  if (ak && ak.firstChild) { ak.replaceChildren(); cleared = true; }
+  if (cleared && typeof positionHistoryPanel === 'function') positionHistoryPanel();
   // Re-arm the one-shot keyboard focus, so the next question on this pane gets it again.
   if (textFieldFocusedFor === activePane) textFieldFocusedFor = null;
 }
@@ -503,6 +506,7 @@ function renderSessionModes(pane) {
       showTerminalMode();
     }
   }
+  if (typeof renderChatActivity === 'function') renderChatActivity();
 }
 
 function renderTerminalTitle(pane, paneId) {
@@ -566,6 +570,16 @@ function openTerminal(paneId) {
   const ak = document.getElementById('actionKeys');
   qa.replaceChildren();
   ak.replaceChildren();
+  if (a && a.status === 'blocked') {
+    const promptText = (a.prompt || '').trim();
+    if (promptText) {
+      const promptEl = document.createElement('div');
+      promptEl.className = 'qa-prompt';
+      promptEl.setAttribute('aria-label', tr('Approval required'));
+      promptEl.textContent = promptText;
+      qa.appendChild(promptEl);
+    }
+  }
   if (a&&a.status==='blocked'&&a.text_field) {
     // A text field on the pane has focus, which the relay reports because nothing else in the
     // message says so: Claude's "Type something." turns one of the menu's own rows into an input
@@ -700,7 +714,9 @@ function openTerminal(paneId) {
   } else if (document.getElementById('termHistory').style.display === 'none') {
     refreshPane();
   }
-  refreshInterval = setInterval(mirrorTick, 3000);
+  if (typeof positionHistoryPanel === 'function') positionHistoryPanel();
+  lastMirrorTickAt = Date.now();
+  refreshInterval = setInterval(() => mirrorTick(true), 1000);
   updateScrollFab();
 }
 

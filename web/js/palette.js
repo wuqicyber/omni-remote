@@ -1,4 +1,3 @@
-// --- Command Palette ---
 const COMMANDS = {
   claude: [
     {cmd: '/compact', desc: 'Summarize context to free tokens', common: true},
@@ -36,13 +35,31 @@ const COMMANDS = {
     {cmd: '/reload', desc: 'Reload extensions and skills', common: false},
   ],
   opencode: [
-    {cmd: '/compact', desc: 'Compact current session', common: true},
     {cmd: '/new', desc: 'Start new session', common: true, danger: true},
+    {cmd: '/sessions', desc: 'List and switch sessions', common: true},
     {cmd: '/models', desc: 'List and switch models', common: true},
+    {cmd: '/compact', desc: 'Compact current session', common: true},
     {cmd: '/undo', desc: 'Undo last turn and revert', common: true, danger: true},
+    {cmd: '/redo', desc: 'Redo last undone turn', common: true},
     {cmd: '/share', desc: 'Share session', common: true},
     {cmd: '/diff', desc: 'Show working changes', common: false},
     {cmd: '/export', desc: 'Export to Markdown', common: false},
+    {cmd: '/help', desc: 'Show all commands', common: false},
+  ],
+  cursor: [
+    {cmd: '/new', desc: 'Start a fresh conversation', common: true, danger: true},
+    {cmd: '/compress', desc: 'Compress context to free tokens', common: true},
+    {cmd: '/model', desc: 'Switch model', common: true},
+    {cmd: '/mode', desc: 'Switch agent mode', common: true},
+    {cmd: '/clear', desc: 'Clear current conversation', common: true, danger: true},
+  ],
+  gemini: [
+    {cmd: '/clear', desc: 'Clear conversation and start fresh', common: true, danger: true},
+    {cmd: '/compress', desc: 'Compress chat history to save context', common: true},
+    {cmd: '/chat', desc: 'Save or resume a chat checkpoint', common: true},
+    {cmd: '/model', desc: 'Switch model', common: true},
+    {cmd: '/stats', desc: 'Show session token and usage stats', common: true},
+    {cmd: '/help', desc: 'Show all commands', common: true},
   ],
 };
 
@@ -55,7 +72,9 @@ function getAgentCommands() {
   if (key.startsWith('codex')) return COMMANDS.codex;
   if (key.startsWith('pi') || key === 'kiro') return COMMANDS.pi;
   if (key.startsWith('opencode')) return COMMANDS.opencode;
-  return COMMANDS.claude; // fallback
+  if (key.startsWith('cursor')) return COMMANDS.cursor;
+  if (key.startsWith('gemini')) return COMMANDS.gemini;
+  return COMMANDS.claude;
 }
 
 function openCommandPalette() {
@@ -74,11 +93,31 @@ function filterCommands() {
   const cmds = getAgentCommands();
   const filtered = q ? cmds.filter(c => c.cmd.includes(q) || c.desc.toLowerCase().includes(q)) : cmds.filter(c => c.common);
   const el = document.getElementById('cmdList');
-  if (!filtered.length) { el.innerHTML = '<div style="padding:20px;text-align:center;color:var(--muted);font-size:0.8rem">No commands match</div>'; return; }
-  el.innerHTML = filtered.map(c => `<div role="button" tabindex="0" onclick="runCommand('${c.cmd}')" onkeydown="if(event.key==='Enter')runCommand('${c.cmd}')" style="padding:10px 12px;border-radius:8px;cursor:pointer;display:flex;align-items:center;gap:8px;margin-bottom:2px;transition:background 0.15s" onmouseover="this.style.background='var(--border)'" onmouseout="this.style.background=''">
-    <span style="font-family:monospace;font-weight:600;font-size:0.85rem;${c.danger?'color:var(--red)':'color:var(--blue)'}">${c.cmd}</span>
-    <span style="flex:1;font-size:0.75rem;color:var(--muted)">${c.desc}</span>
-  </div>`).join('');
+  if (!filtered.length) {
+    const empty = document.createElement('div');
+    empty.style.cssText = 'padding:20px;text-align:center;color:var(--muted);font-size:0.8rem';
+    empty.textContent = 'No commands match';
+    el.replaceChildren(empty);
+    return;
+  }
+  el.replaceChildren(...filtered.map(c => {
+    const row = document.createElement('div');
+    row.setAttribute('role', 'button');
+    row.tabIndex = 0;
+    row.style.cssText = 'padding:10px 12px;border-radius:8px;cursor:pointer;display:flex;align-items:center;gap:8px;margin-bottom:2px;transition:background 0.15s';
+    row.addEventListener('click', () => runCommand(c.cmd));
+    row.addEventListener('keydown', e => { if (e.key === 'Enter') runCommand(c.cmd); });
+    row.addEventListener('mouseover', () => { row.style.background = 'var(--border)'; });
+    row.addEventListener('mouseout', () => { row.style.background = ''; });
+    const name = document.createElement('span');
+    name.style.cssText = `font-family:monospace;font-weight:600;font-size:0.85rem;${c.danger ? 'color:var(--red)' : 'color:var(--blue)'}`;
+    name.textContent = c.cmd;
+    const desc = document.createElement('span');
+    desc.style.cssText = 'flex:1;font-size:0.75rem;color:var(--muted)';
+    desc.textContent = c.desc;
+    row.append(name, desc);
+    return row;
+  }));
 }
 
 function runCommand(cmd) {

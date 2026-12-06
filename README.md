@@ -46,14 +46,17 @@ Omni turns terminal coding agents into a mobile-native chat interface without re
 
 | Agent CLI | Herdr TUI (`TUI`) | Herdr.app / Core (`CORE`) | Rex (`REX`) | How local sessions bind |
 |---|:---:|:---:|:---:|---|
-| **Antigravity CLI (`agy`)** | ✅ | ✅ | ✅ | Herdr TUI integration ID; local Core/Rex bind via live `presence/<uuid>.lock` / conversation handles. Walks subagent `sender=` chains back to the parent conversation. |
-| **Oh My Pi (`omp`)** | ✅ | ✅ | ✅ | Herdr TUI session path; local Core/Rex bind directly from open `.jsonl` / `session-owners` lock (also honors bundled `omp_core_chat.mjs` bridge and trusted Rex resume rules). |
-| **Pi (`pi`)** | ✅ | ✅ | ✅ | Herdr TUI session path; local Core/Rex bind from open `~/.pi/agent/sessions/*.jsonl` handles or trusted Rex resume records. |
+| **Antigravity CLI (`agy`)** | ✅ | ✅ | ✅ | Herdr TUI integration ID; local Core/Rex bind immediately before the first turn via `presence/<uuid>.lock` / conversation handles (walking subagent `sender=` chains back to the parent conversation). SSH remote transcripts supported in Herdr TUI. |
+| **Oh My Pi (`omp`)** | ✅ | ✅ | ✅ | Herdr TUI session path; local Core/Rex bind directly from open `.jsonl` / `session-owners` lock (also honors bundled `omp_core_chat.mjs` bridge and trusted Rex resume rules). SSH remote transcripts supported in Herdr TUI. |
+| **Pi (`pi`)** | ✅ | ✅ | ✅ | Herdr TUI session path; local Core/Rex bind from open `~/.pi/agent/sessions/*.jsonl` handles or trusted Rex resume records. SSH remote transcripts supported in Herdr TUI. |
 | **Claude Code (`claude`)** | ✅ | ✅ | ✅ | Herdr TUI session ID; local Core/Rex bind automatically via `~/.claude/sessions/<pid>.json` (optional Omni hook also supported). SSH remote transcripts supported in Herdr TUI. |
-| **Codex (`codex`)** | ✅ | ✅\* | ✅\* | Herdr TUI session ID (works with or without daemon); local Core/Rex bind from open `rollout-*.jsonl` handles when running without the shared background daemon (`codex --disable daemon_auto_start`), or via optional hook / trusted Rex resume rules. SSH remote transcripts supported in Herdr TUI. |
-| **Kimi Code (`kimi`)** | ✅ | ✅ | ✅ | Herdr TUI `session_<uuid>` ID; local Core/Rex bind from open `~/.kimi-code/sessions` handles. |
+| **Codex (`codex`)** | ✅ | ✅\* | ✅\* | Herdr TUI session ID (works with or without daemon); local Core/Rex bind from open `rollout-*.jsonl` handles, optional hooks, trusted Rex resume records, or idle managed-daemon `state_5.sqlite` title / process-lifetime fallback with multi-pane safety. SSH remote transcripts supported in Herdr TUI. |
+| **Kimi Code (`kimi`)** | ✅ | ✅ | ✅ | Herdr TUI `session_<uuid>` ID; local Core/Rex bind from open `~/.kimi-code/sessions` handles. SSH remote transcripts supported in Herdr TUI. |
+| **OpenCode (`opencode`)** | ✅ | ✅ | ✅ | Local read-only SQLite binding against `~/.local/share/opencode/opencode.db` by session ID or verified pane process/folder matching with multi-pane safety. |
+| **Cursor (`cursor` / `cursor-agent`)** | ✅ | ✅ | ✅ | Herdr TUI session ID; local Core/Rex bind against `~/.cursor/projects` transcripts with multi-pane safety. SSH remote transcripts supported in Herdr TUI. |
+| **Gemini CLI (`gemini`)** | ✅ | ✅ | ✅ | Herdr TUI session ID; local Core/Rex bind against `~/.gemini/tmp` session logs with multi-pane safety. SSH remote transcripts supported in Herdr TUI. |
 
-> **\*Note on Codex shared daemon:** newer Codex versions enable `daemon_auto_start` by default (`codex app-server --managed-daemon`), where one background process owns the rollout files for all terminals. Use **Herdr TUI** to get Codex bubbles alongside the daemon, or launch with `codex --disable daemon_auto_start` in Core/Rex for zero-hook per-pane binding.
+> **\*Note on Codex shared daemon & multi-pane safety:** newer Codex versions enable `daemon_auto_start` by default (`codex app-server --managed-daemon`), where one background process owns the rollout files for all terminals. In local Core/Rex, Omni binds idle managed-daemon panes safely via Codex's `state_5.sqlite` title / process-lifetime fallback when unambiguous; if multiple panes of the same agent share a folder and cannot be distinguished safely, Omni keeps them in Terminal until named or opened in **Herdr TUI** (or launched with `codex --disable daemon_auto_start` / the optional hook).
 
 ### Unified Multi-Runtime Inbox & Triage
 
@@ -82,9 +85,9 @@ never mistaken for a Herdr.app terminal.
 
 | Runtime | What the relay can see and do |
 |---|---|
-| **Herdr TUI (`TUI`)** | Local and configured SSH workspaces, tabs, panes, agent events, terminal access, supported transcripts (Claude Code, Codex, Pi, OMP, Kimi Code, and Antigravity CLI), and file uploads. [`herdr-push`](https://github.com/dcolinmorgan/herdr-push) is optional. |
-| **Herdr.app / herdr-core (`CORE`)** | Live `hc` terminals and agent state. With Herdr.app open, Omni can read its Spaces and tabs and create a terminal in a local Space without stealing desktop focus. Local agent screens use a read-only color snapshot when available. Structured Chat automatically follows local Claude Code, Codex, OMP, Pi, Kimi Code, and Antigravity CLI panes without requiring hooks. |
-| **Rex (`REX`)** | Sessions, tabs, terminal blocks and tiled pane maps. Structured Chat automatically binds local Claude Code, Codex, OMP, Pi, Kimi Code, and Antigravity CLI panes from live process state without requiring hooks, and also honors live hooks, trusted Rex resume records, or the bundled OMP bridge. Omni does not start Rex or change its restore settings. |
+| **Herdr TUI (`TUI`)** | Local and configured SSH workspaces, tabs, panes, agent events, terminal access, supported transcripts (Claude Code, Codex, Pi, OMP, Kimi Code, Antigravity CLI, OpenCode, Cursor, and Gemini CLI), and file uploads. [`herdr-push`](https://github.com/dcolinmorgan/herdr-push) is optional. |
+| **Herdr.app / herdr-core (`CORE`)** | Live `hc` terminals and agent state. With Herdr.app open, Omni can read its Spaces and tabs and create a terminal in a local Space without stealing desktop focus. Local agent screens use a read-only color snapshot when available. Structured Chat automatically follows local Claude Code, Codex, OMP, Pi, Kimi Code, Antigravity CLI, OpenCode, Cursor, and Gemini CLI panes without requiring hooks. |
+| **Rex (`REX`)** | Sessions, tabs, terminal blocks and tiled pane maps. Structured Chat automatically binds local Claude Code, Codex, OMP, Pi, Kimi Code, Antigravity CLI, OpenCode, Cursor, and Gemini CLI panes from live process state without requiring hooks, and also honors live hooks, trusted Rex resume records, or the bundled OMP bridge. Omni does not start Rex or change its restore settings. |
 
 The relay discovers `hc` and `rex` automatically. Use `OMNI_HC_BIN` or `OMNI_REX_BIN` to select a
 binary, or set `OMNI_ENABLE_HC=0` or `OMNI_ENABLE_REX=0` to disable an adapter.
@@ -102,9 +105,12 @@ when none is selected). It does not guess a directory or switch to a different h
 Use Terminal, live Chat, or structured Chat bubbles without installing any plugin or hook. For
 local macOS/Linux panes, Omni verifies the live foreground process and inspects only that exact
 process's active session index or open transcript/lock handles (Claude Code's
-`~/.claude/sessions/<pid>.json`, Antigravity CLI's presence lock/conversation handles, and open
-local session files for OMP, Pi, Codex, and Kimi Code). It never guesses a log from the working
-directory, and re-verifies the live process before reading or sending.
+`~/.claude/sessions/<pid>.json`, Antigravity CLI's immediate pre-first-turn `presence/<uuid>.lock`
+and conversation handles, open local session files for OMP, Pi, Codex, and Kimi Code, idle Codex
+managed-daemon `state_5.sqlite` title/process-lifetime fallback, and local session stores for
+OpenCode, Cursor, and Gemini CLI). When multiple panes of the same agent share a folder and cannot
+be separated safely, Omni refuses to guess and asks you to name the session or open it in Herdr TUI,
+and always re-verifies the live process before reading or sending.
 
 Optional explicit hooks and bridges remain supported and take precedence when present:
 
@@ -273,15 +279,18 @@ and remote commands without signup, a phone number or email.
 
 ## Conversation history
 
-The web app's **Chat** panel reads structured local transcripts from **Claude Code**, **Codex**, **Antigravity CLI (`agy`)**, **Oh My Pi (`omp`)**, **Pi**, and **Kimi Code**:
+The web app's **Chat** panel reads structured local transcripts from **Claude Code**, **Codex**, **Antigravity CLI (`agy`)**, **Oh My Pi (`omp`)**, **Pi**, **Kimi Code**, **OpenCode (`opencode`)**, **Cursor (`cursor` / `cursor-agent`)**, and **Gemini CLI (`gemini`)**:
 
 - **Claude Code:** `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`), override with `HERDR_CLAUDE_ROOTS` (or `HERDR_REMOTE_CLAUDE_ROOTS` over SSH).
-- **Codex:** `$CODEX_HOME/sessions` (default `~/.codex/sessions`), including dated `YYYY/MM/DD/rollout-*.jsonl` files; override with `HERDR_CODEX_ROOTS` (or `HERDR_REMOTE_CODEX_ROOTS` over SSH).
-- **Antigravity CLI (`agy`):** `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl` (fallback `transcript.jsonl`), override with `HERDR_AGY_ROOTS`.
+- **Codex:** `$CODEX_HOME/sessions` (default `~/.codex/sessions`), including dated `YYYY/MM/DD/rollout-*.jsonl` files and idle managed-daemon `state_5.sqlite` title / process-lifetime fallback with multi-pane safety; override with `HERDR_CODEX_ROOTS` (or `HERDR_REMOTE_CODEX_ROOTS` over SSH).
+- **Antigravity CLI (`agy`):** `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl` (fallback `transcript.jsonl`), with pre-first-turn immediate binding via `presence/<uuid>.lock`; override with `HERDR_AGY_ROOTS`.
 - **Oh My Pi (`omp`) & Pi (`pi`):** `~/.omp/agent/sessions` and `~/.pi/agent/sessions`, override with `HERDR_OMP_ROOTS` / `HERDR_PI_ROOTS`.
 - **Kimi Code (`kimi`):** `~/.kimi-code/sessions`, override with `HERDR_KIMI_ROOTS`.
+- **OpenCode (`opencode`):** `~/.local/share/opencode/opencode.db` (read-only SQLite).
+- **Cursor (`cursor` / `cursor-agent`):** `~/.cursor/projects`.
+- **Gemini CLI (`gemini`):** `~/.gemini/tmp`.
 
-Only Claude Code and Codex currently support SSH remote transcript reads (Herdr TUI). Set `HERDR_TRANSCRIPT=0` to disable transcript reading for every agent.
+SSH remote transcript reads (Herdr TUI) support `claude`, `codex`, `agy`, `cursor`, `kimi`, `gemini`, `omp`, and `pi`. Set `HERDR_TRANSCRIPT=0` to disable transcript reading for every agent.
 
 ## Architecture
 

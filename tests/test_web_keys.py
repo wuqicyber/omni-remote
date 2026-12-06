@@ -204,6 +204,17 @@ class WebKeyPadTests(unittest.TestCase):
         height = self.page.evaluate(
             "() => document.querySelector('.term-input').getBoundingClientRect().height")
         self.assertLess(height, 47, f"the input row is back up to {height}px")
+        self.assertFalse(self.page.locator("#chatCmdBtn").is_visible())
+        chat_height = self.page.evaluate("""() => {
+          const view = document.getElementById('terminalView');
+          view.classList.add('chat-view');
+          const h = document.querySelector('.term-input').getBoundingClientRect().height;
+          const visible = getComputedStyle(document.getElementById('chatCmdBtn')).display !== 'none';
+          view.classList.remove('chat-view');
+          return {h, visible};
+        }""")
+        self.assertTrue(chat_height["visible"])
+        self.assertLess(chat_height["h"], 47, f"chat input row grew to {chat_height['h']}px")
 
     def test_no_button_in_the_input_row_sets_its_own_padding(self):
         """The trap above, closed: an inline padding outranks every stylesheet rule, so shrinking
