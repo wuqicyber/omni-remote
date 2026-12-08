@@ -256,6 +256,24 @@ class WebUndeliveredTextTests(unittest.TestCase):
         self.page.mouse.up()
         self.assertEqual([m["text"] for m in self.sent() if m["type"] == "agent_prompt"], ["test prompt"])
 
+    def test_terminal_enter_and_sending_a_web_draft_are_separate_actions(self):
+        self.open_pane("idle")
+        send = self.page.locator("#termSendBtn")
+        enter = self.page.locator("#quickKeyStrip").get_by_role("button", name="Terminal Enter")
+        self.assertTrue(send.is_disabled())
+        self.assertEqual(send.inner_text(), "Send")
+        enter.click()
+        self.assertEqual([m["keys"] for m in self.sent() if m["type"] == "send_keys"], [["Enter"]])
+
+        self.page.fill("#termInput", "  ")
+        self.assertTrue(send.is_disabled())
+        self.page.fill("#termInput", "web draft")
+        self.assertTrue(send.is_enabled())
+        send.click()
+        self.assertEqual([m["text"] for m in self.sent() if m["type"] == "agent_prompt"], ["web draft"])
+        self.receipt()
+        self.assertTrue(send.is_disabled())
+
     def test_rex_shell_becomes_an_agent_and_then_chat_without_reopening(self):
         pane = {"pane_id": "rex:block:one", "label": "Example", "host": "local", "source": "rex"}
         def snapshot(agents=(), shells=()):

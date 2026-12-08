@@ -68,6 +68,7 @@ const ZH_UI = Object.freeze({
   'Write a multi-line prompt or paste code…': '输入多行消息或粘贴代码…', 'Voice dictation': '语音输入', '🎤 Dictate': '🎤 听写', '⏹ Stop': '⏹ 停止',
   'Draft saved locally': '草稿保存在本机', 'Send Prompt': '发送消息', 'Quick terminal keys': '终端快捷键', 'Commands': '命令', 'Attach files': '添加附件',
   'Message': '消息', 'Type…': '输入…', 'Reply…': '回复…', 'Multi-line compose': '多行编辑', 'Quick actions': '快捷操作', 'Quick Actions': '快捷操作', 'Keys': '键盘', 'Send': '发送', 'Presets': '预设',
+  'Send text from this box': '发送此输入框里的文字', 'Terminal Enter': '终端回车',
   'Search commands…': '搜索命令…', 'Sending…': '发送中…', 'Written to terminal': '已写入终端', 'Not sent. Your draft is kept.': '未发送，草稿已保留。',
   'Delivery not confirmed. Check the terminal before resending.': '未确认送达，重发前请先检查终端。', 'The destination changed. Reopen the pane before sending.': '目标会话已变化，请重新打开后再发送。',
   'Not connected. Your text is still here.': '未连接，输入内容已保留。', 'Answer the current prompt first.': '请先处理当前问题。',

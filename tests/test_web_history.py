@@ -881,6 +881,31 @@ class WebHistoryPanelTests(unittest.TestCase):
         finally:
             page.close()
 
+    def test_rex_codex_terminal_receipt_does_not_create_a_queue_bubble(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              agents = [{pane_id: 'rex:block:1', source: 'rex', agent: 'codex', status: 'working',
+                         chat_target: 'current', has_session: true}];
+              openTerminal('rex:block:1');
+              clearInterval(refreshInterval);
+              openHistory();
+              handleMessage({type: 'history', pane_id: 'rex:block:1', total: 0, messages: []});
+            }""")
+            page.fill("#termInput", "follow up")
+            page.locator("#termSendBtn").click()
+            page.evaluate("""() => {
+              const req = sent.findLast(m => m.type === 'agent_prompt');
+              handleMessage({type: 'command_result', command: 'agent_prompt',
+                             request_id: req.request_id, ok: true, delivery: 'written'});
+            }""")
+            self.assertEqual(page.locator("#replyStatus").get_attribute("data-state"), "sent")
+            self.assertEqual(page.locator("#historyTurns .msg.user.queued").count(), 0)
+        finally:
+            page.close()
+
     def test_unsupported_chat_notice_and_queued_badge_localize_to_chinese(self):
         page = self._open("Asia/Shanghai")
         try:

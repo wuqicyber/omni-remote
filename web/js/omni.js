@@ -297,8 +297,8 @@ function updateTermSourceBadge(pane) {
 
 const TERM_SIZE_KEY = 'omni_term_size';
 const TERM_KEYS = [
-  ['Escape', 'Esc'], ['Tab', 'Tab'], ['ctrl+c', 'Ctrl+C'], ['Up', '↑', 'Up arrow'],
-  ['Down', '↓', 'Down arrow'], ['Enter', '⏎', 'Enter'], ['shift+Tab', '⇧Tab', 'Shift+Tab'],
+  ['Enter', '⏎', 'Terminal Enter'], ['Escape', 'Esc'], ['Tab', 'Tab'], ['ctrl+c', 'Ctrl+C'],
+  ['Up', '↑', 'Up arrow'], ['Down', '↓', 'Down arrow'], ['shift+Tab', '⇧Tab', 'Shift+Tab'],
   ['Left', '←', 'Left arrow'], ['Right', '→', 'Right arrow'], ['PageUp', 'PgUp'],
   ['PageDown', 'PgDn'], ['Home', 'Home'], ['End', 'End'],
 ];
@@ -315,7 +315,7 @@ function renderQuickKeys() {
     btn.type = 'button';
     btn.className = key === 'ctrl+c' ? 'qk-btn qk-danger' : 'qk-btn';
     btn.setAttribute('aria-label', tr(accessible));
-    btn.textContent = label;
+    btn.textContent = key === 'Enter' ? `${label} ${tr(accessible)}` : label;
     btn.addEventListener('click', () => sendKey(key));
     keys.push(btn);
   }

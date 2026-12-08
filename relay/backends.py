@@ -2352,7 +2352,15 @@ def send_text_result(pane_id: str, text: str, submit: bool = False, force: bool 
         ):
             return Delivery.UNAVAILABLE
         scope = ["-s", meta["session_id"]] if meta.get("session_id") else []
-        proc = _run_cmd([rex_bin, "--autostart=false", "send", *scope, "-b", raw_id, text], timeout=8.0)
+        args = [rex_bin, "--autostart=false", "send", *scope, "-b", raw_id]
+        if submit:
+            # Bracketed paste keeps Codex from treating Enter as part of a pasted text burst.
+            proc = _run_cmd([*args, "--submit", "--", text], timeout=8.0)
+            if proc and proc.returncode == 0:
+                return Delivery.DELIVERED
+            if not proc or proc.returncode != 2 or "Error: unknown flag: --submit" not in proc.stderr.splitlines():
+                return Delivery.UNCONFIRMED
+        proc = _run_cmd([*args, "--", text], timeout=8.0)
         if not proc or proc.returncode != 0:
             return Delivery.UNCONFIRMED
         if submit:

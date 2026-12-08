@@ -12,7 +12,7 @@ function normPromptText(text) {
 }
 
 function recordLocalQueuedTurn(request) {
-  if (!request || request.command !== 'agent_prompt') return;
+  if (!request || request.command !== 'agent_prompt' || request.nativeQueue) return;
   const text = String(request.text || '').trim();
   if (!text) return;
   const key = request.target?.key;
@@ -156,6 +156,12 @@ function rememberReplyDraft(kind, requireShell = false) {
   draft[kind] = replyEditor(kind).value;
   if (requireShell) draft.requireShell = true;
   storeReplyDraft(replyTarget.key, draft);
+  if (kind === 'inline') renderInlineSend();
+}
+
+function renderInlineSend() {
+  const sending = replyReceipts.get(replyTarget?.key)?.phase === 'sending';
+  document.getElementById('termSendBtn').disabled = sending || !replyEditor('inline').value.trim();
 }
 
 function renderReplyStatus() {
@@ -170,7 +176,8 @@ function renderReplyStatus() {
   line.dataset.state = state;
   const message = label ? tr(label) : '';
   if (line.textContent !== message) line.textContent = message;
-  for (const id of ['termSendBtn', 'composeSendBtn']) document.getElementById(id).disabled = state === 'sending';
+  renderInlineSend();
+  document.getElementById('composeSendBtn').disabled = state === 'sending';
   positionHistoryPanel();
 }
 
@@ -268,7 +275,8 @@ function sendReply(editor, text = replyEditor(editor).value) {
     && paneContentMode() === 'chat' && !history_.unsupportedPanel && !history_.unavailable
     ? new Set(history_.turns.filter(t => t && t.role === 'user' && !t.queued && t.uuid).map(t => t.uuid))
     : null;
-  const request = {id, command, target, editor, text, socket: ws, requireShell, baselineUuids};
+  const nativeQueue = pane.agent === 'codex' && sourceOf(pane) === 'rex';
+  const request = {id, command, target, editor, text, socket: ws, requireShell, baselineUuids, nativeQueue};
   draft.unconfirmed = true; // a reload cannot tell whether the pending request reached the relay
   storeReplyDraft(target.key, draft);
   replyReceipts.set(target.key, {phase: 'sending'});

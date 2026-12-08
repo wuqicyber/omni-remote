@@ -471,26 +471,36 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
              mock.patch.object(mod, "_rex_block_call", side_effect=[
                  {"foreground": {"name": "claude"}}, {"foreground": {"name": "-zsh"}},
                  {"foreground": {"name": "codex"}},
-             ]), mock.patch.object(mod, "_run_cmd", return_value=_proc()) as send:
+             ]), mock.patch.object(mod, "_run_cmd", side_effect=[
+                 _proc(returncode=2, stderr="Error: unknown flag: --submit\n"), _proc(),
+             ]) as send:
             self.assertIs(mod.send_text_result("rex:block:1", "do something", True,
                                               pane_kind="shell", require_shell=True), mod.Delivery.UNAVAILABLE)
             send.assert_not_called()
             self.assertIs(mod.send_text_result("rex:block:1", "do something", True,
                                               pane_kind="shell", require_shell=True), mod.Delivery.UNCONFIRMED)
-            send.assert_called_once_with(["rex", "--autostart=false", "send", "-s", "session:1", "-b",
-                                          "block:1", "do something"], timeout=8.0)
+            self.assertEqual(send.call_args_list, [
+                mock.call(["rex", "--autostart=false", "send", "-s", "session:1", "-b", "block:1",
+                           "--submit", "--", "do something"], timeout=8.0),
+                mock.call(["rex", "--autostart=false", "send", "-s", "session:1", "-b", "block:1",
+                           "--", "do something"], timeout=8.0),
+            ])
 
     def test_rex_submit_enter_failure_keeps_delivery_unconfirmed(self):
         mod = load_backends()
         meta = {"backend": "rex", "raw_id": "block:1", "session_id": "session:1", "pane_kind": "shell"}
         with mock.patch.object(mod, "get_pane_meta", return_value=meta), \
              mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
-             mock.patch.object(mod, "_run_cmd", side_effect=[_proc(), _proc(returncode=1)]) as run:
+             mock.patch.object(mod, "_run_cmd", side_effect=[
+                 _proc(returncode=2, stderr="Error: unknown flag: --submit\n"), _proc(), _proc(returncode=1),
+             ]) as run:
             delivery = mod.send_text_result("rex:block:1", "hello", True, pane_kind="shell")
         self.assertIs(delivery, mod.Delivery.UNCONFIRMED)
         self.assertEqual(run.call_args_list, [
             mock.call(["rex", "--autostart=false", "send", "-s", "session:1", "-b", "block:1",
-                       "hello"], timeout=8.0),
+                       "--submit", "--", "hello"], timeout=8.0),
+            mock.call(["rex", "--autostart=false", "send", "-s", "session:1", "-b", "block:1",
+                       "--", "hello"], timeout=8.0),
             mock.call(["rex", "--autostart=false", "send-key", "-s", "session:1", "-b", "block:1",
                        "enter"], timeout=8.0),
         ])
@@ -502,14 +512,35 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
         with mock.patch.object(mod, "get_pane_meta", return_value=meta), \
              mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
              mock.patch.object(mod, "_rex_chat_is_current", side_effect=[True, False]), \
-             mock.patch.object(mod, "_run_cmd", return_value=_proc()) as run:
+             mock.patch.object(mod, "_run_cmd", side_effect=[
+                 _proc(returncode=2, stderr="Error: unknown flag: --submit\n"), _proc(),
+             ]) as run:
             self.assertIs(mod.send_text_result("rex:block:1", "reply", True, pane_kind="agent",
                                               chat_target="stale"), mod.Delivery.UNAVAILABLE)
             run.assert_not_called()
             self.assertIs(mod.send_text_result("rex:block:1", "reply", True, pane_kind="agent",
                                               chat_target="first"), mod.Delivery.UNCONFIRMED)
-        run.assert_called_once_with(["rex", "--autostart=false", "send", "-s", "session:1", "-b",
-                                     "block:1", "reply"], timeout=8.0)
+        self.assertEqual(run.call_args_list, [
+            mock.call(["rex", "--autostart=false", "send", "-s", "session:1", "-b", "block:1",
+                       "--submit", "--", "reply"], timeout=8.0),
+            mock.call(["rex", "--autostart=false", "send", "-s", "session:1", "-b", "block:1",
+                       "--", "reply"], timeout=8.0),
+        ])
+
+    def test_rex_submits_with_bracketed_paste_and_does_not_retry_an_uncertain_write(self):
+        mod = load_backends()
+        meta = {"backend": "rex", "raw_id": "block:1", "session_id": "session:1", "pane_kind": "agent"}
+        with mock.patch.object(mod, "get_pane_meta", return_value=meta), \
+             mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+             mock.patch.object(mod, "_run_cmd", side_effect=[_proc(), None]) as run:
+            self.assertIs(mod.send_text_result("rex:block:1", "-中文", True, pane_kind="agent"),
+                          mod.Delivery.DELIVERED)
+            self.assertIs(mod.send_text_result("rex:block:1", "-中文", True, pane_kind="agent"),
+                          mod.Delivery.UNCONFIRMED)
+        self.assertEqual(run.call_args_list, [mock.call(
+            ["rex", "--autostart=false", "send", "-s", "session:1", "-b", "block:1",
+             "--submit", "--", "-中文"], timeout=8.0),
+        ] * 2)
 
     def test_live_proc_binds_core_agy_and_omp_without_hooks_and_invalidates_on_change(self):
         mod = load_backends()

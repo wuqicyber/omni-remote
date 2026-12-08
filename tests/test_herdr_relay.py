@@ -5980,6 +5980,28 @@ class RelayWebSocketTokenTests(unittest.TestCase):
 
 
 class PendingQueuedPromptTests(unittest.TestCase):
+    def test_rex_codex_history_only_shows_queue_entries_reported_by_codex(self):
+        pane_id = "rex:block:codex"
+        with loaded_relay() as relay:
+            agent = {"pane_id": pane_id, "agent": "codex", "host": "local", "status": "working",
+                     "chat_target": "current"}
+            relay.agent_cache[pane_id] = agent
+            relay.update_pane_maps([agent])
+            native = {"uuid": "codex-queued-native", "role": "user", "text": "real queue item", "queued": True}
+            ws = _FakeWebSocket([json.dumps(msg) for msg in (
+                {"type": "agent_prompt", "pane_id": pane_id, "text": "terminal write", "host": "local",
+                 "pane_kind": "agent", "chat_target": "current", "request_id": "omni-reply-1"},
+                {"type": "get_history", "pane_id": pane_id, "chat_target": "current", "request_id": 1},
+            )])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.backends, "get_pane_meta", return_value={"chat_target": "current"}), \
+                 mock.patch.object(relay.backends, "send_text_result", return_value=relay.backends.Delivery.DELIVERED), \
+                 mock.patch.object(relay.transcript, "history", return_value={"messages": [native], "total": 1}):
+                asyncio.run(relay.handle_client(ws))
+            receipt, history = [json.loads(raw) for raw in ws.sent[-2:]]
+            self.assertEqual(receipt["delivery"], "written")
+            self.assertEqual(history["messages"], [native])
+
     def test_delivered_follow_up_prompts_appear_in_history_reconcile_and_dismiss(self):
         pane_id = "w0:p1"
         session_id = "1b3d9f8a-2c4e-4a6b-8d0f-112233445566"

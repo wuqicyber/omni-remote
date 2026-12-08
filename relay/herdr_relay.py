@@ -3858,6 +3858,9 @@ def _pending_session_key(pane_id):
 def _record_pending_prompt(pane_id, text, request_id=None):
     if not isinstance(text, str) or not text.strip() or pane_id in shell_pane_map:
         return
+    # A Rex write can leave text in the Codex composer without entering its queue.
+    if backends.backend_of(pane_id) == "rex" and (agent_cache.get(pane_id) or {}).get("agent") == "codex":
+        return
     session_key = _pending_session_key(pane_id)
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"

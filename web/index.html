@@ -267,7 +267,7 @@ document.addEventListener('DOMContentLoaded', () => bind());
          relay token), and password managers ignore autocomplete="off" and offer to fill this. -->
     <input id="termInput" type="text" name="message" placeholder="Type…" aria-label="Message" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" />
     <button type="button" class="dock-toggle compose-toggle" id="composeToggleBtn" aria-pressed="false" onclick="toggleComposeDrawer()" aria-label="Multi-line compose" title="Multi-line compose"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20H4V4h10m8 4-9 9H9v-4l9-9z"/></svg></button>
-    <button id="termSendBtn" class="term-send" onclick="sendText()" aria-label="Send"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
+    <button type="button" id="termSendBtn" class="term-send" onclick="sendText()" aria-label="Send text from this box" data-i18n="Send" disabled>Send</button>
   </div>
   <div class="term-keys" id="termKeys" style="display:none">
     <!-- Key queue strip (visible when composing) -->
