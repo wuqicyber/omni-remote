@@ -240,6 +240,22 @@ class WebUndeliveredTextTests(unittest.TestCase):
                   "ok": True, "delivery": "written", **fields}
         self.page.evaluate("message => __msg(0, message)", result)
 
+    def test_send_button_stays_under_pointer_while_keyboard_is_open(self):
+        self.open_pane("idle")
+        self.page.fill("#termInput", "test prompt")
+        self.page.evaluate("""() => {
+          Object.defineProperty(visualViewport, 'height', {value: 360});
+          visualViewport.dispatchEvent(new Event('resize'));
+        }""")
+        button = self.page.locator("#termSendBtn")
+        self.page.wait_for_function("document.querySelector('#termSendBtn').getBoundingClientRect().bottom <= 360")
+        box = button.bounding_box()
+        self.page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        self.page.mouse.down()
+        self.page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        self.page.mouse.up()
+        self.assertEqual([m["text"] for m in self.sent() if m["type"] == "agent_prompt"], ["test prompt"])
+
     def test_rex_shell_becomes_an_agent_and_then_chat_without_reopening(self):
         pane = {"pane_id": "rex:block:one", "label": "Example", "host": "local", "source": "rex"}
         def snapshot(agents=(), shells=()):

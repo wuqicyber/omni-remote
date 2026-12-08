@@ -272,7 +272,7 @@ function mirrorTick(scheduled = false) {
   if (scheduled === true && Date.now() - lastMirrorTickAt < mirrorTickIntervalMs() - 50) return;
   const histPanel = document.getElementById('termHistory');
   if (histPanel && histPanel.style.display !== 'none') {
-    if (history_.unsupportedPanel) return;
+    if (history_.unsupportedPanel && !(history_.unavailable === 'target-changed' && history_.canRetry)) return;
     const histEl = document.getElementById('historyContent');
     if (!selectionInside(histEl)) {
       if (typeof flushPendingHistoryRender === 'function') flushPendingHistoryRender();

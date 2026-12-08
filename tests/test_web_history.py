@@ -600,6 +600,19 @@ class WebHistoryPanelTests(unittest.TestCase):
             self.assertIn("first conversation", chat.inner_text())
             page.evaluate("""() => {
               mirrorTick();
+              historyReply({unavailable: 'target-changed'});
+            }""")
+            self.assertNotIn("not supported yet", chat.inner_text())
+            page.evaluate("""() => {
+              window.retryFrom = sent.length;
+              mirrorTick();
+            }""")
+            self.assertEqual(page.evaluate("sent.slice(retryFrom).find(m => m.type === 'get_history')?.chat_target"),
+                             "first")
+            page.evaluate("historyReply({total: 1, messages: [{uuid: 'a', role: 'assistant', text: 'first conversation'}]})")
+            self.assertIn("first conversation", chat.inner_text())
+            page.evaluate("""() => {
+              mirrorTick();
               window.oldRequest = sent.findLast(m => m.type === 'get_history').request_id;
               historyReply({unavailable: 'target-changed'});
               bindChat('next');

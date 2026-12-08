@@ -75,6 +75,8 @@ const ZH_UI = Object.freeze({
   'response empty or too long': '回复为空或太长。', 'free-text response requires a detected question': '未识别到可接收文字的问题，请查看终端。',
   'Not connected. History is unavailable.': '未连接，无法读取聊天记录。', 'History unavailable. Showing live output.': '暂不支持气泡模式，已切回终端视图。',
   'Chat bubble mode is not supported yet': '暂不支持气泡模式',
+  'Reconnecting to the conversation': '正在重新连接对话',
+  'Waiting for the terminal to report the current conversation.': '正在等待终端确认当前会话。',
   'Switch to Terminal': '切换到终端', 'Retry': '重试',
   'Ordinary terminals only support Terminal view.': '普通终端暂不支持气泡模式，请使用终端视图。',
   'This session is not bound to a readable transcript yet.': '当前会话暂未绑定可读对话记录，请先在终端视图查看。',

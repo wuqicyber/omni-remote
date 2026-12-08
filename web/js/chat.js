@@ -668,7 +668,7 @@ function renderUnsupportedChatNode(reason, canRetry) {
   card.setAttribute('role', 'status');
   const title = document.createElement('div');
   title.className = 'hist-unsupported-title';
-  title.textContent = tr('Chat bubble mode is not supported yet');
+  title.textContent = tr(reason === 'target-changed' ? 'Reconnecting to the conversation' : 'Chat bubble mode is not supported yet');
   const desc = document.createElement('p');
   desc.className = 'hist-unsupported-desc';
   desc.textContent = tr(HISTORY_UNAVAILABLE[reason] || 'Conversation history is unavailable.');

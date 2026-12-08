@@ -225,6 +225,11 @@ document.getElementById('historyContent').addEventListener('scroll', function() 
     viewport.addEventListener('scroll', scheduleSessionFit);
     view.addEventListener('focusin', scheduleSessionFit);
     view.addEventListener('focusout', scheduleSessionFit);
+    view.addEventListener('pointerdown', e => {
+      // Blurring the editor here can move Send out from under the pointer before click.
+      if (e.button === 0 && body.classList.contains('term-editor-fit')
+          && e.target.closest('#termSendBtn, #composeSendBtn')) e.preventDefault();
+    });
   }
 }
 
