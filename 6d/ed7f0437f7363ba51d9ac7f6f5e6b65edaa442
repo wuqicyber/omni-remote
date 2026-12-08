@@ -1,0 +1,29 @@
+tests/test_web_connection.py
+  s_5a097bb7d2042a::t_05cb650baf120a 243-258
+tests/test_web_history.py
+  s_5a097bb7d2042a::t_4c199570b0ef53 601-613
+web/js/chat.js
+  s_5a097bb7d2042a::t_afe32b84ee334a 671
+web/js/i18n.js
+  s_5a097bb7d2042a::t_69e3cb9eb5775e 78-79
+web/js/mirror.js
+  s_5a097bb7d2042a::t_f90d3d955fd8c8 275
+web/js/nav.js
+  s_5a097bb7d2042a::t_d40f89d4d53e6f 228-232
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "6ded7f0437f7363ba51d9ac7f6f5e6b65edaa442",
+  "prompts": {},
+  "sessions": {
+    "s_5a097bb7d2042a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2561c-2b6a-7230-9aa2-a64e1c879cf7",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
