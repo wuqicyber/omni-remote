@@ -1,0 +1,35 @@
+relay/backends.py
+  s_5a097bb7d2042a::t_3668d692b12d17 2355-2363
+relay/herdr_relay.py
+  s_5a097bb7d2042a::t_6edf144ef8f131 3861-3863
+tests/test_backends.py
+  s_5a097bb7d2042a::t_4a3bf94fdbfd50 474-476,482-487,494-496,501-503,515-517,523-543
+tests/test_herdr_relay.py
+  s_5a097bb7d2042a::t_10d4b95664634d 5983-6004
+tests/test_web_connection.py
+  s_5a097bb7d2042a::t_a0edc51e28c9f2 259-276
+tests/test_web_history.py
+  s_5a097bb7d2042a::t_07f25ce0ab4907 884-908
+web/js/i18n.js
+  s_5a097bb7d2042a::t_8c809491534a55 71
+web/js/omni.js
+  s_5a097bb7d2042a::t_da33c7ab697620 300-301,318
+web/js/replies.js
+  s_5a097bb7d2042a::t_08d354edd24c3c 15,159-164,179-180,278-279
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "08d93619213acfd7395f9d3d97eb5839cab4a2f5",
+  "prompts": {},
+  "sessions": {
+    "s_5a097bb7d2042a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2561c-2b6a-7230-9aa2-a64e1c879cf7",
+        "model": "unknown"
+      },
+      "human_author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
