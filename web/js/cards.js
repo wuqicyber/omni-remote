@@ -13,68 +13,29 @@ const FREE_TEXT_LABELS = new Set([
   'type something', 'type something.', 'other (type your own)',
 ]);
 
-// ---- What a pane row is CALLED ---------------------------------------------
-//
-// Two questions, not one, so two functions and an explicit scope rather than one function guessing
-// from whatever heading happens to be above it.
-//
-// In the herd the title line carries the two things that LOCATE a piece of work -- the space and the
-// tab -- because that is what is unknown there. In a space's own view both are already established
-// by the heading above the card, so repeating them says nothing, and worse: two panes in one tab
-// would become indistinguishable, since the pane's own name is the only thing telling them apart.
-
-/** The pane's own name: the operator's label, else the pane id.
- *
- *  Deliberately NOT `project`, which the relay sets to `basename(cwd)` -- a space's panes nearly all
- *  share it, so on a real host every card in `tmp-workspace` was called `tmp-workspace`, and so was
- *  the heading above them. The id is the only field that always separates two siblings.
- *
- *  Also what `rename_agent` is prefilled with and what the row announces, so those cannot drift from
- *  what the card shows. */
+// The operator's label is still the label used when renaming a pane.
 function paneName(p) { return p.label || p.pane_id; }
 
-/** The cwd, but only when it says something the space label does not.
- *
- *  A space is almost always named after its directory, so this line spent itself repeating line one:
- *  `herdr-remote-dev` above `app-tools/herdr-remote-dev`, on row after row. Dropping it when the
- *  directory's own name matches keeps the path for exactly the case that carries information -- a
- *  pane sitting somewhere OTHER than the space root, in a worktree or a subdirectory. */
-function informativeCwd(p, project) {
-  if (!p.cwd) return null;
-  if (baseName(p.cwd).toLowerCase() === (project || '').trim().toLowerCase()) return null;
-  return shortCwd(p);
+function sessionTaskTitle(p) {
+  const title = (p.title || '').trim();
+  if (title && title.toLowerCase() !== (p.agent || '').toLowerCase()) return title;
+  return (p.label || '').trim() || p.pane_id;
+}
+
+function sessionStatusLabel(p) {
+  const bucket = bucketOf(p);
+  if (bucket === 'needs') {
+    if (p.interaction === 'omp_question' || p.interaction === 'multi_question') return tr('Answer required');
+    if (Array.isArray(p.options) && p.options.some(option =>
+      typeof option === 'string' && SHORT_LABEL_OPTIONS.has(option.trim().toLowerCase()))) {
+      return tr('Approval required');
+    }
+  }
+  return tr(TRIAGE_META[bucket].label);
 }
 
 function shortCwd(p) { return p.cwd ? p.cwd.split('/').slice(-2).join('/') : null; }
 function baseName(path) { return (path || '').split('/').filter(Boolean).pop() || ''; }
-
-/** Herd scope: the parts, UNJOINED, because at 390px they must not truncate as one string.
- *
- *  Every pane in one project begins `herdr-remote-dev · `, so tail-truncating the joined title eats
- *  the tab name and leaves every row reading `herdr-remote-dev · d…` -- the characters that survive
- *  are the ones every row shares. Separate spans let the PROJECT give up width first and the tab --
- *  the only discriminator -- survive.
- *
- *  `project` is the SPACE's label, not `p.project`: the relay sets that to `basename(cwd)`, which is
- *  a per-pane fact and the very thing informativeCwd decides whether to show on line two. */
-function paneParts(p) {
-  const project = spaceNameByKey.get(agentWorkspaceKey(p)) || p.project || p.workspace_id || '';
-  // A hand-set name first, then what the pane says it is doing. The title sits ahead of the cwd
-  // because it is the only one of the three that tracks the work as it moves -- and in the herd this
-  // exists to untangle (several agents in ONE project) the cwd is identical on every row, so it
-  // discriminates nothing.
-  const tabCount = tabCountBySpace.get(agentWorkspaceKey(p)) || 0;
-  // The agent's own name beats the tab's. Both answer "which of this space's rows is this one",
-  // but the name says it: a herd of `dre-exec` / `dre-rev-1` / `dre-rev-2` all sit in one tab, so
-  // the tab label separated none of them and rendered as the bare tab number -- `DRE · 1` three
-  // times. The tab label stays as the fallback for a pane with no agent name.
-  const label = (p.label || '').trim();
-  return {
-    project,
-    tab: label || meaningfulTabLabel(tabLabelByKey.get(agentTabKey(p)), tabCount),
-    secondary: herdSecondary(p, project),
-  };
-}
 
 /** Tab scope: prefer a pane label, live agent title, or shell directory over an opaque id. */
 function paneTitleInTab(p) {
@@ -88,68 +49,55 @@ function paneTitleInTab(p) {
   return {primary: paneName(p), secondary: dir};
 }
 
-/** Line two in the herd, and the id is the last resort rather than an ornament: measured on this
- *  host, three agents share one tab of one space whose directory is the space's own name, so their
- *  label, their tab and their cwd are all empty or identical and the row would read
- *  `tuyaos-ai-qemu` three times. */
-function herdSecondary(p, project) {
-  // The label is deliberately NOT first any more: paneParts() now puts it in the title, and
-  // repeating it here cost the row its only live field -- `DRE · dre-exec` over `claude ·
-  // dre-exec`, where line two used to carry what the agent was actually doing.
-  return (p.title || '') || informativeCwd(p, project) || p.pane_id;
-}
-
-/** Line one, as spans. See paneParts for why it is not a string. */
-function titleHtml(p, scope, host) {
-  if (scope === 'tab') {
-    return `<span class="pane-project">${escapeHtml(paneTitleInTab(p).primary)}</span>${host}`;
-  }
-  const parts = paneParts(p);
-  return `<span class="pane-project">${escapeHtml(parts.project)}</span>`
-    + (parts.tab ? `<span class="pane-sep"> · </span><span class="pane-tab">${escapeHtml(parts.tab)}</span>` : '')
-    + host;
-}
-
-function secondaryOf(p, scope) {
-  return (scope === 'tab' ? paneTitleInTab(p) : paneParts(p)).secondary;
-}
-
 function hostHtml(p) {
   return p.host && p.host !== 'local'
     ? `<span class="pane-host" style="color:var(--orange);font-size:0.6rem">@${escapeHtml(p.host)}</span>` : '';
 }
 
 function agentCard(a, scope) {
-  // The dot is the BUCKET's colour, not the status's: `done` means two different things depending on
-  // whether you have looked at it, and only the bucket knows which.
   const bucket = bucketOf(a);
   const pulseClass = a.status === 'working' ? ' pulse' : '';
   const named = paneName(a);
-  const secondary = secondaryOf(a, scope);
-  // The harness stays on line two. Collie can drop it because its rows carry an agent avatar; this
-  // page has none, so the only place `claude` is written is here.
-  const meta = [escapeHtml(a.agent), secondary ? escapeHtml(secondary) : '']
+  const title = sessionTaskTitle(a);
+  const status = sessionStatusLabel(a);
+  const source = sourceOf(a);
+  const workspace = agentWorkspaceKey(a);
+  const space = spaceNameByKey.get(workspace) || a.workspace_label || a.project || a.workspace_id;
+  const tab = meaningfulTabLabel(tabLabelByKey.get(agentTabKey(a)), tabCountBySpace.get(workspace) || 0);
+  const host = a.host && a.host !== 'local' ? '@' + a.host : '';
+  const context = (scope === 'tab' ? [shortCwd(a), host] : [space, tab, host])
     .filter(Boolean).join(' · ');
-  const srcBadge = typeof sourceBadgeHtml === 'function' ? sourceBadgeHtml(a) : '';
-  const age = typeof cardAgeText === 'function' ? cardAgeText(a) : '';
-  const ageHtml = age ? `<span class="card-age">${escapeHtml(age)}</span>` : '';
+  const handle = title === named ? '' : named;
+  const contextHtml = context ? '<span class="card-context">' + escapeHtml(context)
+    + '</span><span class="pane-sep"> · </span>' : '';
+  const identityHtml = '<span class="card-identity">' + escapeHtml(a.agent) + ' · '
+    + sourceBadgeHtml({source}, true) + '</span>';
+  const handleHtml = handle ? `<span class="card-handle"> · ${escapeHtml(handle)}</span>` : '';
+  const accessibleLabel = [title, context, a.agent, SOURCE_META[source].label, handle, status]
+    .filter(Boolean).join(', ');
+  const age = formatAge(a.last_active_at);
+  const ageLabel = age && (age === tr('now') ? tr('Status updated just now') : tr('Status updated {age} ago', {age}));
+  const ageHtml = ageLabel ? '<span class="card-age">' + escapeHtml(ageLabel) + '</span>' : '';
+  const showStatus = scope === 'tab' || (bucket === 'needs' && status !== tr('Needs you'));
+  const statusHtml = showStatus ? '<span class="card-status">' + escapeHtml(status) + '</span>' : '';
+  const timingHtml = statusHtml || ageHtml ? '<span class="card-timing">' + statusHtml + ageHtml + '</span>' : '';
   // No handler is written into this markup. `pane_id` is the agent's, and an id carrying a quote
   // escapes any JS string it is interpolated into -- HTML-escaping it does not help, because the
   // browser decodes the attribute before it parses the handler. The id travels as data only, and
   // bindRowHandlers wires the click and the Enter/Space from the dataset.
-  return `<div class="agent${bucket === 'needs' ? ' blocked' : ''}${bucket === 'ready' ? ' ready' : ''}${a.focused ? ' focused' : ''}" role="button" tabindex="0" aria-label="${escapeAttr(named)}, ${TRIAGE_META[bucket].label}${a.focused ? ', focused in herdr' : ''}" data-pane-id="${escapeAttr(a.pane_id)}" data-agent-name="${escapeAttr(named)}" data-bucket="${bucket}" data-source="${escapeAttr(typeof sourceOf === 'function' ? sourceOf(a) : 'herdr')}">
+  return `<div class="agent${bucket === 'needs' ? ' blocked' : ''}${bucket === 'ready' ? ' ready' : ''}${a.focused ? ' focused' : ''}" role="button" tabindex="0" aria-label="${escapeAttr(accessibleLabel)}${a.focused ? ', focused in herdr' : ''}" data-pane-id="${escapeAttr(a.pane_id)}" data-agent-name="${escapeAttr(named)}" data-bucket="${bucket}" data-source="${escapeAttr(source)}">
     <span class="dot status-${bucket}${pulseClass}" style="background:${TRIAGE_COLOR[bucket]}" aria-hidden="true"></span>
-    <div class="info"><div class="project">${srcBadge}${titleHtml(a, scope, hostHtml(a))}</div><div class="meta">${meta}</div></div>
-    <div class="card-right">${ageHtml}<span class="card-chevron" aria-hidden="true">›</span></div>
+    <div class="info"><div class="project"><span class="pane-project">${escapeHtml(title)}</span></div><div class="meta">${contextHtml}${identityHtml}${handleHtml}</div></div>
+    <div class="card-right">${timingHtml}<span class="card-chevron" aria-hidden="true">›</span></div>
   </div>`;
 }
 
-function shellCard(p, scope) {
+function shellCard(p) {
   // Same shape as an agent card so the list reads as one list, but a hollow dot rather than a fourth
   // shade of grey competing with Recent -- a terminal has no status to colour, and worstTriage says
   // the same thing by returning null for a set that holds only these.
   const named = paneName(p);
-  const secondary = secondaryOf(p, scope);
+  const {primary, secondary} = paneTitleInTab(p);
   // Rex block IDs are UUIDs. Keep a short discriminator in the UI and the full ID in the action.
   const handle = p.pane_id.startsWith('rex:block:') ? `#${p.pane_id.slice(-8)}`
     : named === p.pane_id ? '' : p.pane_id;
@@ -159,7 +107,7 @@ function shellCard(p, scope) {
     aria-label="${escapeAttr(named)}, terminal${p.focused ? ', focused in herdr' : ''}"
     data-pane-id="${escapeAttr(p.pane_id)}" data-agent-name="${escapeAttr(named)}" data-source="${escapeAttr(typeof sourceOf === 'function' ? sourceOf(p) : 'herdr')}">
     <span class="dot dot-hollow" aria-hidden="true"></span>
-    <div class="info"><div class="project">${srcBadge}${titleHtml(p, scope, hostHtml(p))}</div><div class="meta">${meta}</div></div>
+    <div class="info"><div class="project">${srcBadge}<span class="pane-project">${escapeHtml(primary)}</span>${hostHtml(p)}</div><div class="meta">${meta}</div></div>
     <div class="card-right"><span class="card-chevron" aria-hidden="true">›</span></div>
   </div>`;
 }

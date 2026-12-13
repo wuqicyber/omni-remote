@@ -650,6 +650,7 @@ function hideContextMenu() { navClose('ctxmenu', hideMenu); }
 function hideMenu() {
   document.getElementById('contextMenu').style.display = 'none';
   contextTarget = null;
+  flushInboxRender();
 }
 
 function renameItem() {

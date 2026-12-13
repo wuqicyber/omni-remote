@@ -123,7 +123,7 @@ class WebConnectionTests(unittest.TestCase):
         self.page.evaluate("() => __open(0)")
         self.assertEqual(self.page.evaluate("() => __conn()"), "syncing…")
         self.page.evaluate("__msg(0, {type: 'agents', agents: []})")
-        self.assertEqual(self.page.evaluate("() => __conn()"), "live")
+        self.assertEqual(self.page.evaluate("() => __conn()"), "Relay connected")
 
     def tearDown(self):
         self.page.close()
@@ -140,13 +140,13 @@ class WebConnectionTests(unittest.TestCase):
         """The old socket's late close must not take the new socket down with it."""
         self.switch_to_b()
         self.page.evaluate("__msg(1, {type: 'agents', agents: []})")
-        self.assertEqual(self.page.evaluate("() => __conn()"), "live")
+        self.assertEqual(self.page.evaluate("() => __conn()"), "Relay connected")
         self.page.wait_for_timeout(PAST_RECONNECT)
         state = self.page.evaluate("() => __state()")
         self.assertEqual(len(state), 2, "a third socket means a reconnect fired: %s" % state)
         self.assertEqual(state[1]["url"], RELAY_B)
         self.assertFalse(state[1]["closedByApp"], "the healthy socket was closed again")
-        self.assertEqual(self.page.evaluate("() => __conn()"), "live")
+        self.assertEqual(self.page.evaluate("() => __conn()"), "Relay connected")
 
     def test_the_old_sockets_close_does_not_report_offline(self):
         """The status after a switch is the NEW socket's, not the departing one's."""
@@ -158,7 +158,7 @@ class WebConnectionTests(unittest.TestCase):
         self.page.evaluate("() => __open(1)")
         self.assertEqual(self.page.evaluate("() => __conn()"), "syncing…")
         self.page.evaluate("__msg(1, {type: 'agents', agents: []})")
-        self.assertEqual(self.page.evaluate("() => __conn()"), "live")
+        self.assertEqual(self.page.evaluate("() => __conn()"), "Relay connected")
 
     def test_a_message_from_the_relay_left_behind_is_ignored(self):
         """A snapshot in flight from relay A must not merge into relay B's state."""
@@ -181,7 +181,7 @@ class WebConnectionTests(unittest.TestCase):
         self.page.wait_for_function("() => window.__sockets.length === 2", timeout=6000)
         self.page.evaluate("() => __open(1)")
         self.page.evaluate("__msg(1, {type: 'agents', agents: []})")
-        self.assertEqual(self.page.evaluate("() => __conn()"), "live")
+        self.assertEqual(self.page.evaluate("() => __conn()"), "Relay connected")
         self.page.wait_for_timeout(PAST_RECONNECT)
         self.assertEqual(len(self.page.evaluate("() => __state()")), 2)
 
@@ -196,7 +196,7 @@ class WebConnectionTests(unittest.TestCase):
         state = self.page.evaluate("() => __state()")
         self.assertEqual(len(state), 2, "the scheduled reconnect survived the manual one: %s" % state)
         self.assertFalse(state[1]["closedByApp"])
-        self.assertEqual(self.page.evaluate("() => __conn()"), "live")
+        self.assertEqual(self.page.evaluate("() => __conn()"), "Relay connected")
 
 
 
@@ -509,7 +509,7 @@ class WebUndeliveredTextTests(unittest.TestCase):
           __msg(1, {type: 'pane_content', pane_id: 'w1:p2', content: 'other pane'});
           __msg(1, {type: 'pane_content', pane_id: 'w1:p1', content: ''});
         }""")
-        self.assertEqual(self.page.evaluate("__conn()"), "live")
+        self.assertEqual(self.page.evaluate("__conn()"), "Relay connected")
         self.assertEqual(status.inner_text(), "Syncing · cached")
         self.assertEqual(self.page.inner_text("#termContent"), "cached output")
         self.assertEqual(self.page.evaluate("__sock(1).sent.map(m => JSON.parse(m).type)"), ["read_pane"])

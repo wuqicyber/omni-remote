@@ -80,8 +80,43 @@ class WebPaneSearchTests(unittest.TestCase):
     def requests(self):
         return self.page.evaluate("searchRequests")
 
+    def select_source(self, source):
+        self.page.locator("#omniFilterButton").click()
+        self.page.select_option("#sourceFilter", source)
+        self.page.locator("#applyOmniFilters").click()
+
+    def test_keyboard_search_starts_with_recent_sessions_and_opens_selected_task(self):
+        self.page.evaluate("""id => {
+          agents[0] = {...agents[0], title: 'Review changes', status: 'working', last_active_at: 2};
+          agents[1] = {...agents[1], last_seen_at: 3};
+          agents.push({...agents[0], pane_id: id, title: 'Ambiguous task', last_seen_at: 4});
+          render();
+        }""", SHELL_ID)
+        inbox = self.page.locator("#navModeInbox")
+        inbox.focus()
+        self.page.keyboard.press("Meta+k")
+        expect(self.field).to_be_focused()
+        self.page.keyboard.press("Escape")
+        expect(inbox).to_be_focused()
+
+        self.page.keyboard.press("Control+k")
+        recent = self.results.get_by_role("region", name="Recent")
+        expect(recent.locator(".pane-search-name")).to_have_text(["Core reviewer", "Review changes"])
+        self.assertEqual(self.requests(), [])
+        self.page.keyboard.press("ArrowDown")
+        expect(recent.get_by_role("button", name="Core reviewer", exact=False)).to_be_focused()
+        self.page.keyboard.press("ArrowDown")
+        result = recent.get_by_role("button", name="Review changes", exact=False)
+        expect(result).to_be_focused()
+        expect(result).to_contain_text("Local API")
+        expect(result).to_contain_text("Working")
+        self.page.keyboard.press("Enter")
+        expect(self.dialog).to_be_hidden()
+        expect(self.page.locator("#terminalView")).to_be_visible()
+        self.assertEqual(self.page.evaluate("activePane"), "wA:p1")
+
     def test_search_bypasses_source_filter_and_matches_words_across_fields(self):
-        self.page.select_option("#sourceFilter", "herdr")
+        self.select_source("herdr")
         expect(self.page.locator('#agents [data-pane-id="hc:p2"]')).to_have_count(0)
         self.open_search()
         self.field.fill("ReViEwEr   APP /srv/finance BILLING build-box")
@@ -99,7 +134,7 @@ class WebPaneSearchTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("navStack.length"), 0)
 
     def test_shell_opens_by_enter_without_a_request_while_typing(self):
-        self.page.select_option("#sourceFilter", "herdr")
+        self.select_source("herdr")
         self.open_search()
         self.field.fill("nightly rex cloud-a /srv/ship")
         terminals = self.results.get_by_role("region", name="Terminals")
@@ -115,7 +150,7 @@ class WebPaneSearchTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("navStack.map(x => x.key)"), ["terminal"])
 
     def test_project_opens_across_sources_without_opening_a_pane(self):
-        self.page.select_option("#sourceFilter", "herdr-core")
+        self.select_source("herdr-core")
         self.open_search()
         self.field.fill("shipping releases rex cloud-a")
         projects = self.results.get_by_role("region", name="Projects")
@@ -131,7 +166,7 @@ class WebPaneSearchTests(unittest.TestCase):
           agents.push({...agents[0], pane_id: id});
           render();
         }""", SHELL_ID)
-        self.page.select_option("#sourceFilter", "rex")
+        self.select_source("rex")
         self.open_search()
         self.field.fill("nightly shell")
         unavailable = self.results.get_by_role("button", name=SHELL_LABEL, exact=False)

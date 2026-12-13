@@ -176,18 +176,19 @@ class WebInjectionTests(unittest.TestCase):
         self.assertIsNone(self.ran(), "the payload in a workspace label executed on render")
         self.assertEqual(self.page.locator("#agents img").count(), 0)
 
-    def test_a_space_key_that_closes_a_quote_does_not_run_when_the_chip_is_tapped(self):
-        """The chip's key is `host|workspace_id`, and workspace_id is the agent side's too."""
+    def test_a_space_key_that_closes_a_quote_does_not_run_when_the_space_is_tapped(self):
+        """The row's key is `host|workspace_id`, and workspace_id is the agent side's too."""
         self.feed({
             "type": "agents",
             "agents": [_agent("wA:pH", workspace_id=BREAKOUT, tab_id="wA:t1"),
                        _agent("wB:pH", workspace_id="wB", tab_id="wB:t1")],
             "panes": [],
         })
-        chip = self.page.locator(f'[data-ws-key="local|{BREAKOUT}"]')
-        self.assertEqual(chip.count(), 1)
-        self.assertIsNone(chip.get_attribute("onclick"))
-        chip.click()
+        self.page.locator('#navModeSpaces').click()
+        row = self.page.locator(f'[data-ws-key="local|{BREAKOUT}"]')
+        self.assertEqual(row.count(), 1)
+        self.assertIsNone(row.get_attribute("onclick"))
+        row.click()
         self.assertIsNone(self.ran(), "the payload in workspace_id executed on click")
 
     def test_an_ordinary_row_still_opens_its_pane_by_tap_and_by_keyboard(self):
@@ -204,11 +205,12 @@ class WebInjectionTests(unittest.TestCase):
         self.page.keyboard.press("Enter")
         self.assertEqual(self.page.evaluate("() => activePane"), "w0:p2")
 
-    def test_an_ordinary_space_chip_still_switches_the_view(self):
+    def test_an_ordinary_space_row_still_switches_the_view(self):
         self.feed({
             "type": "agents",
             "agents": [_agent("wA:pH"), _agent("wB:pH", workspace_id="wB", tab_id="wB:t1")],
             "panes": [],
         })
+        self.page.locator('#navModeSpaces').click()
         self.page.locator('[data-ws-key="local|wB"]').click()
         self.assertEqual(self.page.evaluate("() => activeWorkspace"), "local|wB")

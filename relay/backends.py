@@ -2257,15 +2257,34 @@ def read_pane_output(pane_id: str, lines: int = 200, read_format: str = "text",
         if not rex_bin:
             return ""
         fmt = "vt" if read_format == "ansi" else "text"
-        args = [rex_bin, "--autostart=false", "capture", "-b", raw_id, "--trim", f"--format={fmt}"]
-        if source == "recent-unwrapped":
-            args.append("--unwrap")
+        cli = [rex_bin, "--autostart=false"]
+        target = ["-b", raw_id]
         if meta.get("session_id"):
-            args[3:3] = ["-s", meta["session_id"]]
-        proc = _run_cmd(args, timeout=8.0)
-        if not proc or proc.returncode != 0:
-            return ""
-        out_lines = proc.stdout.splitlines()
+            target[:0] = ["-s", meta["session_id"]]
+        if source in ("visible", "detection"):
+            # Older Rex servers silently ignore area and format compressed scrollback.
+            schema = _run_json([*cli, "api", "describe", "com.superlogical.terminal.format", "--json"],
+                               timeout=3.0).get("args_schema")
+            properties = schema.get("properties") if isinstance(schema, dict) else None
+            if not isinstance(properties, dict) or "area" not in properties:
+                return ""
+            request = {
+                "format": fmt, "trim": True, "unwrap": source == "detection",
+                "area": {"from": {"tag": "active", "x": 0, "y": 0}},
+            }
+            content = _run_json([*cli, "block", "call", *target, "format", json.dumps(request)],
+                                timeout=8.0).get("content")
+            if not isinstance(content, str):
+                return ""
+        else:
+            args = [*cli, "capture", *target, "--trim", f"--format={fmt}"]
+            if source == "recent-unwrapped":
+                args.append("--unwrap")
+            proc = _run_cmd(args, timeout=8.0)
+            if not proc or proc.returncode != 0:
+                return ""
+            content = proc.stdout
+        out_lines = content.splitlines()
         return "\n".join(out_lines[-max(1, int(lines)):])
 
     return ""

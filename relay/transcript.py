@@ -2781,7 +2781,7 @@ ID_VALUE_RES = {"kimi": SESSION_ID_RE, "opencode": OPENCODE_SESSION_ID_RE}
 
 
 def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tools=False,
-            agent="", ssh_args=(), remote_runner=None, log=None):
+            agent="", ssh_args=(), remote_runner=None, log=None, user_turns_out=None):
     """The history payload body for one pane's session ref.
 
     `session` is the raw `agent_session` record herdr reports, straight out of the relay's
@@ -2847,6 +2847,8 @@ def history(session, remote=None, limit=DEFAULT_LIMIT, before=None, include_tool
         return _unavailable("no-log", agent)
 
     turns, title, file_truncated = parsed
+    if user_turns_out is not None:
+        user_turns_out.extend(t for t in turns if isinstance(t, dict) and t.get("role") == "user")
     page, total, has_more = paginate(turns, limit, before, include_tools)
     return {
         "messages": page,

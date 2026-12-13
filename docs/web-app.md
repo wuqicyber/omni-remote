@@ -293,54 +293,24 @@ herdr's own order inside each tab, because that is the one view where "what is i
 question being asked and a tab is a thing with a shape. It goes through `panesInSpace` for that
 order (see the session view below); merging the relay's two arrays here, which is what it did, put
 every agent ahead of every terminal, so a terminal split *between* two agents was drawn last.
-**Empty tabs render**
-(`(empty tab)`): a freshly created tab holds a shell the relay may not have listed yet, and hiding
-the tab would leave nowhere to go and start an agent in it. A pane whose tab `tab list` has not
-caught up with — the poll race right after a create — lands in a trailing `…` group rather than
-vanishing.
+Tabs stay selectable even when their panes are unavailable. A space with no visible panes shows one
+message and uses the reported pane count to explain when the relay is omitting panes. A pane whose
+tab has not appeared yet stays visible in a trailing `…` group.
 
-**The Spaces and Tabs strips keep their sideways scroll across a snapshot.** They live inside
-`#agents`, which `render()` rewrites with `innerHTML` on every `agents` message — every two seconds
-— and that throws away the very elements holding the offset, so a space you had scrolled the strip
-to reach walked back off the screen under your thumb. `render()` now saves and restores it around
-the write (`chipStripScroll` / `restoreChipStripScroll`), keyed by **what the strip is**
-(`data-strip="spaces"|"tabs"`) rather than by its position in the list: the herd draws one strip and
-the space view draws two, and picking a space is exactly the moment you have just scrolled the
-Spaces row. The value is assigned rather than clamped by hand, so a strip that lost chips since the
-last snapshot lands at its own new end. It is the same bug the sibling row has, and
-`tests/test_web_spaces.py`'s `WebStripScrollTests` measures all three rows together, with the guard
-that stops the fix from switching the sibling row's anchor off altogether beside them.
+The desktop space and tab strips restore their scroll positions after `render()` replaces the
+list. Phones use the **Filters** dialog for space and runtime, and the **Spaces** directory to
+open a project. While a pointer or an action menu holds an Inbox row, relay updates can refresh
+counts and session details. The list applies the latest ordering after the interaction ends.
 
-**What a row is called is two questions, so two functions and an explicit scope** (`paneParts` /
-`paneTitleInTab`), not one function guessing from whatever heading happens to be above it:
+Inbox cards and search results lead with `sessionTaskTitle`. A task title falls back to the pane
+label and then the pane ID. The secondary line gives the space, Agent, and runtime. Workspaces
+use the relay's label, with the pane's project as a fallback. In a space detail, the tab heading
+already supplies that context, so the secondary line shows the pane directory instead.
+`paneName` still supplies the label for rename. A card's status time comes from `last_active_at`.
 
-- In the **herd** the title carries the two things that *locate* a piece of work, the space and the
-  tab, **as separate spans rather than a joined string**. At 390px tail-truncating the join eats the
-  tab name and leaves every row reading `herdr-remote-dev · d…`, where the characters that survive
-  are the ones every row in that space shares. Separate spans let the **project** give up width
-  first and the tab — the only discriminator — survive; `test_the_project_gives_up_width_before_the_tab_does`
-  measures it rather than reading the CSS.
-- The project is the **space's label**, never `p.project`: the relay sets that to `basename(cwd)`,
-  which is a per-pane fact and the very thing `informativeCwd` decides whether to show on line two.
-- In a **space's own view** both are already established by the heading, so repeating them says
-  nothing — and worse, two panes in one tab would become indistinguishable. There the pane's own name
-  leads and the cwd sits beneath.
-- **`paneName` is `label || pane_id`, and never `project`.** On the real host every card in
-  `tmp-workspace` was called `tmp-workspace`, and so was the heading above them. The id is the only
-  field that always separates two siblings, and the same string feeds `data-agent-name` (the rename
-  prefill) and the row's `aria-label`, so what a pane is *called* cannot drift from what it announces.
-- **`informativeCwd`** drops the cwd when its basename equals the space label — a space is almost
-  always named after its directory, so that line spent itself repeating line one. What is left when
-  everything drops out is the **pane id**: measured here, three agents share one tab of one space
-  whose directory *is* the space's name, so their label, tab and cwd are all empty or identical and
-  all three rows read `tuyaos-ai-qemu` with an empty second line.
-- **`meaningfulTabLabel`** drops a *positional* tab label when the space has only one tab — herdr
-  labels an unlabelled tab `"1"`, and `billing · 1` reads as a bug rather than a name. With two or
-  more the number stays: weak, but the only thing telling two panes in one project apart.
-- Relatedly, **a tab has been renamed when its label is not a bare integer** — *not* when it differs
-  from `number`. Live on this host, `wT:t4` has label `"2"` and number `4`, because herdr's label is
-  the tab's **position** in its space while the number is a separate counter; comparing the two
-  called that a rename and rendered a heading reading `2` beside one reading `Tab 1`.
+Search starts with six recent destinations at most. Use **Command+K** or **Control+K** to open
+it, the arrow keys to choose a result, and **Enter** to open it. Search includes panes outside
+the current filters. A pane ID shared by multiple hosts cannot be used as a destination.
 
 **The session view says the two levels below the space in ONE list** (`renderSiblings` →
 `renderSibStrip` / `sibGroup`, where Collie's `TabStrip` + `PaneStrip` used to be ported side by

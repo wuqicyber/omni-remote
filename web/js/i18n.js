@@ -1,6 +1,13 @@
 const APP_LANGUAGE_KEY = 'omni_ui_language';
 const ZH_UI = Object.freeze({
   'Language': '界面语言', 'System language': '跟随系统',
+  'Relay connected': 'Relay 已连接', '{count} session': '{count} 个会话', '{count} sessions': '{count} 个会话',
+  'Filters': '筛选', 'Clear filters': '清除筛选', 'Apply filters': '应用筛选',
+  'Space': '空间', 'Source': '来源', 'All spaces': '全部空间', 'All sources': '全部来源', 'Unavailable space': '不可用的空间',
+  'No sessions match these filters.': '没有符合这些筛选条件的会话。', 'No sessions or terminals to display in this space.': '此空间暂无可显示的会话或终端。',
+  'The relay is not listing the panes in this space.': '中继当前未展示此空间中的窗格。',
+  'Answer required': '待回答', 'Status updated just now': '状态刚刚更新', 'Status updated {age} ago': '状态更新于 {age}前',
+  'Esc may interrupt work or dismiss a prompt.': 'Esc 可能中断任务或关闭提示。',
   'Start the relay with': '运行中继：', 'Custom {mode} palette.': '自定义{mode}配色。', '{count} agents': '{count} 个 Agent',
   'Uploading {done} of {total}…': '正在上传 {done} / {total}…', 'The demo relay is read-only.': '演示中继仅供查看。',
   'pane target changed; reopen its actions': '目标窗格已变化，请重新打开。',

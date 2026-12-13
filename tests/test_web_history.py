@@ -881,6 +881,107 @@ class WebHistoryPanelTests(unittest.TestCase):
         finally:
             page.close()
 
+    def test_latest_refresh_drops_absent_queued_turns_and_keeps_paged_history(self):
+        for delta in (False, True):
+            with self.subTest(delta=delta):
+                page = self._open("Asia/Shanghai")
+                try:
+                    page.evaluate("""delta => {
+                      const sent = [];
+                      ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+                      const pane = {pane_id: 'rex:block:1', source: 'rex', agent: 'agy',
+                                    status: 'working', has_session: true};
+                      agents = [pane];
+                      const reply = body => handleMessage({type: 'history', pane_id: pane.pane_id,
+                        request_id: sent.at(-1).request_id, total: 4, ...body});
+                      openTerminal(pane.pane_id);
+                      clearInterval(refreshInterval);
+                      const recent = {uuid: 'a1', role: 'assistant', text: 'Recent reply'};
+                      const waiting = {uuid: 'q2', role: 'user', text: 'Still waiting', queued: true};
+                      reply({revision: 'r1', has_more: true, messages: [recent,
+                        {uuid: 'q1', role: 'user', text: 'Follow up', queued: true}, waiting]});
+                      loadOlderHistory();
+                      reply({messages: [{uuid: 'a0', role: 'assistant', text: 'Older reply'}]});
+
+                      loadHistory(null, true);
+                      const accepted = {uuid: 'u1', role: 'user', text: 'Follow up'};
+                      reply({revision: 'r2', has_more: true, ...(delta ? {
+                        delta: true, order: ['a1', 'u1', 'q2'], upserts: [accepted],
+                      } : {messages: [recent, accepted, waiting]})});
+                    }""", delta)
+                    self.assertEqual(
+                        page.locator("#historyTurns .msg.queued .msg-text").all_text_contents(),
+                        ["Still waiting"],
+                    )
+                    self.assertEqual(
+                        page.locator("#historyTurns .msg .msg-text").all_text_contents(),
+                        ["Older reply", "Recent reply", "Follow up", "Still waiting"],
+                    )
+                finally:
+                    page.close()
+
+    def test_agy_combined_user_turn_replaces_relay_and_local_queue_bubbles(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.evaluate("""() => {
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              const pane = {pane_id: 'rex:block:1', source: 'rex', agent: 'agy',
+                            status: 'working', has_session: true};
+              agents = [pane];
+              const ts = new Date(Date.now() - 2000).toISOString();
+              window.batchText = 'First instruction\\nSecond instruction';
+              const prior = {uuid: 'u0', role: 'user', text: batchText, ts};
+              const recent = {uuid: 'a1', role: 'assistant', text: 'Recent reply'};
+              const native = {uuid: 'native-queue', role: 'user', text: 'Still in the native queue', queued: true, ts};
+              window.reply = body => handleMessage({type: 'history', pane_id: pane.pane_id,
+                request_id: sent.findLast(m => m.type === 'get_history').request_id, ...body});
+              window.queueTurns = [prior, recent, native];
+              openTerminal(pane.pane_id);
+              clearInterval(refreshInterval);
+              reply({revision: 'r1', total: 3, messages: queueTurns});
+            }""")
+            page.fill("#termInput", "First instruction")
+            page.locator("#termSendBtn").click()
+            page.evaluate("""() => {
+              const req = sent.findLast(m => m.type === 'agent_prompt');
+              handleMessage({type: 'command_result', command: 'agent_prompt',
+                             request_id: req.request_id, ok: true, delivery: 'written'});
+              window.relayTurn = {uuid: 'pending-from-relay', role: 'user', text: 'Second instruction',
+                                  queued: true, dismissible: true, ts: new Date(Date.now() + 1000).toISOString()};
+              reply({revision: 'r2', total: 4, messages: [...queueTurns.slice(0, 2), relayTurn, queueTurns[2]]});
+            }""")
+            queued = page.locator("#historyTurns .msg.user.queued .msg-text")
+            self.assertEqual(queued.all_text_contents(), [
+                "Second instruction", "Still in the native queue", "First instruction",
+            ])
+            page.evaluate("""() => {
+              loadHistory(null, true);
+              window.accepted = {uuid: 'u1', role: 'user', text: batchText,
+                                 ts: new Date(Date.parse(relayTurn.ts) + 1000).toISOString()};
+              reply({revision: 'r3', total: 5,
+                     messages: [...queueTurns.slice(0, 2), accepted, relayTurn, queueTurns[2]]});
+            }""")
+            self.assertEqual(queued.all_text_contents(), ["Still in the native queue"])
+            accepted = page.locator("#historyTurns .msg.user:not(.queued) .msg-text")
+            self.assertEqual(accepted.all_text_contents(), ["First instruction\nSecond instruction"] * 2)
+            self.assertEqual(page.locator("#historyCount").inner_text(), "4 of 4")
+
+            page.evaluate("""() => {
+              loadHistory(null, true);
+              const repeated = batchText.split('\\n').map((text, i) => ({...relayTurn, text,
+                uuid: 'pending-repeat-' + i, ts: new Date(Date.parse(accepted.ts) + 3500 + i).toISOString()}));
+              reply({revision: 'r4', total: 8, delta: true,
+                     order: ['u0', 'a1', 'u1', 'a2', 'pending-from-relay', 'native-queue', ...repeated.map(t => t.uuid)],
+                     upserts: [{uuid: 'a2', role: 'assistant', text: 'Another reply'}, ...repeated]});
+            }""")
+            self.assertEqual(queued.all_text_contents(), [
+                "Still in the native queue", "First instruction", "Second instruction",
+            ])
+            self.assertIn("Another reply", page.locator("#historyTurns").inner_text())
+        finally:
+            page.close()
+
     def test_rex_codex_terminal_receipt_does_not_create_a_queue_bubble(self):
         page = self._open("Asia/Shanghai")
         try:

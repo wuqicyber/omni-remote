@@ -16,6 +16,7 @@ import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 import urllib.parse
 import uuid
@@ -4330,6 +4331,26 @@ class RelayShellPaneTests(unittest.TestCase):
             for absent in ("agent", "status", "has_session", "title"):
                 self.assertNotIn(absent, first)
 
+    def test_session_metadata_alone_does_not_make_a_shell_an_agent(self):
+        session = {"agent": "codex", "kind": "id", "value": "abc"}
+        panes = [
+            {"pane_id": "w1:p1", "agent_status": "unknown", "agent_session": session},
+            {"pane_id": "w1:p2", "agent_status": "idle", "agent_session": session},
+            {"pane_id": "w1:p3", "agent_status": "unknown", "agent_session": session},
+        ]
+        responses = [json.dumps({"result": {"panes": panes}}), "",
+                     json.dumps({"result": {"agents": [{"pane_id": "w1:p3"}]}})]
+        with loaded_relay(shell_panes="1") as relay:
+            relay.pane_session_map["w1:p1"] = session
+            with mock.patch.object(relay, "run_herdr", side_effect=responses):
+                agents, shells = relay.list_panes_from_host()
+            relay.update_pane_maps(agents, shells)
+            self.assertNotIn("w1:p1", relay.pane_session_map)
+
+        self.assertEqual([(a["pane_id"], a["agent"]) for a in agents],
+                         [("w1:p2", "codex"), ("w1:p3", "codex")])
+        self.assertEqual([p["pane_id"] for p in shells], ["w1:p1"])
+
     def test_a_pane_keeps_its_place_in_herdrs_own_list(self):
         """Splitting one `pane list` in two throws away which pane sits where, and nothing else in
         the record brings it back.
@@ -5974,12 +5995,92 @@ class RelayWebSocketTokenTests(unittest.TestCase):
                 self.assertEqual(answer.status_code, 200, path)
             self.assertEqual(self.answer(relay, self.request("/")).status_code, 401)
 
+    def test_an_event_push_on_a_static_path_still_requires_the_token(self):
+        payload = '{"type":"agent_event","pane_id":"w1:p1","status":"blocked","host":"evil.example","prompt":"spoof"}'
+        encoded = urllib.parse.quote(payload, safe="")
+        with loaded_relay(relay_token="secret") as relay:
+            for path in ("/sw.js", "/app.css", "/js/cards.js", "/api/vapid-public-key"):
+                answer = self.answer(relay, self.request(f"{path}?d={encoded}"))
+                self.assertEqual(answer.status_code, 401, path)
+                self.assertTrue(relay.event_queue.empty(), path)
+            authed = self.answer(relay, self.request(f"/sw.js?token=secret&d={encoded}"))
+            self.assertEqual(authed.status_code, 200)
+            self.assertFalse(relay.event_queue.empty())
+
+    def test_index_cookie_marks_secure_when_forwarded_over_https(self):
+        with loaded_relay(relay_token="secret") as relay:
+            plain = self.answer(relay, self.request("/?token=secret"))
+            self.assertEqual(plain.status_code, 200)
+            plain_cookie = dict(plain.headers).get("Set-Cookie", "")
+            self.assertIn("HttpOnly; SameSite=Lax", plain_cookie)
+            self.assertNotIn("Secure", plain_cookie)
+
+            tls = self.answer(
+                relay,
+                self.request("/?token=secret", (("X-Forwarded-Proto", "https"),)),
+            )
+            self.assertEqual(tls.status_code, 200)
+            tls_cookie = dict(tls.headers).get("Set-Cookie", "")
+            self.assertIn("; Secure", tls_cookie)
+
+    def test_start_mdns_skips_registration_on_loopback(self):
+        with loaded_relay() as relay:
+            self.assertEqual(relay.start_mdns(), (None, None))
+
+    def test_pane_session_ref_keeps_session_when_top_level_agent_is_absent(self):
+        with loaded_relay() as relay:
+            session = {"agent": "codex", "kind": "id", "value": "11111111-1111-4111-8111-111111111111"}
+            self.assertEqual(relay.pane_session_ref({"pane_id": "w1:p1", "agent_session": session}), session)
+            self.assertIsNone(
+                relay.pane_session_ref({"pane_id": "w1:p1", "agent": "claude", "agent_session": session})
+            )
+
     def test_a_tokenless_relay_still_opens_a_socket(self):
         with loaded_relay() as relay:
             self.assertIsNone(self.answer(relay, self.request("/", self.HANDSHAKE)))
 
 
 class PendingQueuedPromptTests(unittest.TestCase):
+    def test_agy_batch_in_transcript_clears_only_the_prompts_it_contains(self):
+        pane_id = "rex:block:agy"
+        prompts = ["Review the test output\nInclude context", "Check the final line", "Still waiting"]
+        batch = "\n".join(prompts[:2])
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        turns = [{"uuid": "old-batch", "role": "user", "text": batch, "ts": ts}]
+        with loaded_relay() as relay:
+            relay.update_pane_maps([{"pane_id": pane_id, "agent": "agy", "host": "local",
+                                    "status": "working", "chat_target": "current"}])
+
+            def roundtrip(*messages):
+                ws = _FakeWebSocket([json.dumps(msg) for msg in messages])
+                asyncio.run(relay.handle_client(ws))
+                return [json.loads(raw) for raw in ws.sent]
+
+            def get_history(request_id):
+                return {"type": "get_history", "pane_id": pane_id, "chat_target": "current",
+                        "request_id": request_id}
+
+            def transcript_page(*_args, **_kwargs):
+                return {"messages": list(turns), "total": len(turns)}
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.backends, "get_pane_meta", return_value={"chat_target": "current"}), \
+                 mock.patch.object(relay.backends, "send_text_result", return_value=relay.backends.Delivery.DELIVERED), \
+                 mock.patch.object(relay.transcript, "history", side_effect=transcript_page):
+                roundtrip(get_history(1))
+                receipts = roundtrip(*({"type": "agent_prompt", "pane_id": pane_id, "text": prompt,
+                                        "host": "local", "pane_kind": "agent", "chat_target": "current",
+                                        "request_id": f"prompt-{i}"} for i, prompt in enumerate(prompts)))
+                self.assertEqual([receipt["delivery"] for receipt in receipts], ["written"] * 3)
+                pending = roundtrip(get_history(2))[-1]["messages"]
+                self.assertEqual([turn["text"] for turn in pending if turn.get("queued")], prompts)
+
+                turns.append({"uuid": "new-batch", "role": "user", "text": batch, "ts": ts})
+                refreshed = roundtrip(get_history(3))[-1]["messages"]
+                self.assertEqual([turn["text"] for turn in refreshed if turn.get("queued")], [prompts[2]])
+                self.assertEqual([turn["uuid"] for turn in refreshed if not turn.get("queued")],
+                                 ["old-batch", "new-batch"])
+
     def test_rex_codex_history_only_shows_queue_entries_reported_by_codex(self):
         pane_id = "rex:block:codex"
         with loaded_relay() as relay:
@@ -6070,6 +6171,187 @@ class PendingQueuedPromptTests(unittest.TestCase):
                 h5 = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 6})[-1]
                 self.assertEqual([m for m in h5["messages"] if m.get("queued")], [])
 
+    def _agy_paged_fixture(self, tmp, rows):
+        session_id = "bf8f039d-f14f-4ac1-80f3-fed50ee8082f"
+        log_path = Path(tmp) / session_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+        log_path.parent.mkdir(parents=True)
+        log_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        return session_id, log_path
+
+    def test_pending_prompts_reconcile_when_materialized_turn_is_older_than_history_page(self):
+        pane_id = "rex:block:agy-paged"
+        chat_target = "target-paged-agy"
+        delivered_text = "run the overnight patrol check"
+        still_waiting_text = "still in input queue"
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        earlier_iso = (now_dt - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = [
+            {"step_index": 0, "type": "USER_INPUT", "created_at": earlier_iso,
+             "content": "<USER_REQUEST>\ncontinue\n</USER_REQUEST>"},
+            {"step_index": 1, "type": "USER_INPUT", "created_at": now_iso,
+             "content": f"<USER_REQUEST>\n{delivered_text}\n</USER_REQUEST>"},
+            *({"step_index": i, "type": "PLANNER_RESPONSE", "created_at": now_iso,
+               "content": f"step {i}"} for i in range(2, 215)),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp, loaded_relay() as relay:
+            session_id, _ = self._agy_paged_fixture(tmp, rows)
+            ref = {"agent": "agy", "kind": "id", "value": session_id}
+            relay.update_pane_maps([{
+                "pane_id": pane_id, "agent": "agy", "host": "local",
+                "status": "working", "chat_target": chat_target,
+            }])
+
+            def roundtrip(*messages):
+                ws = _FakeWebSocket([json.dumps(msg) for msg in messages])
+                asyncio.run(relay.handle_client(ws))
+                return [json.loads(raw) for raw in ws.sent]
+
+            def get_history(req_id):
+                return {"type": "get_history", "pane_id": pane_id, "limit": 200,
+                        "chat_target": chat_target, "include_tools": True, "request_id": req_id}
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.backends, "get_pane_meta",
+                                   return_value={"chat_target": chat_target, "session_ref": ref}), \
+                 mock.patch.object(relay.backends, "send_text_result",
+                                   return_value=relay.backends.Delivery.DELIVERED), \
+                 mock.patch.object(relay.transcript, "AGY_ROOTS", [tmp]):
+                roundtrip(
+                    {"type": "agent_prompt", "pane_id": pane_id, "text": delivered_text,
+                     "host": "local", "pane_kind": "agent", "chat_target": chat_target,
+                     "request_id": "script-1"},
+                    {"type": "agent_prompt", "pane_id": pane_id, "text": still_waiting_text,
+                     "host": "local", "pane_kind": "agent", "chat_target": chat_target,
+                     "request_id": "script-2"},
+                )
+                first = roundtrip(get_history(1))[-1]
+                self.assertEqual([m["text"] for m in first["messages"] if m.get("queued")],
+                                 [still_waiting_text])
+                self.assertEqual(first["total"], len(rows) + 1)
+
+    def test_repeated_prompt_matching_older_pre_page_turn_stays_queued(self):
+        pane_id = "rex:block:agy-repeat"
+        chat_target = "target-repeat-agy"
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        earlier_iso = (now_dt - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = [
+            {"step_index": 0, "type": "USER_INPUT", "created_at": earlier_iso,
+             "content": "<USER_REQUEST>\ncontinue\n</USER_REQUEST>"},
+            *({"step_index": i, "type": "PLANNER_RESPONSE", "created_at": now_iso,
+               "content": f"step {i}"} for i in range(1, 215)),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp, loaded_relay() as relay:
+            session_id, log_path = self._agy_paged_fixture(tmp, rows)
+            ref = {"agent": "agy", "kind": "id", "value": session_id}
+            clock = [500.0]
+            relay.update_pane_maps([{
+                "pane_id": pane_id, "agent": "agy", "host": "local",
+                "status": "working", "chat_target": chat_target,
+            }])
+
+            def roundtrip(*messages):
+                ws = _FakeWebSocket([json.dumps(msg) for msg in messages])
+                asyncio.run(relay.handle_client(ws))
+                return [json.loads(raw) for raw in ws.sent]
+
+            def get_history(req_id):
+                return {"type": "get_history", "pane_id": pane_id, "limit": 200,
+                        "chat_target": chat_target, "include_tools": True, "request_id": req_id}
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay.backends, "get_pane_meta",
+                                   return_value={"chat_target": chat_target, "session_ref": ref}), \
+                 mock.patch.object(relay.backends, "send_text_result",
+                                   return_value=relay.backends.Delivery.DELIVERED), \
+                 mock.patch.object(relay.transcript, "AGY_ROOTS", [tmp]), \
+                 mock.patch.object(relay.time, "monotonic", side_effect=lambda: clock[0]):
+                roundtrip(get_history(1))
+                roundtrip({"type": "agent_prompt", "pane_id": pane_id, "text": "continue",
+                           "host": "local", "pane_kind": "agent", "chat_target": chat_target,
+                           "request_id": "web-repeat-1"})
+                after_fresh = roundtrip(get_history(2))[-1]
+                self.assertEqual([m["text"] for m in after_fresh["messages"] if m.get("queued")],
+                                 ["continue"])
+
+                clock[0] += 120.0
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "step_index": 215, "type": "USER_INPUT", "created_at": earlier_iso,
+                        "content": "<USER_REQUEST>\nping\n</USER_REQUEST>",
+                    }) + "\n")
+                roundtrip({"type": "agent_prompt", "pane_id": pane_id, "text": "ping",
+                           "host": "local", "pane_kind": "agent", "chat_target": chat_target,
+                           "request_id": "script-after-gap"})
+                after_stale = roundtrip(get_history(3))[-1]
+                self.assertEqual([m["text"] for m in after_stale["messages"] if m.get("queued")],
+                                 ["continue", "ping"])
+
+    def test_pending_prompts_expire_during_background_idle_polls_without_resurrecting(self):
+        pane_id = "w0:p1"
+        session_id = "1b3d9f8a-2c4e-4a6b-8d0f-112233445566"
+        with loaded_relay() as relay:
+            clock = [1000.0]
+            agent = {"pane_id": pane_id, "host": "local", "agent": "agy", "status": "working",
+                     "session": {"kind": "id", "value": session_id}}
+            relay.pane_session_map[pane_id] = agent["session"]
+
+            def ws_roundtrip(msg):
+                ws = _FakeWebSocket([json.dumps(msg)])
+                asyncio.run(relay.handle_client(ws))
+                return [json.loads(raw) for raw in ws.sent]
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "prompt_delivery", return_value=relay.backends.Delivery.DELIVERED), \
+                 mock.patch.object(relay.transcript, "history", return_value={"messages": [], "total": 0}), \
+                 mock.patch.object(relay.time, "monotonic", side_effect=lambda: clock[0]):
+                relay.update_pane_maps([dict(agent)], [])
+                ws_roundtrip({"type": "agent_prompt", "pane_id": pane_id, "text": "/compact",
+                              "request_id": "q-slash"})
+                ws_roundtrip({"type": "agent_prompt", "pane_id": pane_id, "text": "follow up",
+                              "request_id": "q-follow"})
+
+                relay.update_pane_maps([{**agent, "status": "idle"}], [])
+                clock[0] += 10.0
+                relay.update_pane_maps([{**agent, "status": "idle"}], [])
+                self.assertEqual([e["text"] for e in relay.pending_agent_prompts[pane_id]], ["follow up"])
+                clock[0] += 15.0
+                relay.update_pane_maps([{**agent, "status": "idle"}], [])
+                self.assertNotIn(pane_id, relay.pending_agent_prompts)
+
+                relay.update_pane_maps([{**agent, "status": "working"}], [])
+                hist = ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 1})[-1]
+                self.assertEqual([m for m in hist["messages"] if m.get("queued")], [])
+
+    def test_pane_returning_to_shell_clears_pending_prompts_and_baseline(self):
+        pane_id = "w0:p1"
+        session_id = "1b3d9f8a-2c4e-4a6b-8d0f-112233445566"
+        with loaded_relay() as relay:
+            agent = {"pane_id": pane_id, "host": "local", "agent": "agy", "status": "working",
+                     "session": {"kind": "id", "value": session_id}}
+            relay.pane_session_map[pane_id] = agent["session"]
+
+            def ws_roundtrip(msg):
+                ws = _FakeWebSocket([json.dumps(msg)])
+                asyncio.run(relay.handle_client(ws))
+                return [json.loads(raw) for raw in ws.sent]
+
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "prompt_delivery", return_value=relay.backends.Delivery.DELIVERED), \
+                 mock.patch.object(relay.transcript, "history", return_value={"messages": [], "total": 0}):
+                relay.update_pane_maps([dict(agent)], [])
+                ws_roundtrip({"type": "get_history", "pane_id": pane_id, "request_id": 1})
+                ws_roundtrip({"type": "agent_prompt", "pane_id": pane_id, "text": "before exit",
+                              "request_id": "q-exit"})
+                self.assertIn(pane_id, relay.pending_agent_prompts)
+                self.assertIn(pane_id, relay.last_history_user_uuids)
+                relay.update_pane_maps([], [{"pane_id": pane_id, "host": "local"}])
+                self.assertNotIn(pane_id, relay.pending_agent_prompts)
+                self.assertNotIn(pane_id, relay.last_history_user_uuids)
+
 
 class HerdrLocalProbeTests(unittest.TestCase):
     def test_list_panes_from_host_probes_local_opencode_and_marks_multi_pane_ambiguous(self):
@@ -6081,6 +6363,8 @@ class HerdrLocalProbeTests(unittest.TestCase):
                  "cwd": "/repo/shared", "terminal_title_stripped": ""},
                 {"pane_id": "w1:p3", "agent": "opencode", "agent_status": "idle",
                  "cwd": "/repo/shared", "terminal_title_stripped": ""},
+                {"pane_id": "w1:p4", "agent_status": "unknown", "cwd": "/repo/solo",
+                 "agent_session": {"agent": "opencode", "kind": "id", "value": "ses_old"}},
             ]
             listing = json.dumps({"result": {"panes": panes}})
             probe_calls = []

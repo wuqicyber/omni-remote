@@ -473,7 +473,7 @@ class WebUploadTests(_UploadPage, unittest.TestCase):
         self.page.evaluate("() => __open(1)")
         self.assertEqual(self.status(), "syncing…")
         self.advertise()
-        self.assertEqual(self.status(), "live")
+        self.assertEqual(self.status(), "Relay connected")
         self.assertEqual(self.wait_uploads(1)[0]["type"], "upload_start")
         self.assertIsNone(self.notice())
         self.drive()

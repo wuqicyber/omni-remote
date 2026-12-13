@@ -398,6 +398,40 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
         self.assertNotIn("--unwrap", run.call_args_list[0].args[0])
         self.assertIn("--unwrap", run.call_args_list[1].args[0])
 
+    def test_rex_screen_reads_request_only_the_active_area(self):
+        mod = load_backends()
+        meta = {"backend": "rex", "raw_id": "block:1", "session_id": "session:1"}
+        schema = _proc(json.dumps({"args_schema": {"properties": {"area": {}}}}))
+        for source, read_format, fmt, unwrap in (
+            ("visible", "ansi", "vt", False), ("detection", "text", "text", True),
+        ):
+            with self.subTest(source=source), \
+                 mock.patch.object(mod, "get_pane_meta", return_value=meta), \
+                 mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=[
+                     schema, _proc(json.dumps({"content": "first\r\nsecond\r\n"})),
+                 ]) as run:
+                self.assertEqual(mod.read_pane_output("rex:block:1", 1, read_format, source=source),
+                                 "second")
+                _, call = run.call_args_list
+                argv = call.args[0]
+                self.assertEqual(argv[:-1], ["rex", "--autostart=false", "block", "call", "-s",
+                                            "session:1", "-b", "block:1", "format"])
+                self.assertEqual(json.loads(argv[-1]), {
+                    "area": {"from": {"tag": "active", "x": 0, "y": 0}},
+                    "format": fmt, "trim": True, "unwrap": unwrap,
+                })
+
+    def test_rex_screen_reads_do_not_capture_when_area_is_unavailable(self):
+        mod = load_backends()
+        meta = {"backend": "rex", "raw_id": "block:1"}
+        with mock.patch.object(mod, "get_pane_meta", return_value=meta), \
+             mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+             mock.patch.object(mod, "_run_cmd", return_value=_proc('{"args_schema":{"properties":{}}}')) as run:
+            self.assertEqual(mod.read_pane_output("rex:block:1", source="visible"), "")
+            run.assert_called_once_with(["rex", "--autostart=false", "api", "describe",
+                                         "com.superlogical.terminal.format", "--json"], timeout=3.0)
+
     def test_relay_routes_rex_and_hc_ids_and_passes_valid_id(self):
         with loaded_relay() as relay:
             self.assertTrue(relay.valid_id("hc:t1"))
@@ -407,7 +441,8 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
             with mock.patch.object(relay.backends, "read_pane_output", return_value="hello from rex") as read_mock:
                 out = relay.read_pane("rex:block:01a1ecaf-07ab-7a93-bd98-9cea0233f8e9")
             self.assertEqual(out, "hello from rex")
-            read_mock.assert_called_once()
+            read_mock.assert_called_once_with("rex:block:01a1ecaf-07ab-7a93-bd98-9cea0233f8e9",
+                                              lines=100, read_format="text", source="detection")
 
     def test_hc_double_enter_guard_suppresses_immediate_duplicate_enter(self):
         mod = load_backends()

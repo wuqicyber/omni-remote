@@ -1,14 +1,17 @@
 // The jump dialog searches the last snapshot, not the filtered Inbox or Spaces list.
 const paneSearchDialog = document.getElementById('paneSearchDialog');
+const paneSearchButton = document.getElementById('paneSearchButton');
 const paneSearchInput = document.getElementById('paneSearchInput');
 const paneSearchResults = document.getElementById('paneSearchResults');
 let paneSearchSignature = '';
 let paneSearchBackdropDown = false;
 let paneSearchComposing = false;
 let paneSearchImeEndedAt = -Infinity;
+let paneSearchOpener = null;
 
-function openPaneSearch() {
+function openPaneSearch(opener = paneSearchButton) {
   if (paneSearchDialog.open) return;
+  paneSearchOpener = opener;
   paneSearchDialog.returnValue = '';
   paneSearchBackdropDown = false;
   paneSearchComposing = false;
@@ -58,19 +61,28 @@ function paneSearchGroups(terms) {
       const source = sourceOf(pane);
       const {label, short} = paneSearchSource(source);
       const project = names.get(agentWorkspaceKey(pane)) || pane.workspace_label || pane.project;
-      const name = pane.label || pane.title || (!pane.agent && shortCwd(pane)) || id;
-      if (!matches([name, pane.title, project, pane.workspace_label, pane.project, pane.agent,
+      const name = pane.agent ? sessionTaskTitle(pane) : pane.label || pane.title || shortCwd(pane) || id;
+      const status = pane.agent ? sessionStatusLabel(pane) : '';
+      if (!matches([name, pane.label, pane.title, project, pane.workspace_label, pane.project, pane.agent, status,
         pane.cwd, id, host, hostLabel(host), source, label, short])) continue;
       const key = JSON.stringify([group, host, id]);
       if (seen.has(key)) continue;
       seen.add(key);
       const unavailable = ambiguous.has(id);
-      const meta = [label, hostLabel(host), unavailable && tr('Several hosts use this pane ID.'),
-        project !== name && project, pane.agent, name !== id && id].filter(Boolean).join(' · ');
-      results.push({key, id, host, name, meta, unavailable});
+      const meta = [unavailable && tr('Several hosts use this pane ID.'), project !== name && project,
+        pane.agent, label, hostLabel(host), (pane.label && pane.label !== name) ? pane.label : (name !== id && id)]
+        .filter(Boolean).join(' · ');
+      results.push({key, id, host, name, meta, status, unavailable});
     }
     return results;
   };
+
+  if (!terms.length) {
+    const lastActivity = pane => Math.max(pane.last_seen_at || 0, pane.last_active_at || 0);
+    const recent = [...agents, ...shellPanes].sort((a, b) => lastActivity(b) - lastActivity(a));
+    const available = panes(recent, 'recent').filter(entry => !entry.unavailable).slice(0, 6);
+    return available.length ? [['recent', tr('Recent'), available]] : [];
+  }
 
   const projects = [];
   for (const row of rows) {
@@ -121,7 +133,7 @@ function activatePaneSearchResult(group, entry) {
 function renderPaneSearch() {
   if (!paneSearchDialog.open) return;
   const query = paneSearchInput.value.trim().toLowerCase();
-  const groups = query ? paneSearchGroups(query.split(/\s+/)) : [];
+  const groups = paneSearchGroups(query ? query.split(/\s+/) : []);
   const empty = groups.length ? '' : tr(query
     ? 'No matching agents, terminals or projects.' : 'Search agents, terminals and projects.');
   const signature = JSON.stringify([groups, empty]);
@@ -152,7 +164,14 @@ function renderPaneSearch() {
       name.textContent = entry.name;
       meta.className = 'pane-search-meta';
       meta.textContent = entry.meta;
-      button.append(name, meta);
+      button.append(name);
+      if (entry.status) {
+        const status = document.createElement('span');
+        status.className = 'pane-search-state';
+        status.textContent = entry.status;
+        button.append(status);
+      }
+      button.append(meta);
       button.addEventListener('click', () => activatePaneSearchResult(group, entry));
       if (entry.key === focusedKey && !button.disabled) refocus = button;
       section.append(button);
@@ -186,10 +205,10 @@ paneSearchDialog.addEventListener('click', event => {
   paneSearchBackdropDown = false;
 });
 paneSearchDialog.addEventListener('close', () => {
-  // Escape uses the dialog's native cancel path. Restore the list trigger only on dismissal;
+  // Escape uses the dialog's native cancel path. Restore the opener only on dismissal;
   // the browser delivers close asynchronously and by then a selected pane may already be open.
   if (!paneSearchDialog.open && paneSearchDialog.returnValue !== 'selected') {
-    document.getElementById('paneSearchButton').focus({preventScroll: true});
+    (paneSearchOpener?.isConnected ? paneSearchOpener : paneSearchButton).focus({preventScroll: true});
   }
 });
 paneSearchInput.addEventListener('input', renderPaneSearch);
@@ -198,16 +217,36 @@ paneSearchInput.addEventListener('compositionend', () => {
   paneSearchComposing = false;
   paneSearchImeEndedAt = Date.now();
 });
-paneSearchInput.addEventListener('keydown', event => {
+paneSearchDialog.addEventListener('keydown', event => {
   if (paneSearchComposing || event.isComposing || event.keyCode === 229) return;
-  if (event.key === 'Escape') {
+  const fromInput = event.target === paneSearchInput;
+  if (fromInput && event.key === 'Escape') {
     // Some browsers clear a type=search field on Escape. Use the dialog's cancel path instead.
     event.preventDefault();
     if (paneSearchDialog.requestClose) paneSearchDialog.requestClose();
     else closePaneSearch();
     return;
   }
-  if (event.key !== 'Enter' || Date.now() - paneSearchImeEndedAt < 80) return;
+  if ((fromInput || paneSearchResults.contains(event.target))
+      && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    const results = [...paneSearchResults.querySelectorAll('button:enabled')];
+    if (!results.length) return;
+    event.preventDefault();
+    const down = event.key === 'ArrowDown';
+    const next = fromInput ? (down ? 0 : results.length - 1) : results.indexOf(event.target) + (down ? 1 : -1);
+    (results[next] || paneSearchInput).focus();
+    return;
+  }
+  if (!fromInput || event.key !== 'Enter' || Date.now() - paneSearchImeEndedAt < 80) return;
   event.preventDefault();
-  if (paneSearchInput.value.trim()) paneSearchResults.querySelector('button:enabled')?.click();
+  paneSearchResults.querySelector('button:enabled')?.click();
+});
+
+document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey
+      || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return;
+  if (!paneSearchDialog.open && document.querySelector('dialog[open]')) return;
+  event.preventDefault();
+  if (paneSearchDialog.open) paneSearchInput.focus();
+  else openPaneSearch(document.activeElement === document.body ? paneSearchButton : document.activeElement);
 });

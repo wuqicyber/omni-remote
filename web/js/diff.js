@@ -71,7 +71,7 @@ function handleMessage(msg) {
       questionError = {pane_id: msg.pane_id, option: msg.option || '', message: msg.message || '', at: Date.now()};
     }
     switchingSession = false;
-    render();
+    render({fromRelay: true});
     return;
   }
   if (msg.type === 'agents') {
@@ -138,7 +138,7 @@ function handleMessage(msg) {
       resetHistoryDisclosures();
       openHistory(!wasConversation);
     }
-    render();
+    render({fromRelay: true});
     openPendingPane();
     openLaunchedPane();
     if (reconnectingPane && activePane === reconnectingPane && pane) mirrorTick();
@@ -156,7 +156,7 @@ function handleMessage(msg) {
     }
     prevStatuses[update.pane_id] = update.status;
     if (update.pane_id === activePane) refreshForLayoutChange(paneById(activePane));
-    render();
+    render({fromRelay: true});
   }
   else if (msg.type === 'blocked') {
     const a = agents.find(x => x.pane_id === msg.pane_id);
@@ -182,7 +182,7 @@ function handleMessage(msg) {
       timeline.unshift({project: msg.project, agent: msg.agent, status: 'blocked', time: new Date()});
       if (timeline.length > 100) timeline.pop();
     }
-    render();
+    render({fromRelay: true});
     if (msg.pane_id===activePane) openTerminal(activePane);
   } else if (msg.type === 'pane_content' && msg.pane_id === activePane) {
     receivePaneRead(msg);

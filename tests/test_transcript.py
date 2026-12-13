@@ -1344,6 +1344,36 @@ class AgyTests(unittest.TestCase):
                 "no-log",
             )
 
+    def test_history_user_turns_out_collects_user_turns_outside_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / SESSION / ".system_generated" / "logs" / "transcript_full.jsonl"
+            log.parent.mkdir(parents=True)
+            rows = [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-12T08:00:00Z",
+                 "content": "<USER_REQUEST>\nearlier prompt\n</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-12T08:00:05Z",
+                 "content": "reply 1"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-12T08:00:10Z",
+                 "content": "reply 2"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-12T08:00:15Z",
+                 "content": "reply 3"},
+            ]
+            log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            collected = []
+            with mock.patch.object(transcript, "AGY_ROOTS", [tmp]):
+                body = transcript.history(
+                    {"agent": "agy", "kind": "id", "value": SESSION},
+                    limit=2,
+                    user_turns_out=collected,
+                )
+            self.assertEqual([m["uuid"] for m in body["messages"]], ["step-2", "step-3"])
+            self.assertEqual([m["uuid"] for m in collected], ["step-0"])
+            self.assertEqual(collected[0]["text"], "earlier prompt")
+            self.assertEqual(
+                set(body.keys()),
+                {"messages", "total", "has_more", "title", "agent", "file_truncated", "unavailable"},
+            )
+
 
 def _create_opencode_db(path):
     conn = sqlite3.connect(path)

@@ -15,7 +15,7 @@ Captured from the current Omni web app in dark mode using synthetic data (`390 �
 | Unified Inbox (`TUI` · `CORE` · `REX`) | Chat Bubble Mode (Diffs & Working State) | Spaces, Pane Map & Launch |
 |:--:|:--:|:--:|
 | <img src="public/omni-mobile-inbox.png" alt="Phone Inbox showing Herdr TUI, Herdr Core, and Rex agents grouped by Needs You, Ready Unseen, Working, and Recent" width="260"> | <img src="public/omni-mobile-chat.png" alt="Phone Chat Bubble Mode showing user prompt bubble, collapsed tool group, expanded edit_file code diff, assistant markdown reply with code copy header, and live Working indicator" width="260"> | <img src="public/omni-mobile-spaces.png" alt="Phone Spaces view showing Rex project tabs, local New terminal and Run a command buttons, and interactive tiled pane map" width="260"> |
-| Triage **Needs You**, **Ready · Unseen**, **Working**, and **Recent** across all runtimes with source badges and space filter chips. | Switch between **Chat** and **Terminal** on any pane. Read structured bubbles, collapsible tool groups, inline `+`/`−` diffs, and live **Working** status. | Drill into projects by tab, tap panes in the live **Pane map**, and start local terminals or custom commands without stealing desktop focus. |
+| Triage **Needs You**, **Ready · Unseen**, **Working**, and **Recent** across all runtimes with task titles and source badges. | Switch between **Chat** and **Terminal** on any pane. Read structured bubbles, collapsible tool groups, inline `+`/`−` diffs, and live **Working** status. | Drill into projects by tab, tap panes in the live **Pane map**, and start local terminals or custom commands without stealing desktop focus. |
 
 ### Tablet (`1024 × 740` two-column layout)
 
@@ -61,7 +61,7 @@ Omni turns terminal coding agents into a mobile-native chat interface without re
 ### Unified Multi-Runtime Inbox & Triage
 
 - **Priority buckets:** surfaces agents in **Needs You** (blocked on approval or question), **Ready · Unseen** (finished work you haven't viewed), **Working**, and **Recent** order.
-- **Runtime clarity:** every card and session header carries a `TUI`, `CORE`, or `REX` source badge so panes from different multiplexers are never confused. Filter by runtime from the **Sources** menu or by project from the **Spaces** chip strip.
+- **Runtime clarity:** every card and session header carries a `TUI`, `CORE`, or `REX` source badge so panes from different multiplexers are never confused. Use **Filters** to narrow the list by space and runtime.
 - **Quick actions:** pin important panes (`★`), mark completed runs as read, search across agents, projects, hosts, and runtimes, or swipe a row to reveal **Send Esc** (confirmation-safe — swiping only reveals the button and never interrupts accidentally).
 
 ### Spaces, Tiled Pane Map & Local Launch

@@ -15,7 +15,7 @@
 <meta name="theme-color" content="#f5f5f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
 <!-- Blocking, before the stylesheet: restore a saved appearance before the first paint. -->
-<script src="js/i18n.js?v=chat-opt-2"></script>
+<script src="js/i18n.js?v=inbox-1"></script>
 <script src="js/theme.js?v=themes-1"></script>
 <link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
 <link rel="icon" type="image/svg+xml" href="/logo.svg">
@@ -27,20 +27,20 @@ import { play, bind } from './js/cuelume.js';
 window.cue = play;
 document.addEventListener('DOMContentLoaded', () => bind());
 </script>
-<link rel="stylesheet" href="app.css?v=chat-opt-1">
+<link rel="stylesheet" href="app.css?v=inbox-1">
 </head>
 <body>
 
 <div class="header">
-  <span class="dot" id="statusDot"></span>
+  <span class="dot" id="statusDot" aria-hidden="true"></span>
   <h1>omni</h1>
-  <span id="connLabel" style="font-size:0.65rem;font-weight:500"></span>
+  <span id="connLabel" role="status"></span>
   <span class="session-picker" id="sessionPicker" style="display:none">
     <button id="sessionSelector" onclick="toggleSessionMenu()" aria-haspopup="listbox"
             aria-expanded="false" aria-label="Switch herdr session"></button>
     <div id="sessionMenu" role="listbox" aria-label="herdr sessions"></div>
   </span>
-  <span id="agentCount" style="font-size:0.7rem;color:var(--muted);margin-left:auto"></span>
+  <span id="agentCount"></span>
   <button onclick="toggleTimeline()" aria-label="Timeline"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></button>
   <button onclick="toggleSettings()" aria-label="Settings"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
 </div>
@@ -137,20 +137,38 @@ document.addEventListener('DOMContentLoaded', () => bind());
         <button type="button" id="navModeInbox" aria-pressed="true" onclick="setNavMode('inbox')"><span data-i18n="Inbox">Inbox</span><span class="mode-badge" style="display:none"></span></button>
         <button type="button" id="navModeSpaces" aria-pressed="false" onclick="setNavMode('spaces')"><span data-i18n="Spaces">Spaces</span><span class="mode-count"></span></button>
       </div>
-      <button type="button" id="paneSearchButton" class="pane-search-trigger" onclick="openPaneSearch()" aria-haspopup="dialog" aria-label="Jump to a session" title="Jump to a session">
+      <button type="button" id="paneSearchButton" class="pane-search-trigger" onclick="openPaneSearch()" aria-haspopup="dialog" aria-label="Jump to a session" title="Jump to a session" aria-keyshortcuts="Meta+K Control+K">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
         <span data-i18n="Search…">Search…</span>
       </button>
-      <select id="sourceFilter" aria-label="Filter by runtime source" onchange="setSourceFilter(this.value)" hidden>
-        <option value="all" data-i18n="Sources">Sources</option>
-        <option value="rex">Rex</option>
-        <option value="herdr-core">Herdr App</option>
-        <option value="herdr">Herdr TUI</option>
-      </select>
+      <button type="button" id="omniFilterButton" onclick="openOmniFilters()" aria-haspopup="dialog" data-i18n="Filters">Filters</button>
+    </div>
+    <div class="omni-filter-summary" id="omniFilterSummary" hidden>
+      <span id="omniFilterLabel"></span>
+      <button type="button" onclick="setOmniFilters('all')" data-i18n="Clear filters">Clear filters</button>
     </div>
   </div>
   <div class="agents" id="agents"></div>
 </div>
+
+<dialog id="omniFilterDialog" aria-labelledby="omniFilterTitle">
+  <form method="dialog">
+    <h2 id="omniFilterTitle" data-i18n="Filters">Filters</h2>
+    <label for="spaceFilter" data-i18n="Space">Space</label>
+    <select id="spaceFilter"></select>
+    <label for="sourceFilter" data-i18n="Source">Source</label>
+    <select id="sourceFilter">
+      <option value="all" data-i18n="All sources">All sources</option>
+      <option value="rex">Rex</option>
+      <option value="herdr-core">Herdr App</option>
+      <option value="herdr">Herdr TUI</option>
+    </select>
+    <div class="omni-filter-actions">
+      <button value="cancel" data-i18n="Cancel">Cancel</button>
+      <button id="applyOmniFilters" value="apply" data-i18n="Apply filters">Apply filters</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="paneSearchDialog" aria-labelledby="paneSearchTitle">
   <div class="pane-search-header">
@@ -350,16 +368,16 @@ document.addEventListener('DOMContentLoaded', () => bind());
 </div>
 <div id="omniToast" class="omni-toast" role="status" aria-live="polite" style="display:none"></div>
 
-<script src="js/state.js?v=codex-mobile-2"></script>
+<script src="js/state.js?v=inbox-1"></script>
 <script src="js/markdown.js?v=chat-opt-1"></script>
-<script src="js/diff.js?v=chat-opt-1"></script>
-<script src="js/triage.js"></script>
-<script src="js/omni.js?v=codex-mobile-2"></script>
-<script src="js/spaces.js?v=omni-launch-1"></script>
-<script src="js/cards.js?v=chat-opt-1"></script>
-<script src="js/pane-search.js"></script>
-<script src="js/mirror.js?v=chat-opt-1"></script>
-<script src="js/chat.js?v=chat-opt-2"></script>
+<script src="js/diff.js?v=inbox-1"></script>
+<script src="js/triage.js?v=inbox-1"></script>
+<script src="js/omni.js?v=inbox-1"></script>
+<script src="js/spaces.js?v=inbox-1"></script>
+<script src="js/cards.js?v=inbox-1"></script>
+<script src="js/pane-search.js?v=inbox-1"></script>
+<script src="js/mirror.js?v=inbox-1"></script>
+<script src="js/chat.js?v=queue-refresh-1"></script>
 <script src="js/upload.js?v=codex-mobile-2"></script>
 <script src="js/replies.js?v=chat-opt-1"></script>
 <script src="js/nav.js"></script>

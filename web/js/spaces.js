@@ -55,16 +55,16 @@ function selectionInside(el) {
   return false;
 }
 
-function render() {
+function render({fromRelay = false} = {}) {
   const fAgents = typeof filteredAgents === 'function' ? filteredAgents() : agents;
   const fShells = typeof filteredShellPanes === 'function' ? filteredShellPanes() : shellPanes;
-  const totalCount = fAgents.length + fShells.length;
   document.getElementById('agentCount').textContent = fAgents.length
-    ? `${fAgents.length}` : (totalCount ? `${totalCount}` : '');
+    ? tr(fAgents.length === 1 ? '{count} session' : '{count} sessions', {count: fAgents.length})
+    : fShells.length ? tr(fShells.length === 1 ? '{count} terminal' : '{count} terminals', {count: fShells.length}) : '';
   const rows = workspaceRows();
   const visiblePanes = [...fAgents, ...fShells];
   const projects = spaceDirectoryRows(rows, visiblePanes);
-  renderOmniBar(projects.length, fAgents);
+  renderOmniBar(rows, projects.length, fAgents);
   rebuildNameMaps(rows);
   // A terminal that appears or goes away beside the open pane changes the strips, and this is every
   // path a snapshot arrives by. Cheap: two arrays already in hand, at most eight chips. After the
@@ -78,6 +78,11 @@ function render() {
   // Checked here rather than at the top of render(), so the name maps and the sibling strips still
   // track the truth while the list itself holds still.
   if (selectionInside(list)) return;
+  if (fromRelay && !activeWorkspace && activeNavMode === 'inbox' && inboxInteractionActive()) {
+    inboxRenderPending = true;
+    return;
+  }
+  inboxRenderPending = false;
   const focusedAction = document.activeElement?.dataset.inboxAction;
   const focusedRow = focusedAction && document.activeElement.closest('[data-inbox-row]')?.dataset.inboxRow;
   const strips = chipStripScroll(list);
@@ -146,8 +151,9 @@ function renderHerd(rows, occupied) {
       // Nothing at all is the case that has a REASON worth printing -- mid-switch, or pointed at
       // a session that is not running -- so it goes through emptyStateHtml rather than repeating
       // its default here.
-      : (spaces.workspaces.length ? `<div class="empty">${tr('No agents running.')}</div>`
-                                  : emptyStateHtml());
+      : activeWorkspaceFilter || activeSource !== 'all'
+        ? `<div class="empty">${tr('No sessions match these filters.')}</div>`
+        : spaces.workspaces.length ? `<div class="empty">${tr('No agents running.')}</div>` : emptyStateHtml();
   }
   return html;
 }
@@ -179,11 +185,16 @@ function renderSpaceView() {
     + tabStrip(place) + renderTabLaunch(place);
   const groups = groupPanesByTab(activeWorkspace);
   const shown = activeTab ? groups.filter(g => g.key === activeTab) : groups;
+  if (!activeTab && !groups.some(g => g.panes.length)) {
+    const hiddenPanes = Number(place?.pane_count) > 0;
+    return html + `<div class="empty">${tr('No sessions or terminals to display in this space.')}`
+      + (hiddenPanes ? ` <span>${tr('The relay is not listing the panes in this space.')}</span>` : '') + '</div>';
+  }
   for (const g of shown) {
     if (!activeTab) html += tabHeading(g);
     html += renderTabMap(g);
     html += g.panes.length
-      ? g.panes.map(p => p.agent ? agentCard(p, 'tab') : shellCard(p, 'tab')).join('')
+      ? g.panes.map(p => p.agent ? agentCard(p, 'tab') : shellCard(p)).join('')
       // A freshly created tab holds one shell the relay may not have listed yet, and an empty tab is
       // a real thing to see rather than an absence to hide.
       : `<div class="empty-tab">${tr('(empty tab)')}</div>`;
@@ -477,7 +488,13 @@ function bindRowHandlers() {
   document.querySelectorAll('[data-pane-id]').forEach(el => {
     const id = el.dataset.paneId;
     const name = el.dataset.agentName;
-    activateOn(el, () => openTerminal(id));
+    const inboxRow = el.closest('[data-inbox-row]');
+    activateOn(el, () => {
+      if (!inboxRow) { openTerminal(id); return; }
+      const pane = agents.find(a => inboxKey(a) === inboxRow.dataset.inboxRow);
+      closeInboxActions();
+      openTabPane(pane);
+    });
     setupLongPress(el, 'agent', id, name);
   });
   document.querySelectorAll('[data-tab-map]').forEach(el => activateOn(el, () => {
@@ -502,6 +519,7 @@ function activateOn(el, run) {
 
 function selectWorkspace(key) {
   activeNavMode = 'spaces';
+  if (activeWorkspaceFilter && activeWorkspaceFilter !== key) activeWorkspaceFilter = '';
   activeWorkspace = key; activeTab = null; tabMapSelection = null; inboxOpenKey = null;
   render();
 }

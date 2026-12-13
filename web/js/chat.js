@@ -372,7 +372,8 @@ function receiveHistory(msg) {
       history_.turns = incoming;
     } else if (incoming.length) {
       const incomingIds = new Set(incoming.map(t => t.uuid));
-      const keptOlder = history_.turns.filter(t => !incomingIds.has(t.uuid));
+      // Only the latest reply represents the current queue.
+      const keptOlder = history_.turns.filter(t => !t.queued && !incomingIds.has(t.uuid));
       history_.turns = keptOlder.concat(incoming);
     }
   } else if (older) {
@@ -381,7 +382,6 @@ function receiveHistory(msg) {
   } else {
     history_.turns = incoming;
   }
-  if (!older) reconcileLocalQueuedTurns(history_.turns);
   renderChatActivity();
   const title = (msg.title || '').trim();
   document.getElementById('historyTitle').textContent = title || document.getElementById('termTitle').textContent;
@@ -590,10 +590,76 @@ function turnStamp(ts) {
   return stamp;
 }
 
+let agyQueueKey = null;
+const agyQueueEvidence = new Map();
+
+function reconcileAgyQueue(turns, local) {
+  const inferred = t => t.role === 'user' && t.queued && t.dismissible === true
+    && typeof t.uuid === 'string' && t.uuid.startsWith('pending-');
+  const loadedIds = new Set(turns.map(t => t.uuid).filter(Boolean));
+  for (const [uuid, evidence] of agyQueueEvidence) {
+    if (!loadedIds.has(uuid) && !loadedIds.has(evidence.acceptedUuid)) agyQueueEvidence.delete(uuid);
+  }
+  const baselines = new Map(local.map(t => [t.uuid, t.baselineUuids]));
+  const claimed = new Set([...agyQueueEvidence.values()].map(e => e.acceptedUuid).filter(Boolean));
+  const pending = [];
+  for (const t of turns) {
+    if (!inferred(t)) continue;
+    const held = agyQueueEvidence.get(t.uuid);
+    if (held?.acceptedUuid) continue;
+    const baseline = baselines.get(t.uuid) || held?.baseline;
+    if (baseline && !held) agyQueueEvidence.set(t.uuid, {baseline});
+    pending.push({uuid: t.uuid, text: t.truncated ? '' : normPromptText(t.text), ts: Date.parse(t.ts), baseline});
+  }
+  const canMatch = pending.length > 1 && pending.every(part => Number.isFinite(part.ts));
+  if (canMatch) pending.sort((a, b) => a.ts - b.ts);
+  for (const t of turns) {
+    if (!canMatch) break;
+    if (t.role !== 'user' || t.queued || t.truncated || !t.uuid || claimed.has(t.uuid)) continue;
+    const ts = Date.parse(t.ts);
+    if (!Number.isFinite(ts)) continue;
+    const text = normPromptText(t.text);
+    for (let start = 0; start + 1 < pending.length; start++) {
+      let combined = '';
+      for (let end = start; end < pending.length; end++) {
+        const part = pending[end];
+        if (!part.text || ts < part.ts - 5000
+            || part.baseline?.has(t.uuid) || agyQueueEvidence.get(part.uuid)?.acceptedUuid) break;
+        combined = combined ? `${combined} ${part.text}` : part.text;
+        if (combined === text && end > start) {
+          for (const entry of pending.slice(start, end + 1)) {
+            agyQueueEvidence.set(entry.uuid, {acceptedUuid: t.uuid});
+          }
+          claimed.add(t.uuid);
+          break;
+        }
+        if (!text.startsWith(`${combined} `)) break;
+      }
+      if (claimed.has(t.uuid)) break;
+    }
+  }
+  return turns.filter(t => !inferred(t) || !agyQueueEvidence.get(t.uuid)?.acceptedUuid);
+}
+
 function mergedHistoryTurns() {
   const base = history_.turns || [];
+  const key = paneById(activePane)?.agent === 'agy' ? replyTarget?.key : null;
+  if (key !== agyQueueKey) {
+    agyQueueKey = key;
+    agyQueueEvidence.clear();
+  }
+  const local = key ? pendingQueuedTurns.get(key) || [] : [];
   const extra = reconcileLocalQueuedTurns(base);
-  return {turns: extra.length ? base.concat(extra) : base, extraCount: extra.length};
+  let turns = extra.length ? base.concat(extra) : base;
+  if (key) {
+    turns = reconcileAgyQueue(turns, local);
+    if (extra.length) {
+      const remaining = extra.filter(t => !agyQueueEvidence.get(t.uuid)?.acceptedUuid);
+      if (!remaining.length) pendingQueuedTurns.delete(key);
+      else if (remaining.length !== extra.length) pendingQueuedTurns.set(key, remaining);
+    }
+  }
+  return {turns, turnCountDelta: turns.length - base.length};
 }
 
 function historyTurnNode(turn) {
@@ -810,8 +876,8 @@ function renderHistory() {
     count.textContent = '';
     return;
   }
-  const {turns, extraCount} = mergedHistoryTurns();
-  const totalCount = (history_.total || 0) + extraCount;
+  const {turns, turnCountDelta} = mergedHistoryTurns();
+  const totalCount = (history_.total || 0) + turnCountDelta;
   const needle = document.getElementById('historyFind').value.trim().toLowerCase();
   const shown = needle
     ? turns.filter(t => [t.text, t.target, t.result, t.output, t.diff]

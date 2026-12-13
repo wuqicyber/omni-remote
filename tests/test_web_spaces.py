@@ -94,7 +94,7 @@ def _shell(pane_id, workspace, tab, **extra):
 SNAPSHOT = {
     "type": "agents",
     "agents": [
-        # No operator label: its herd title is the SPACE label, not this per-pane `project`.
+        # No operator label: the pane ID is the fallback title and the space labels the context.
         _agent("wA:pH", "wA", "wA:t1", status="working", active=300, seen=300, order=1),
         _agent("wB:pH", "wB", "wB:t1", status="blocked", project="billing",
                active=500, seen=0, options=["Yes", "No"], order=4),
@@ -253,6 +253,31 @@ class WebTriageTests(unittest.TestCase, _Page):
         self.assertEqual((sent[0]["pane_id"], sent[0]["host"], sent[0]["keys"]),
                          ("wB:pH", "local", ["Escape"]))
 
+    def test_relay_moves_a_row_only_after_the_inbox_menu_closes(self):
+        row = self.page.locator('.inbox-row').filter(has=self.page.locator('[data-pane-id="wA:pH"]'))
+        before = row.bounding_box()
+        row.locator('.inbox-more').click()
+        self.assertEqual(row.bounding_box(), before)
+        self.page.evaluate("""() => handleMessage({type: 'agent_update', agent: {
+            pane_id: 'wA:pH', status: 'blocked', last_active_at: Date.now()
+        }})""")
+        self.assertEqual(row.bounding_box(), before)
+        self.assertEqual(dict(self.sections())["Working"], ["wA:pH"])
+        self.page.keyboard.press('Escape')
+        self.assertIn("wA:pH", dict(self.sections())["Needs you"])
+        self.assertFalse(self.page.locator('.inbox-actions').count())
+
+    def test_relay_waits_for_a_pointer_to_leave_the_inbox_row(self):
+        card = self.page.locator('[data-pane-id="wA:pH"]')
+        rect = card.bounding_box()
+        card.dispatch_event('pointerdown', {"bubbles": True, "button": 0, "isPrimary": True, "pointerId": 7})
+        self.page.evaluate("""() => handleMessage({type: 'agent_update', agent: {
+            pane_id: 'wA:pH', status: 'blocked', last_active_at: Date.now()
+        }})""")
+        self.assertEqual(card.bounding_box(), rect)
+        self.page.locator('body').dispatch_event('pointerup', {"bubbles": True, "pointerId": 7})
+        self.page.wait_for_selector('[data-pane-id="wA:pH"][data-bucket="needs"]')
+
     def test_ready_is_a_comparison_not_a_flag(self):
         """wE:pR and wE:pD are both `done`. What separates them is whether the relay saw the pane
         move after you last looked at it."""
@@ -382,8 +407,39 @@ class WebSpaceViewTests(unittest.TestCase, _Page):
 
     def setUp(self):
         self.page.evaluate("""s => {
-          activeNavMode = 'inbox'; activeWorkspace = null; activeTab = null; handleMessage(s);
+          activeNavMode = 'inbox'; activeWorkspace = null; activeTab = null;
+          activeSource = 'all'; activeWorkspaceFilter = ''; handleMessage(s);
         }""", SNAPSHOT)
+
+    def filter(self, source="all", workspace=""):
+        self.page.locator('#omniFilterButton').click()
+        self.page.select_option('#sourceFilter', source)
+        self.page.select_option('#spaceFilter', workspace)
+        self.page.locator('#applyOmniFilters').click()
+        self.page.wait_for_selector('#omniFilterSummary', state='visible' if source != 'all' or workspace else 'hidden')
+
+    def test_mobile_filter_combines_source_and_space_and_can_be_cleared(self):
+        self.addCleanup(self.page.set_viewport_size, PHONE)
+        self.page.set_viewport_size({"width": 320, "height": PHONE["height"]})
+        self.assertFalse(self.page.locator('#agents [data-strip="spaces"]').is_visible())
+        self.assertEqual(self.page.evaluate('document.documentElement.scrollWidth'), 320)
+        self.filter('herdr', 'local|wB')
+        self.assertEqual(self.page.locator('#agents [data-pane-id]').count(), 1)
+        self.assertEqual(self.page.locator('#agentCount').text_content(), '1 session')
+        self.page.locator('#navModeSpaces').click()
+        self.assertEqual(self.page.locator('.space-group-head').get_attribute('data-ws-key'), 'local|wB')
+        self.page.get_by_role('button', name='Clear filters').click()
+        self.assertGreater(self.page.locator('.space-group-head').count(), 1)
+
+    def test_a_space_with_unlisted_panes_displays_one_explanation(self):
+        self.page.evaluate("""() => {
+          handleMessage({type: 'agents', agents, panes: shellPanes.filter(p => p.workspace_id !== 'wC'), spaces});
+        }""")
+        self.page.locator('#navModeSpaces').click()
+        self.page.locator('.space-group-head[data-ws-key="local|wC"]').click()
+        self.assertTrue(self.page.locator('[data-tab-key="local|wC:t1"]').is_visible())
+        self.assertEqual(self.page.locator('#agents > .empty').count(), 1)
+        self.assertIn('The relay is not listing the panes', self.page.locator('#agents > .empty').inner_text())
 
     def test_directory_is_a_summary_and_filter_keeps_runtime_distinctions(self):
         rex_pane = "rex:block:01a1ecaf-07ab-7a93-bd98-9cea0233f8e9"
@@ -397,7 +453,7 @@ class WebSpaceViewTests(unittest.TestCase, _Page):
           render();
         }""", rex_pane)
         self.assertEqual(self.page.locator('.chip[data-ws-key="local|hidden"]').count(), 0)
-        self.assertEqual(self.page.locator('[data-pane-id="wA:pH"] .card-age').inner_text(), "now")
+        self.assertEqual(self.page.locator('[data-pane-id="wA:pH"] .card-age').inner_text(), "Status updated just now")
 
         tabs = self.page.locator("#navModeSpaces")
         tabs.click()
@@ -407,7 +463,7 @@ class WebSpaceViewTests(unittest.TestCase, _Page):
         self.assertEqual(count.inner_text(), "6")
         self.assertIn("1 live", self.page.locator('.space-group-head[data-ws-key="local|wA"]').inner_text())
 
-        self.page.select_option("#sourceFilter", "rex")
+        self.filter('rex')
         self.assertEqual(self.page.locator(".space-group-head").count(), 1)
         self.assertEqual(count.inner_text(), "1")
         rex_space = self.page.locator('.space-group-head[data-ws-key="local|rex:work"]')
@@ -417,7 +473,7 @@ class WebSpaceViewTests(unittest.TestCase, _Page):
         self.assertEqual(shell.locator(".pane-project").inner_text(), "checkouts/ui")
         self.assertEqual(shell.locator(".meta").inner_text(), "zsh · #0233f8e9")
 
-        self.page.select_option("#sourceFilter", "all")
+        self.page.get_by_role('button', name='Clear filters').click()
         tabs.click()
         self.assertEqual(count.inner_text(), "6")
         self.page.locator('.space-group-head[data-ws-key="local|wA"]').click()
@@ -557,65 +613,31 @@ class WebPaneNamingTests(unittest.TestCase, _Page):
     def card(self, pane_id):
         return next(n for n in self.sequence() if n.get("id") == pane_id)
 
-    def test_the_herd_title_is_the_space_label_not_the_cwd_basename(self):
-        """The relay sets `project` to basename(cwd), which is a per-pane fact. What locates a piece
-        of work is the space's own label."""
-        self.assertEqual(self.card("wA:pH")["title"][0], "api")
-        self.assertEqual(self.card("wD:pH")["title"][0], "orphan")   # unlisted space, best guess
-
-    def test_the_tab_rides_the_title_as_its_own_span(self):
-        """Not a joined string: at 390px tail-truncating `space · tab` eats the tab, and the
-        characters that survive are the ones every row in that space shares."""
-        self.page.evaluate("""() => {
-          agents.find(a => a.pane_id === 'wA:pH').tab_id = 'wA:t2';
-          render();
-        }""")
-        self.assertEqual(self.card("wA:pH")["title"], ["api", " · ", "deploy"])
-        # And the separator's own spaces survive: they sit inside the span, and a flex container
-        # collapses them unless told not to -- the title rendered `api·deploy`.
-        self.assertIn(
-            " · ",
-            self.page.eval_on_selector('[data-pane-id="wA:pH"] .project', "e => e.innerText"))
-
-    def test_a_positional_tab_label_is_dropped_when_there_is_only_one_tab(self):
-        """herdr labels an unlabelled tab positionally, so `billing · 1` reads as a bug. With two or
-        more tabs the number stays -- weak, but the only thing telling two panes in one space apart."""
-        self.assertEqual(self.card("wB:pH")["title"], ["billing"])
-        self.page.evaluate("""() => {
-          spaces.tabs.push({tab_id: 'wB:t2', workspace_id: 'wB', label: '2', number: 2,
-                            focused: false, pane_count: 1, host: 'local'});
-          render();
-        }""")
-        self.assertEqual(self.card("wB:pH")["title"], ["billing", " · ", "1"])
-
-    def test_the_cwd_is_dropped_when_it_repeats_the_space(self):
-        """A space is almost always named after its directory, so this line spent itself repeating
-        line one -- `api` above `work/api`, row after row. What is left when everything drops out is
-        the pane id, because something has to separate two rows: measured on a real host, three
-        agents share one tab of one space whose directory IS the space's name, and all three read
-        `tuyaos-ai-qemu` with an empty second line."""
-        self.assertEqual(self.card("wA:pH")["meta"], "claude · wA:pH")
-        self.page.evaluate("""() => {
-          agents.find(a => a.pane_id === 'wA:pH').cwd = '/work/api/worktrees/hotfix';
-          render();
-        }""")
-        self.assertEqual(self.card("wA:pH")["meta"], "claude · worktrees/hotfix")
-
-    def test_a_name_leads_the_title_and_leaves_line_two_to_the_activity(self):
-        """The name still beats the cwd and the title -- it just does so from line one.
-
-        It used to lead line two, which put it on the same row as the harness and left the title
-        (`billing · 1`) saying nothing a sibling did not also say. Moving it up is what lets three
-        agents in one tab be told apart, and gives line two back to what the agent is doing.
-        """
+    def test_task_title_precedes_the_pane_name_with_space_and_source_as_context(self):
         self.page.evaluate("""() => {
           Object.assign(agents.find(a => a.pane_id === 'wA:pH'),
-                        {label: 'ingest rework', title: 'running tests'});
+                        {label: 'ingest rework', title: 'Running tests', tab_id: 'wA:t2'});
           render();
         }""")
-        card = self.card("wA:pH")
-        self.assertEqual(card["title"][-1], "ingest rework")
-        self.assertEqual(card["meta"], "claude · running tests")
+        card = self.page.locator('[data-pane-id="wA:pH"]')
+        self.assertEqual(card.locator(".pane-project").inner_text(), "Running tests")
+        self.assertEqual(card.locator(".card-context").inner_text(), "api · deploy")
+        self.assertIn("claude · TUI", card.locator(".meta").inner_text())
+        self.assertIn("ingest rework", card.get_attribute("aria-label"))
+        self.assertEqual(self.card("wD:pH")["title"], ["wD:pH"])
+        self.assertIn("orphan", self.card("wD:pH")["meta"])
+
+    def test_pending_rows_identify_the_context_of_a_known_question_or_approval(self):
+        card = self.page.locator('[data-pane-id="wB:pH"]')
+        self.page.evaluate("""() => handleMessage({type: 'blocked', pane_id: 'wB:pH',
+            interaction: 'multi_question', options: ['A', 'B']})""")
+        self.assertEqual(card.locator(".card-status").inner_text(), "Answer required")
+        self.page.evaluate("""() => handleMessage({type: 'blocked', pane_id: 'wB:pH',
+            options: ['yes, single permission', 'no (tab to edit)']})""")
+        self.assertEqual(card.locator(".card-status").inner_text(), "Approval required")
+        self.page.evaluate("""() => handleMessage({type: 'blocked', pane_id: 'wB:pH',
+            options: ['Continue', 'Stop']})""")
+        self.assertFalse(card.locator(".card-status").count())
 
     def test_what_a_pane_is_called_never_depends_on_scope(self):
         """`data-agent-name` prefills the rename dialog, so it carries the real thing in both views
@@ -632,27 +654,21 @@ class WebPaneNamingTests(unittest.TestCase, _Page):
         }""")
         self.assertEqual(self.card("wA:pH")["named"], "ingest")
 
-    def test_the_project_gives_up_width_before_the_tab_does(self):
-        """The whole reason line one is spans. Measured, not read off the CSS."""
-        # Through the snapshot, not through spaceNameByKey: render() rebuilds that map every time,
-        # which is the point of it existing.
+    def test_a_long_workspace_name_does_not_cover_the_agent_source(self):
         self.page.evaluate("""() => {
-          agents.find(x => x.pane_id === 'wA:pH').tab_id = 'wA:t2';
+          Object.assign(agents.find(a => a.pane_id === 'wA:pH'),
+                        {title: 'Running tests', last_active_at: Date.now() - 57_600_000});
           spaces.workspaces.find(w => w.workspace_id === 'wA').label =
             'a-very-long-workspace-name-that-cannot-possibly-fit-on-a-phone';
           render();
         }""")
-        boxes = self.page.evaluate("""() => {
-          const card = document.querySelector('[data-pane-id="wA:pH"]');
-          const w = sel => card.querySelector(sel).getBoundingClientRect().width;
-          return {project: w('.pane-project'), tab: w('.pane-tab'),
-                  tabText: card.querySelector('.pane-tab').textContent,
-                  clipped: card.querySelector('.pane-project').scrollWidth
-                           > card.querySelector('.pane-project').clientWidth + 1};
-        }""")
-        self.assertTrue(boxes["clipped"], "the project was not the part that gave up width")
-        self.assertEqual(boxes["tabText"], "deploy")
-        self.assertGreater(boxes["tab"], 20, "the tab was squeezed to nothing")
+        card = self.page.locator('[data-pane-id="wA:pH"]')
+        context = card.locator(".card-context")
+        self.assertTrue(context.evaluate("e => e.scrollWidth > e.clientWidth"))
+        self.assertEqual(card.locator(".src-badge").inner_text(), "TUI")
+        self.assertEqual(card.locator(".card-age").inner_text(), "Status updated 16h ago")
+        self.assertTrue(card.locator(".card-identity").evaluate(
+            "e => e.getBoundingClientRect().right <= e.parentElement.getBoundingClientRect().right"))
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -1429,7 +1445,9 @@ class WebStripScrollTests(unittest.TestCase):
 
     # ------------------------------------------------------------- the herd list
 
-    def test_the_spaces_strip_keeps_its_place_across_a_snapshot(self):
+    def test_the_desktop_spaces_strip_keeps_its_place_across_a_snapshot(self):
+        self.addCleanup(self.page.set_viewport_size, PHONE)
+        self.page.set_viewport_size({"width": 800, "height": PHONE["height"]})
         self.widen_spaces()
         moved = self.scroll_to_end('#agents [data-strip="spaces"]')
         self.snapshot()
@@ -1438,7 +1456,8 @@ class WebStripScrollTests(unittest.TestCase):
 
     def test_a_project_replaces_the_space_strip_with_a_breadcrumb_back_to_the_directory(self):
         self.widen_spaces()
-        self.page.get_by_role("button", name="infra-terraform").click()
+        self.page.locator("#navModeSpaces").click()
+        self.page.locator('.space-group-head[data-ws-key="local|wX3"]').click()
         location = self.page.get_by_role("navigation", name="Project location")
         self.assertIn("infra-terraform", location.inner_text())
         self.assertEqual(self.page.locator('#agents [data-strip="spaces"]').count(), 0)

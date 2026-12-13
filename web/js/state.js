@@ -38,8 +38,16 @@ const DEMO_RELAY = 'wss://herdr-remote-demo.yyrzrh5wfg.workers.dev';
 const isDemo = location.hostname.includes('herdr-demo.pages.dev');
 const isSelfRelay = !isDemo && !location.hostname.includes('pages.dev') && !location.hostname.includes('localhost');
 const savedUrl = localStorage.getItem('herdr_relay_url') || (isSelfRelay ? autoRelayUrl : (isDemo ? DEMO_RELAY : ''));
-const urlToken = new URLSearchParams(location.search).get('token');
-if (urlToken) localStorage.setItem('herdr_relay_token', urlToken);
+const _initParams = new URLSearchParams(location.search);
+const urlToken = _initParams.get('token');
+if (urlToken) {
+  localStorage.setItem('herdr_relay_token', urlToken);
+  _initParams.delete('token');
+  const nextQuery = _initParams.toString();
+  try {
+    history.replaceState(history.state, '', location.pathname + (nextQuery ? '?' + nextQuery : '') + location.hash);
+  } catch (e) {}
+}
 const savedToken = localStorage.getItem('herdr_relay_token') || '';
 document.getElementById('relayUrl').value = savedUrl;
 document.getElementById('relayToken').value = savedToken;
@@ -285,15 +293,20 @@ function connect() {
     ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
     ws.close();
   }
+  if (url !== wsRelayUrl) reconnectDelayMs = RECONNECT_BASE_MS;
   wsRelayUrl = url;
   setStatus('connecting');
-  // Append token as query param if stored separately
   const token = localStorage.getItem('herdr_relay_token');
   let wsUrl = url;
-  if (token) wsUrl += (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+  let sameOriginHttp = false;
+  try {
+    const parsed = new URL(url);
+    sameOriginHttp = (location.protocol === 'http:' || location.protocol === 'https:') && parsed.host === location.host;
+  } catch (e) {}
+  if (token && !sameOriginHttp) wsUrl += (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
   const sock = new WebSocket(wsUrl);
   ws = sock;
-  sock.onopen = () => { if (ws !== sock) return; setStatus('syncing'); if(window.cue) cue('ready');
+  sock.onopen = () => { if (ws !== sock) return; reconnectDelayMs = RECONNECT_BASE_MS; setStatus('syncing'); if(window.cue) cue('ready');
     resumeUploads();
     // Push: the relay's copy of this device's subscription can be stale (see push.js).
     if (typeof resyncPushSubscription === 'function') resyncPushSubscription(); };
@@ -303,9 +316,15 @@ function connect() {
   sock.onmessage = (e) => { if (ws !== sock) return; handleMessage(JSON.parse(e.data)); };
 }
 
+const RECONNECT_BASE_MS = 3000;
+const RECONNECT_MAX_MS = 60000;
+let reconnectDelayMs = RECONNECT_BASE_MS;
+
 function scheduleReconnect() {
   if (reconnectTimer) clearTimeout(reconnectTimer);
-  reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, 3000);
+  const delay = reconnectDelayMs;
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_MS);
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, delay);
 }
 
 // A backgrounded tab gets frozen on Android: the reconnect timer above never fires, so the page
@@ -313,7 +332,7 @@ function scheduleReconnect() {
 // socket is actually gone -- CONNECTING and OPEN are left alone so this cannot cut a live one.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  if (!ws || ws.readyState > WebSocket.OPEN) connect();
+  if (!ws || ws.readyState > WebSocket.OPEN) { reconnectDelayMs = RECONNECT_BASE_MS; connect(); }
   else if (ws.readyState === WebSocket.OPEN && activePane) mirrorTick();
 });
 
@@ -334,7 +353,7 @@ function renderRelayStatus() {
   const color = connected ? 'var(--green)' : connecting || syncing ? 'var(--orange)' : 'var(--red)';
   const label = document.getElementById('connLabel');
   document.getElementById('statusDot').style.background = color;
-  label.textContent = relayConnection ? tr(connected ? 'live' : syncing ? 'syncing…' : connecting ? 'connecting…' : 'offline') : '';
+  label.textContent = relayConnection ? tr(connected ? 'Relay connected' : syncing ? 'syncing…' : connecting ? 'connecting…' : 'offline') : '';
   label.style.color = color;
   renderSessionSync();
   const settings = document.getElementById('settingsStatus');

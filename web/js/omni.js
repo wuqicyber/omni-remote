@@ -13,10 +13,13 @@ const SOURCE_META = {
 const SOURCE_ORDER = ['rex', 'herdr-core', 'herdr'];
 
 let activeSource = 'all';   // 'all' | 'rex' | 'herdr-core' | 'herdr'
+let activeWorkspaceFilter = '';
 let activeNavMode = 'inbox'; // 'inbox' | 'spaces'
 
 const INBOX_PREFS_KEY = 'omni_inbox';
 let inboxOpenKey = null;
+let inboxPointer = null;
+let inboxRenderPending = false;
 const inboxPins = new Set();
 let inboxEscRequest = 0;
 const inboxRead = new Map();
@@ -61,9 +64,11 @@ function inboxGroupRows(panes) {
       + agentCard(pane, 'herd')
       + `<button type="button" class="inbox-more" aria-expanded="${open}" aria-label="${tr(pin ? 'Agent actions (pinned)' : 'Agent actions')}" data-inbox-action="toggle">${pin ? '★' : '⋯'}</button>`
       + (open ? `<div class="inbox-actions" role="group" aria-label="${tr('Agent actions')}">`
+        + `<strong>${escapeHtml(sessionTaskTitle(pane))}</strong>`
         + `<button type="button" data-inbox-action="pin">${tr(pin ? 'Unpin' : 'Pin')}</button>`
         + (isUnseen(pane) ? `<button type="button" data-inbox-action="read">${tr('Mark read')}</button>` : '')
-        + `<button type="button" class="inbox-esc" data-inbox-action="escape">${tr('Send Esc')}</button></div>` : '')
+        + `<button type="button" class="inbox-esc" data-inbox-action="escape" aria-describedby="inboxEscHint">${tr('Send Esc')}</button>`
+        + `<small id="inboxEscHint">${tr('Esc may interrupt work or dismiss a prompt.')}</small></div>` : '')
       + `</div>`;
     (pin ? pinned : other).push(row);
   }
@@ -72,7 +77,7 @@ function inboxGroupRows(panes) {
 
 function actOnInbox(key, action) {
   const pane = agents.find(a => inboxKey(a) === key);
-  if (!pane) return;
+  if (!pane) { closeInboxActions(); return; }
   if (action === 'toggle' || action === 'reveal') {
     inboxOpenKey = action === 'reveal' || inboxOpenKey !== key ? key : null;
   } else {
@@ -100,9 +105,23 @@ function actOnInbox(key, action) {
   render();
 }
 
+function closeInboxActions() {
+  if (!inboxOpenKey) return;
+  inboxOpenKey = null;
+  render();
+}
+
+function inboxInteractionActive() {
+  return inboxPointer !== null || inboxOpenKey !== null || contextTarget?.type === 'agent';
+}
+
+function flushInboxRender() {
+  if (inboxRenderPending && !inboxInteractionActive()) render();
+}
+
 function sourceOf(item) {
   if (!item) return 'herdr';
-  if (item.source && SOURCE_META[item.source]) return item.source;
+  if (Object.hasOwn(SOURCE_META, item.source)) return item.source;
   const id = String(item.pane_id || item.workspace_id || item.tab_id || '');
   if (id.startsWith('rex:')) return 'rex';
   if (id.startsWith('hc:')) return 'herdr-core';
@@ -129,12 +148,9 @@ function formatAge(ms) {
   return tr('{count}d', {count: Math.floor(hrs / 24)});
 }
 
-function cardAgeText(p) {
-  return formatAge(p.last_active_at || p.last_seen_at);
-}
-
 function matchesOmniFilter(item) {
-  return activeSource === 'all' || sourceOf(item) === activeSource;
+  return (activeSource === 'all' || sourceOf(item) === activeSource)
+    && (!activeWorkspaceFilter || agentWorkspaceKey(item) === activeWorkspaceFilter);
 }
 
 function filteredAgents() {
@@ -145,19 +161,36 @@ function filteredShellPanes() {
   return shellPanes.filter(matchesOmniFilter);
 }
 
-function setSourceFilter(src) {
+function setOmniFilters(src, workspace = '') {
   activeSource = SOURCE_ORDER.includes(src) ? src : 'all';
+  activeWorkspaceFilter = workspace;
   inboxOpenKey = null;
-  if (activeSource !== 'all' && activeWorkspace) {
+  if (activeWorkspace) {
     const space = spaces.workspaces.find(w => spaceKey(w.host, w.workspace_id) === activeWorkspace)
       || [...agents, ...shellPanes].find(p => agentWorkspaceKey(p) === activeWorkspace);
-    if (space && sourceOf(space) !== activeSource) {
+    if (space && !matchesOmniFilter(space)) {
       activeWorkspace = null;
       activeTab = null;
       tabMapSelection = null;
     }
   }
   render();
+}
+
+function openOmniFilters() {
+  const select = document.getElementById('spaceFilter');
+  const options = workspaceRows().map(row => new Option([row.name,
+    SOURCE_META[sourceOf({workspace_id: row.id})].label, row.host === 'local' ? '' : row.host,
+  ].filter(Boolean).join(' · '), row.key));
+  if (activeWorkspaceFilter && !options.some(option => option.value === activeWorkspaceFilter)) {
+    options.push(new Option(tr('Unavailable space'), activeWorkspaceFilter));
+  }
+  select.replaceChildren(new Option(tr('All spaces'), ''), ...options);
+  select.value = activeWorkspaceFilter;
+  document.getElementById('sourceFilter').value = activeSource;
+  const dialog = document.getElementById('omniFilterDialog');
+  dialog.returnValue = '';
+  dialog.showModal();
 }
 
 function setNavMode(mode) {
@@ -170,16 +203,14 @@ function setNavMode(mode) {
 }
 
 
-function renderOmniBar(projectCount, visibleAgents) {
+function renderOmniBar(rows, projectCount, visibleAgents) {
   const bar = document.getElementById('omniBar');
   if (!bar) return;
-  const filter = document.getElementById('sourceFilter');
-  const sources = new Set([...agents, ...shellPanes, ...spaces.workspaces].map(sourceOf));
-  filter.hidden = activeSource === 'all' && !sources.has('rex') && !sources.has('herdr-core');
-  filter.value = activeSource;
-  for (const option of filter.options) {
-    option.hidden = option.value !== 'all' && option.value !== activeSource && !sources.has(option.value);
-  }
+  const labels = [];
+  if (activeWorkspaceFilter) labels.push(rows.find(row => row.key === activeWorkspaceFilter)?.name || tr('Unavailable space'));
+  if (activeSource !== 'all') labels.push(SOURCE_META[activeSource].label);
+  document.getElementById('omniFilterSummary').hidden = !labels.length;
+  document.getElementById('omniFilterLabel').textContent = labels.join(' · ');
 
   // Update Inbox / Spaces mode tabs and urgent badge.
   const needsCount = visibleAgents.filter(a => bucketOf(a) === 'needs').length;
@@ -213,6 +244,7 @@ function spaceDirectoryRows(rows, visiblePanes) {
     const panes = bySpace.get(row.key) || [];
     const space = records.get(row.key) || panes[0];
     if (activeSource !== 'all' && sourceOf(space) !== activeSource) continue;
+    if (activeWorkspaceFilter && row.key !== activeWorkspaceFilter) continue;
     results.push({row, space, members: panes.filter(p => p.agent)});
   }
   return results;
@@ -623,10 +655,35 @@ function initNativeGestures() {
 
   const listEl = document.getElementById('agents');
   let cardStart = null;
+  listEl.addEventListener('pointerdown', e => {
+    if (e.isPrimary && e.button === 0 && e.target.closest('[data-inbox-row]')) inboxPointer = e.pointerId;
+  });
+  const endInboxPointer = e => {
+    if (inboxPointer !== e.pointerId) return;
+    inboxPointer = null;
+    // Let the click or swipe handler finish using the row under the pointer.
+    requestAnimationFrame(flushInboxRender);
+  };
+  document.addEventListener('pointerup', endInboxPointer);
+  document.addEventListener('pointercancel', endInboxPointer);
+  window.addEventListener('blur', () => {
+    inboxPointer = null;
+    flushInboxRender();
+  });
   listEl.addEventListener('click', e => {
     const action = e.target.closest('[data-inbox-action]');
     if (!action) return;
     actOnInbox(action.closest('[data-inbox-row]').dataset.inboxRow, action.dataset.inboxAction);
+  });
+  document.addEventListener('click', e => {
+    if (!e.target.closest('.inbox-more, .inbox-actions')) closeInboxActions();
+  });
+  listEl.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !inboxOpenKey) return;
+    e.preventDefault();
+    const key = inboxOpenKey;
+    closeInboxActions();
+    listEl.querySelector(`[data-inbox-row="${CSS.escape(key)}"] .inbox-more`)?.focus({preventScroll: true});
   });
   listEl.addEventListener('touchstart', e => {
     const row = e.target.closest('[data-inbox-row]');
@@ -666,6 +723,10 @@ function initNativeGestures() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('omniFilterDialog').addEventListener('close', e => {
+    if (e.target.returnValue !== 'apply') return;
+    setOmniFilters(document.getElementById('sourceFilter').value, document.getElementById('spaceFilter').value);
+  });
   applyNativePrefs();
   initQuickKeys();
   initVoiceButton();

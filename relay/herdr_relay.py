@@ -4,8 +4,8 @@
 # dependencies = ["websockets>=14.0", "zeroconf>=0.80.0", "pywebpush>=2.0.0", "py-vapid>=1.9.0"]
 # ///
 """herdr-remote relay — polls herdr, accepts push events (HTTP POST + WebSocket + UDP), broadcasts to clients."""
-import asyncio, base64, binascii, hashlib, json, logging, os, re, secrets, shlex, shutil, signal, socket, subprocess, tempfile, threading, time
-from collections import Counter
+import asyncio, base64, binascii, hashlib, hmac, json, logging, os, re, secrets, shlex, shutil, signal, socket, subprocess, tempfile, threading, time
+from collections import Counter, namedtuple
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -244,7 +244,8 @@ UPLOAD_SWEEP_SSH_TIMEOUT = 15
 # would otherwise stall the relay itself rather than just the uploads.
 UPLOAD_STORE_SLOTS = int(os.environ.get("HERDR_UPLOAD_STORE_SLOTS", "") or 2)
 
-if RELAY_HOST not in {"127.0.0.1", "localhost", "::1"} and not AUTH_TOKEN:
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+if RELAY_HOST not in LOOPBACK_HOSTS and not AUTH_TOKEN:
     raise SystemExit("HERDR_RELAY_TOKEN is required when HERDR_RELAY_HOST binds beyond loopback")
 
 # Remote hosts: comma-separated SSH targets
@@ -312,8 +313,10 @@ pane_remote_map = {}
 pane_session_map = {}
 # Follow-up prompts delivered to an agent pane that are still waiting in the agent's queue and
 # have not yet appeared as materialized `user` turns in its transcript. Universal across all CLIs.
+_HistoryUserBaseline = namedtuple("_HistoryUserBaseline", ("session_key", "uuids", "observed_mono"))
 pending_agent_prompts = {}
 last_history_user_uuids = {}
+PENDING_BASELINE_TTL = 60.0
 HISTORY_REVISION_CACHE_SIZE = 12
 history_revision_cache = {}
 known_panes = set()
@@ -1253,7 +1256,7 @@ def get_workspace_labels(remote=None):
 
 
 def get_agent_names(remote=None):
-    """Map pane_id to the agent's own name in herdr ("mfc-exec", "dre-rev-1").
+    """Map live agent panes to their optional names in herdr ("mfc-exec", "dre-rev-1").
 
     This is a second CLI call on a hot path, which the module otherwise avoids -- but the name
     lives nowhere else. `pane list` carries the harness kind (`agent: "claude"`) and the pane's
@@ -1272,12 +1275,25 @@ def get_agent_names(remote=None):
         data = json.loads(raw)
         agents = data.get("result", {}).get("agents", [])
         return {
-            a["pane_id"]: a["name"]
+            a["pane_id"]: a.get("name")
             for a in agents
-            if a.get("pane_id") and a.get("name")
+            if isinstance(a.get("pane_id"), str) and a["pane_id"]
         }
     except (json.JSONDecodeError, KeyError):
         return {}
+
+
+def live_pane_agent(pane, agent_names):
+    if pane.get("agent"):
+        return pane["agent"]
+    # Older Herdr versions put the agent kind in the session ref, which can outlive the agent.
+    session = pane.get("agent_session")
+    if isinstance(session, dict) and (
+        pane.get("agent_status") in {"idle", "done", "working", "blocked"}
+        or pane["pane_id"] in agent_names
+    ):
+        return session.get("agent")
+    return None
 
 
 def activity_title(title, agent):
@@ -1314,7 +1330,8 @@ def pane_session_ref(pane):
     if session.get("kind") not in {"id", "path"} or not session.get("value"):
         return None
     reported = session.get("agent")
-    if reported and reported != pane.get("agent"):
+    detected = pane.get("agent")
+    if reported and detected and reported != detected:
         return None
     return session
 
@@ -1389,28 +1406,22 @@ def list_panes_from_host(remote=None):
     workspace_labels = get_workspace_labels(remote=remote) if panes else {}
     agent_names = get_agent_names(remote=remote) if panes else {}
 
+    # IDs are used by clients that interpolate them without escaping.
+    classified_panes = [
+        (order, pane, live_pane_agent(pane, agent_names))
+        for order, pane in enumerate(panes)
+        if accept_id("pane_id", pane.get("pane_id"))
+    ]
     agents, shells = [], []
     local_agent_cwds = Counter(
-        (
-            p.get("agent") or (p.get("agent_session") or {}).get("agent", ""),
-            os.path.realpath(p.get("cwd", "")),
-        )
-        for p in panes
+        (pane_agent, os.path.realpath(p["cwd"]))
+        for _, p, pane_agent in classified_panes
         if remote is None
-        and (p.get("agent") or (p.get("agent_session") or {}).get("agent", "")) in ("codex", "opencode")
+        and pane_agent in ("codex", "opencode")
         and isinstance(p.get("cwd"), str) and os.path.isabs(p.get("cwd", ""))
     )
-    for order, p in enumerate(panes):
-        # The ids are copied verbatim out of herdr -- over SSH for every HERDR_REMOTES target --
-        # and land inside quoted strings in clients that do no escaping of their own. A pane
-        # whose id could break out of one is dropped here, before anything caches or broadcasts
-        # it; there is no pane this relay can usefully name without its id anyway.
-        if not accept_id("pane_id", p.get("pane_id")):
-            continue
-        if not p.get("agent") and not (
-            isinstance(p.get("agent_session"), dict)
-            and p["agent_session"].get("agent")
-        ):
+    for order, p, pane_agent in classified_panes:
+        if not pane_agent:
             # Recorded even with SHELL_PANES off: the upload gate refuses these panes then, but a
             # live set missing them would read a pane that is plainly there as closed.
             refs[p["pane_id"]] = None
@@ -1419,7 +1430,6 @@ def list_panes_from_host(remote=None):
             continue
         session = pane_session_ref(p)
         same_cwd_count = 1
-        pane_agent = p.get("agent") or (p.get("agent_session") or {}).get("agent", "")
         if session is None and remote is None and pane_agent in ("codex", "opencode"):
             cwd_raw = p.get("cwd", "")
             if isinstance(cwd_raw, str) and os.path.isabs(cwd_raw):
@@ -1697,16 +1707,22 @@ def update_pane_maps(agents, shells=None):
             reply_panes[(pane.get("host", "local"), pane["pane_id"])] = ("shell", pane)
         for pane_id in shell_pane_map.keys() - current_shell_ids:
             shell_pane_map.pop(pane_id)
+    now = time.monotonic() if pending_agent_prompts else None
     for agent in agents:
         pane_id = agent["pane_id"]
         pane_remote_map[pane_id] = agent.get("remote")
         known_panes.add(pane_id)
         agent_cache[pane_id] = agent
         activity_ensure(agent.get("host", "local"), pane_id)
+        if pane_id in pending_agent_prompts:
+            _tick_pending_prompts(pane_id, agent.get("status", ""), now)
     for pane in shells or ():
         pane_id = pane["pane_id"]
         if pane_id not in current_agent_ids:
             agent_cache.pop(pane_id, None)
+            pane_session_map.pop(pane_id, None)
+            pending_agent_prompts.pop(pane_id, None)
+            last_history_user_uuids.pop(pane_id, None)
         pane_remote_map[pane_id] = pane.get("remote")
         known_panes.add(pane_id)
         shell_pane_map[pane_id] = pane
@@ -2065,7 +2081,7 @@ def read_pane(pane_id, remote=None, **routing):
     backend = backends.backend_of(pane_id)
     if backend:
         raw = backends.read_pane_output(pane_id, lines=100, read_format="text",
-                                        source="visible" if backend == "hc" else "recent-unwrapped")
+                                        source="detection" if backend == "rex" else PROMPT_READ_SOURCE)
     else:
         raw = run_herdr(
             "pane", "read", pane_id, "--lines", "100", "--source", PROMPT_READ_SOURCE,
@@ -3372,8 +3388,13 @@ async def process_request(connection, request):
     from websockets.http11 import Response
     from websockets.datastructures import Headers
 
+    import urllib.parse as _urlparse
+
     public_paths = {"/sw.js", "/api/vapid-public-key"}
-    request_path = (request.path or "/").split("?", 1)[0]
+    raw_path = request.path or "/"
+    request_path, has_qs, qs = raw_path.partition("?")
+    query_params = _urlparse.parse_qs(qs) if has_qs else {}
+    has_event_push = "d" in query_params
 
     # Read the upgrade header before anything is exempted from the token. A WebSocket handshake is
     # not a file fetch, whatever path it names: with the exemption checked first, a socket opened
@@ -3381,29 +3402,34 @@ async def process_request(connection, request):
     # into every pane. The path a socket names is otherwise unused.
     upgrade = None
     origin = None
+    forwarded_proto = None
     for key, value in request.headers.raw_items():
-        if key.lower() == "upgrade":
+        low = key.lower()
+        if low == "upgrade":
             upgrade = value.lower()
-        if key.lower() == "origin":
+        elif low == "origin":
             origin = value
+        elif low == "x-forwarded-proto":
+            forwarded_proto = value.split(",", 1)[0].strip().lower()
     is_handshake = upgrade == "websocket"
 
     # Token auth (if configured). Static assets under web/ are exempt because a browser fetches
     # the stylesheet, the scripts and the fonts before anything has authenticated, and the
     # service worker reads its notification icon with no session at all. index.html is NOT one of
     # them -- see web_asset -- so the app itself stays behind the token exactly as before.
-    exempt = not is_handshake and (request_path in public_paths or web_asset(request_path) is not None)
+    exempt = (
+        not is_handshake
+        and not has_event_push
+        and (request_path in public_paths or web_asset(request_path) is not None)
+    )
     if AUTH_TOKEN and not exempt:
         token = None
         for key, value in request.headers.raw_items():
             if key.lower() == "authorization":
                 token = value.replace("Bearer ", "")
         # Also check query param ?token=
-        if not token and "token=" in (request.path or ""):
-            import urllib.parse
-            _, qs = request.path.split("?", 1) if "?" in request.path else (request.path, "")
-            params = urllib.parse.parse_qs(qs)
-            token = params.get("token", [None])[0]
+        if not token and "token" in query_params:
+            token = query_params["token"][0]
         # And the cookie the index response plants below. A PWA's manifest start_url is a bare
         # "/", so launching from the home screen arrives with no query token and 401s before a
         # line of JS runs -- localStorage cannot help, the document fetch precedes it.
@@ -3415,7 +3441,7 @@ async def process_request(connection, request):
                     name, _, val = part.strip().partition("=")
                     if name == "herdr_token":
                         token = val
-        if token != AUTH_TOKEN:
+        if not isinstance(token, str) or not hmac.compare_digest(token, AUTH_TOKEN):
             headers = Headers([("Content-Type", "text/plain")])
             return Response(401, "Unauthorized", headers, b"Invalid token\n")
 
@@ -3441,26 +3467,22 @@ async def process_request(connection, request):
     # The README shows POST to :8375 without naming a path, so `/` is common.
     # Every static route below `return`s, so if reached first the event is
     # dropped while caller still gets 200. Add new static routes BELOW, never above.
-    import urllib.parse as _urlparse
-    if "?" in (request.path or ""):
-        _, qs = (request.path or "").split("?", 1)
-        params = _urlparse.parse_qs(qs)
-        if "d" in params:
-            try:
-                event = json.loads(params["d"][0])  # parse_qs already decodes
-                # Checked before the queue, not after: a refused event must not cost a dequeue,
-                # and the sender gets the same 200 either way (see below) so a prober learns
-                # nothing from the difference.
-                if event_ids_are_safe(event):
-                    event_queue.put_nowait(event)
-                    log.debug("push: received event type=%s", event.get("type", "unknown"))
-            except Exception as e:
-                log.warning("push: unparseable event payload (%d bytes): %s", len(params["d"][0]), e)
-            headers = Headers([("Access-Control-Allow-Origin", "*")])
-            return Response(200, "OK", headers, b"ok\n")
+    if has_event_push:
+        try:
+            event = json.loads(query_params["d"][0])
+            # Checked before the queue, not after: a refused event must not cost a dequeue,
+            # and the sender gets the same 200 either way (see below) so a prober learns
+            # nothing from the difference.
+            if event_ids_are_safe(event):
+                event_queue.put_nowait(event)
+                log.debug("push: received event type=%s", event.get("type", "unknown"))
+        except Exception as e:
+            log.warning("push: unparseable event payload (%d bytes): %s", len(query_params["d"][0]), e)
+        headers = Headers([("Access-Control-Allow-Origin", "*")])
+        return Response(200, "OK", headers, b"ok\n")
 
     # Serve web app for GET / or GET /index.html
-    path = (request.path or "/").split("?")[0]
+    path = request_path
     if path in ("/", "/index.html"):
         web_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web")
         index_path = os.path.join(web_dir, "index.html")
@@ -3482,9 +3504,10 @@ async def process_request(connection, request):
             if AUTH_TOKEN:
                 # Getting here means this request already authenticated, so plant the token for
                 # the tokenless loads that follow -- the PWA launch, and any bare bookmark.
+                secure_attr = "; Secure" if forwarded_proto == "https" else ""
                 fields.append(("Set-Cookie",
                                f"herdr_token={AUTH_TOKEN}; Path=/; Max-Age=31536000;"
-                               " HttpOnly; SameSite=Lax"))
+                               f" HttpOnly; SameSite=Lax{secure_attr}"))
             return Response(200, "OK", Headers(fields), body)
 
     # Serve service worker
@@ -3865,8 +3888,11 @@ def _record_pending_prompt(pane_id, text, request_id=None):
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     floor_iso = (now_dt - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    now_mono = time.monotonic()
     prev = last_history_user_uuids.get(pane_id)
-    baseline_uuids = prev[1] if prev and prev[0] == session_key else None
+    same_session = bool(prev and prev.session_key == session_key)
+    baseline_uuids = prev.uuids if same_session else None
+    check_ts_floor = not same_session or (now_mono - prev.observed_mono) > PENDING_BASELINE_TTL
     entries = pending_agent_prompts.setdefault(pane_id, [])
     entries[:] = [e for e in entries if e["session_key"] == session_key][-19:]
     ident = request_id if isinstance(request_id, str) and request_id else f"q-{int(now_dt.timestamp() * 1000)}-{len(entries)}"
@@ -3877,12 +3903,45 @@ def _record_pending_prompt(pane_id, text, request_id=None):
         "norm": transcript._norm_prompt(text),
         "ts": now_iso,
         "ts_floor": floor_iso,
-        "sent_mono": time.monotonic(),
+        "sent_mono": now_mono,
         "baseline_uuids": baseline_uuids,
+        "check_ts_floor": check_ts_floor,
         "seen_working": (agent_cache.get(pane_id) or {}).get("status") == "working",
         "idle_since": None,
         "slash": text.lstrip().startswith("/"),
     })
+
+
+def _update_pending_status(entry, status, now):
+    if status == "working":
+        entry["seen_working"] = True
+        entry["idle_since"] = None
+    elif status in ("idle", "done") and entry["idle_since"] is None:
+        entry["idle_since"] = now
+
+
+def _pending_expired(entry, now):
+    idle_since = entry["idle_since"]
+    if idle_since is None:
+        return False
+    if entry["slash"] and now - idle_since > 8.0:
+        return True
+    return bool(entry["seen_working"] and now - idle_since > 20.0)
+
+
+def _tick_pending_prompts(pane_id, status, now):
+    entries = pending_agent_prompts.get(pane_id)
+    if not entries:
+        return
+    remaining = []
+    for entry in entries:
+        _update_pending_status(entry, status, now)
+        if not _pending_expired(entry, now):
+            remaining.append(entry)
+    if remaining:
+        pending_agent_prompts[pane_id] = remaining
+    else:
+        pending_agent_prompts.pop(pane_id, None)
 
 
 def _history_cache_get(key):
@@ -3901,57 +3960,74 @@ def _history_cache_put(key, revision, messages):
         history_revision_cache.pop(next(iter(history_revision_cache)), None)
 
 
-def _merge_pending_prompts(pane_id, session_key, body):
+def _agy_batch_end(entries, start, uuid, norm, ts):
+    """Agy can record consecutive queued prompts as one USER_INPUT."""
+    joined = entries[start]["norm"]
+    for end in range(start + 1, len(entries)):
+        entry = entries[end]
+        if (not norm.startswith(joined + " ") or ts < entry["ts_floor"]
+                or uuid in (entry["baseline_uuids"] or ())):
+            break
+        joined += " " + entry["norm"]
+        if joined == norm:
+            return end + 1
+    return None
+
+
+def _merge_pending_prompts(pane_id, session_key, body, user_turns=None):
     messages = body.get("messages") or []
+    reconcile_turns = user_turns if user_turns else messages
+    now = time.monotonic()
     user_uuids = frozenset(
-        m["uuid"] for m in messages
+        m["uuid"] for m in reconcile_turns
         if isinstance(m, dict) and m.get("role") == "user" and not m.get("queued") and m.get("uuid")
     )
-    last_history_user_uuids[pane_id] = (session_key, user_uuids)
+    last_history_user_uuids[pane_id] = _HistoryUserBaseline(session_key, user_uuids, now)
     entries = pending_agent_prompts.get(pane_id)
     if not entries:
         return body
-    now = time.monotonic()
-    status = (agent_cache.get(pane_id) or {}).get("status", "")
+    entries = [entry for entry in entries if entry["session_key"] == session_key]
+    pane = agent_cache.get(pane_id) or {}
+    status = pane.get("status", "")
+    agy = pane.get("agent") == "agy"
     materialized = [
-        (m.get("uuid"), transcript._norm_prompt(m.get("text", "")), m.get("ts") or "")
-        for m in messages
+        (m.get("uuid"), transcript._norm_prompt(m.get("text", "")), m.get("ts") or "", m.get("truncated"))
+        for m in reconcile_turns
         if isinstance(m, dict) and m.get("role") == "user" and not m.get("queued")
     ]
     native_queued = Counter(
         transcript._norm_prompt(m.get("text", ""))
-        for m in messages
+        for m in reconcile_turns
         if isinstance(m, dict) and m.get("role") == "user" and m.get("queued")
     )
     claimed_uuids = set()
     remaining = []
     extra_turns = []
-    for entry in entries:
-        if entry["session_key"] != session_key:
+    batch_end = 0
+    for index, entry in enumerate(entries):
+        if index < batch_end:
             continue
-        if status == "working":
-            entry["seen_working"] = True
-            entry["idle_since"] = None
-        elif status in ("idle", "done") and entry["idle_since"] is None:
-            entry["idle_since"] = now
-        matched_uuid = None
+        _update_pending_status(entry, status, now)
         baseline = entry["baseline_uuids"]
-        for uuid, norm, ts in materialized:
-            if uuid in claimed_uuids or norm != entry["norm"]:
+        check_ts = entry.get("check_ts_floor", baseline is None)
+        for uuid, norm, ts, truncated in materialized:
+            if not uuid or uuid in claimed_uuids:
                 continue
-            if baseline is not None:
-                if uuid not in baseline:
-                    matched_uuid = uuid
-                    break
-            elif not ts or ts >= entry["ts_floor"]:
-                matched_uuid = uuid
+            if uuid in (baseline or ()) or (check_ts and ts and ts < entry["ts_floor"]):
+                continue
+            if norm == entry["norm"]:
                 break
-        if matched_uuid is not None:
-            claimed_uuids.add(matched_uuid)
+            if agy and not truncated and ts >= entry["ts_floor"]:
+                end = _agy_batch_end(entries, index, uuid, norm, ts)
+                if end is not None:
+                    batch_end = end
+                    break
+        else:
+            uuid = None
+        if uuid is not None:
+            claimed_uuids.add(uuid)
             continue
-        if entry["slash"] and entry["idle_since"] is not None and now - entry["idle_since"] > 8.0:
-            continue
-        if entry["seen_working"] and entry["idle_since"] is not None and now - entry["idle_since"] > 20.0:
+        if _pending_expired(entry, now):
             continue
         remaining.append(entry)
         if native_queued.get(entry["norm"], 0) > 0:
@@ -4428,6 +4504,7 @@ async def handle_client(ws):
                     continue
                 # Off the event loop: local parsing and remote SSH reads must not hold up input.
                 include_tools = bool(msg.get("include_tools"))
+                all_user_turns = [] if not before else None
                 body = await asyncio.to_thread(
                     transcript.history,
                     meta.get("session_ref") if extra else pane_session_map.get(pane_id),
@@ -4439,13 +4516,16 @@ async def handle_client(ws):
                     ssh_args=SSH_BASE_ARGS,
                     remote_runner=transcript_ssh,
                     log=log,
+                    user_turns_out=all_user_turns,
                 )
                 if target and (pane_id not in known_panes
                                or (backends.get_pane_meta(pane_id) or {}).get("chat_target") != target):
                     await ws.send(json.dumps({**reply, "unavailable": "target-changed"}))
                     continue
                 if not before and not body.get("unavailable"):
-                    body = _merge_pending_prompts(pane_id, _pending_session_key(pane_id), body)
+                    body = _merge_pending_prompts(
+                        pane_id, _pending_session_key(pane_id), body, user_turns=all_user_turns,
+                    )
                 if_revision = msg.get("if_revision")
                 revision = (
                     hashlib.blake2s(json.dumps(body, sort_keys=True).encode(), digest_size=16).hexdigest()
@@ -4833,6 +4913,8 @@ class UDPPlugin(asyncio.DatagramProtocol):
 
 
 def start_mdns():
+    if RELAY_HOST in LOOPBACK_HOSTS:
+        return None, None
     try:
         from zeroconf import Zeroconf, ServiceInfo
         import socket as sock_mod
