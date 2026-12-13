@@ -1,0 +1,53 @@
+README.md
+  s_24e694ba2befa6::t_5d1e3e717fa503 18,64
+docs/web-app.md
+  s_24e694ba2befa6::t_3c4b6b5044e299 296-313
+tests/test_web_connection.py
+  s_24e694ba2befa6::t_b59b23e9f941bf 126,143,149,161,184,199,512
+tests/test_web_history.py
+  s_24e694ba2befa6::t_c4582da05988b8 884-984
+tests/test_web_injection.py
+  s_24e694ba2befa6::t_2470a1082ef5ae 179-180,187-191,208,214
+tests/test_web_pane_search.py
+  s_2ad919722e5238::t_0e578b9c51f184 83-117,119,137,153,169
+tests/test_web_spaces.py
+  s_24e694ba2befa6::t_8e797d23239369 97,256-280,410-411,414-443,456,466,476,616,619,622-640,657,659-660,665-671,1448-1450,1459-1460
+tests/test_web_upload.py
+  s_24e694ba2befa6::t_126f3fb6c4a4b8 476
+web/js/cards.js
+  s_24e694ba2befa6::t_7a67a57116d3e2 16,19-34,61-68,70-83,88,90-91,95,100,110
+web/js/chat.js
+  s_24e694ba2befa6::t_0a8d16805b57b4 375-376,593-643,646-651,653-662,879-880
+web/js/mirror.js
+  s_24e694ba2befa6::t_feb069ce0b244c 653
+web/js/omni.js
+  s_24e694ba2befa6::t_0485f184133d75 16,21-22,67,70-71,80,108-121,124,152-153,164,166,168,171,180-195,206,209-213,247,658-672,678-687,726-729
+web/js/pane-search.js
+  s_24e694ba2befa6::t_b59fcffe7e40af 3,10,12,14,64-66,72-75,80-86,136,167-174,208,211,220,222-223,230-248,250-251
+web/js/spaces.js
+  s_24e694ba2befa6::t_e0174486163503 58,62-63,67,81-85,154-156,188-192,197,491-497,522
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "39a86000fd3951d94634e747e5239241c97bc315",
+  "prompts": {},
+  "sessions": {
+    "s_24e694ba2befa6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25e91-556a-7111-b6d8-fab3cd51612f",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    },
+    "s_2ad919722e5238": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eb81df4d-2ce5-4dd9-83f3-c58856ad9a12",
+        "model": "unknown"
+      },
+      "human_author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
