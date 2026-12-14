@@ -1,0 +1,22 @@
+relay/backends.py
+  h_0cc3b7d7475c37 1711-1798,1893-1915,2376-2379
+tests/test_backends.py
+  h_0cc3b7d7475c37 1459-1551
+tests/test_web_connection.py
+  h_0cc3b7d7475c37 259-289
+web/js/nav.js
+  h_0cc3b7d7475c37 161-166
+web/js/replies.js
+  h_0cc3b7d7475c37 110,300-306
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "69149b08986edcc7252d7e7a8dccc8eae13b9cfa",
+  "prompts": {},
+  "humans": {
+    "h_0cc3b7d7475c37": {
+      "author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
