@@ -17,6 +17,7 @@ Clients (web / mac / ios / win / telegram / tui)
 - **Web 端无构建步骤、非 ES Module**：`web/index.html` + `app.css` + `web/js/*.js` 共享全局作用域且依赖 `<script src>` 相对路径与加载顺序（供 77 处内联 `on*` 与 `file://` 浏览器测试使用）；跨文件禁止同名函数冲突（由 `tests/run.sh` 9c 门禁拦截）。
 - **Windows 多 Relay 源隔离**：`Agent.Id` 格式为 `<relay url>|<pane id>`（只发后半段上线），快照清理按源隔离；禁止在持久化 URL 中保存 `?token=`（由 `SettingsStore.SplitToken` 剥离）。
 - **单线程 Relay 约束**：Relay 事件循环为单线程，调用 `herdr` / SSH 与慢 IO 须遵守 `docs/relay-internals.md` 并发与超时边界。
+- **可选多机发版同步**：经用户授权将通过测试的改动推送到 `origin/main` 后，若本机已安装 `~/.local/bin/fleet-sync`，由当前改动的机器执行 `fleet-sync publish herdr-remote --title "..." --changelog "..." --notes "..." --mark-installed` 同步发布元数据（严禁包含任何 token、`secrets.env` 内容、域名或私密路径）。
 
 ## 组件索引
 
