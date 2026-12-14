@@ -256,6 +256,37 @@ class WebUndeliveredTextTests(unittest.TestCase):
         self.page.mouse.up()
         self.assertEqual([m["text"] for m in self.sent() if m["type"] == "agent_prompt"], ["test prompt"])
 
+    def test_send_button_commits_active_ime_composition_and_blur_clears_stuck_ime(self):
+        self.open_pane("idle")
+        self.page.evaluate("""() => {
+          Object.defineProperty(visualViewport, 'height', {value: 360});
+          visualViewport.dispatchEvent(new Event('resize'));
+        }""")
+        self.page.focus("#termInput")
+        self.page.evaluate("""() => {
+          const ti = document.getElementById('termInput');
+          ti.dispatchEvent(new CompositionEvent('compositionstart', {data: ''}));
+          ti.value = '中文输入';
+          ti.dispatchEvent(new Event('input', {bubbles: true}));
+        }""")
+        # Pressing Enter while composing still belongs to the IME and must not submit.
+        self.page.keyboard.press("Enter")
+        self.assertEqual([m for m in self.sent() if m["type"] == "agent_prompt"], [])
+        # Tapping Send while keyboard is open (pointerdown keeps focus) still commits and sends.
+        self.page.locator("#termSendBtn").click()
+        self.assertEqual([m["text"] for m in self.sent() if m["type"] == "agent_prompt"], ["中文输入"])
+        self.receipt()
+        # A blur without compositionend must not leave Enter permanently stuck.
+        self.page.focus("#termInput")
+        self.page.evaluate("""() => {
+          const ti = document.getElementById('termInput');
+          ti.dispatchEvent(new CompositionEvent('compositionstart', {data: ''}));
+          ti.blur();
+        }""")
+        self.page.fill("#termInput", "失焦后发送")
+        self.page.keyboard.press("Enter")
+        self.assertEqual([m["text"] for m in self.sent() if m["type"] == "agent_prompt"], ["中文输入", "失焦后发送"])
+
     def test_terminal_enter_and_sending_a_web_draft_are_separate_actions(self):
         self.open_pane("idle")
         send = self.page.locator("#termSendBtn")

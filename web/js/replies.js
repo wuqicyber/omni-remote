@@ -107,6 +107,7 @@ function getReplyTarget(id) {
 }
 
 function activateReplyPane(id, migrateLegacy = true) {
+  if (typeof imeComposing !== 'undefined') imeComposing = false;
   replyTarget = getReplyTarget(id);
   // An explicit open can import an old unbound draft; a role change must never
   // copy the old program's draft or receipt to the new one.
@@ -296,7 +297,13 @@ function sendReply(editor, text = replyEditor(editor).value) {
 }
 
 function sendText() {
-  if (!imeComposing) sendReply('inline');
+  const input = replyEditor('inline');
+  if (typeof imeComposing !== 'undefined' && imeComposing) {
+    // Mobile pointerdown keeps focus so Send stays under the thumb; commit active IME text on click.
+    if (document.activeElement === input) input.blur();
+    imeComposing = false;
+  }
+  sendReply('inline');
 }
 
 function sendComposedText() {

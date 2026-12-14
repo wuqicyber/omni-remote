@@ -1708,6 +1708,94 @@ def _rex_tiled_rects(window):
 
 
 
+_AGY_RULE_RE = re.compile(r"^\s*[─━═\-=_]{4,}\s*$")
+_AGY_PROMPT_LINE_RE = re.compile(r"^\s*>\s*")
+_AGY_ARTIFACT_BANNER_RE = re.compile(r"\b\d+\s+artifacts?\s*[·•]\s*/artifact\b", re.IGNORECASE)
+_AGY_VERSION_BAR_RE = re.compile(r"[│|]\s*v\d+\.\d+\.\d+\s*[│|]")
+_AGY_NUMBERED_ITEM_RE = re.compile(r"^\s*(?:[❯▸›→>]\s*)?(\d+)\.\s+\S")
+_AGY_CHECKBOX_RE = re.compile(r"\[[ xX✓✔]\]|\([ o●]\)")
+_AGY_MODAL_HINTS = (
+    "esc to cancel",
+    "enter to select",
+    "enter to confirm",
+    "to navigate",
+    "space to toggle",
+    "tab to edit",
+    "ctrl+g to edit",
+    "[y/n]",
+    "(y/n)",
+    "yes, single permission",
+    "approve all pending",
+)
+
+
+def _rex_format_visible(rex_bin: str, session_id: str | None, raw_id: str,
+                        fmt: str = "text", *, unwrap: bool = False) -> str:
+    cli = [rex_bin, "--autostart=false"]
+    target = ["-b", raw_id]
+    if session_id:
+        target[:0] = ["-s", session_id]
+    # Older Rex servers silently ignore area and format compressed scrollback.
+    schema = _run_json([*cli, "api", "describe", "com.superlogical.terminal.format", "--json"],
+                       timeout=3.0).get("args_schema")
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict) or "area" not in properties:
+        return ""
+    request = {
+        "format": fmt, "trim": True, "unwrap": unwrap,
+        "area": {"from": {"tag": "active", "x": 0, "y": 0}},
+    }
+    content = _run_json([*cli, "block", "call", *target, "format", json.dumps(request)],
+                        timeout=8.0).get("content")
+    return content if isinstance(content, str) else ""
+
+
+def _agy_free_text_composer_open(screen: str, status_msg: str = "") -> bool:
+    """True when agy emits blocked for artifact/plan feedback while leaving its `>` composer open.
+
+    Antigravity CLI has no desktop Proceed button, so RequestFeedback artifacts report OSC 7501
+    `blocked` (`Approve plan`) while expecting a normal free-text reply at the `>` prompt.
+    """
+    lines = [line.rstrip() for line in (screen or "").splitlines() if line.strip()]
+    if len(lines) < 4:
+        return False
+    tail = lines[-16:]
+    rules = [i for i, line in enumerate(tail) if _AGY_RULE_RE.match(line)]
+    if len(rules) < 2:
+        return False
+    bot_rule = rules[-1]
+    top_rule = rules[-2]
+    box = tail[top_rule + 1:bot_rule]
+    footer = tail[bot_rule + 1:]
+    if not box or not footer or len(footer) > 6:
+        return False
+    footer_raw = "\n".join(footer)
+    footer_norm = " ".join(footer_raw.split()).lower()
+    has_agy_footer = (
+        ("in:" in footer_norm and "out:" in footer_norm)
+        or bool(_AGY_VERSION_BAR_RE.search(footer_raw))
+        or ("current" in footer_norm and "weekly" in footer_norm and ("│" in footer_raw or "|" in footer_raw))
+    )
+    if not has_agy_footer or not _AGY_PROMPT_LINE_RE.match(box[0]):
+        return False
+    above = tail[max(0, top_rule - 3):top_rule]
+    artifact_banner = any(_AGY_ARTIFACT_BANNER_RE.search(line) for line in above)
+    plan_msg = (status_msg or "").strip().lower() == "approve plan"
+    if not (plan_msg or artifact_banner):
+        return False
+    guard_lines = [*box, *footer] if artifact_banner else [*(above[-1:] if above else []), *box, *footer]
+    guard_norm = " ".join("\n".join(guard_lines).split()).lower()
+    if any(hint in guard_norm for hint in _AGY_MODAL_HINTS):
+        return False
+    box_text = "\n".join(box)
+    if _AGY_CHECKBOX_RE.search(box_text):
+        return False
+    box_numbers = [int(m.group(1)) for line in box if (m := _AGY_NUMBERED_ITEM_RE.match(line))]
+    if len(box_numbers) >= 2 and box_numbers[:2] == [1, 2]:
+        return False
+    return True
+
+
 def _classify_rex_block(info: dict) -> dict:
     proc_data = info.get("process") if isinstance(info.get("process"), dict) else {}
     fg = proc_data.get("foreground") if isinstance(proc_data.get("foreground"), dict) else {}
@@ -1802,6 +1890,29 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     global_order = 0
     local_host = _rex_local_host(rex_bin) if block_tasks else ""
     rex_classified: dict[str, dict] = {bid: _classify_rex_block(info) for bid, info in block_info.items()}
+    blocked_agy = [
+        (sid, bid) for sid, bid in block_tasks
+        if (rex_classified.get(bid) or {}).get("agent_kind") == "agy"
+        and (rex_classified.get(bid) or {}).get("status_state") == "blocked"
+    ]
+    if blocked_agy:
+        def _check_agy_composer(sid: str, bid: str) -> bool:
+            screen = _rex_format_visible(rex_bin, sid, bid, "text", unwrap=True)
+            return _agy_free_text_composer_open(screen, rex_classified[bid].get("status_msg", ""))
+
+        if len(blocked_agy) == 1:
+            sid, bid = blocked_agy[0]
+            if _check_agy_composer(sid, bid):
+                rex_classified[bid]["status_state"] = "done"
+        else:
+            with ThreadPoolExecutor(max_workers=min(6, len(blocked_agy))) as pool:
+                futs = {pool.submit(_check_agy_composer, sid, bid): bid for sid, bid in blocked_agy}
+                for fut, bid in futs.items():
+                    try:
+                        if fut.result(timeout=5.0):
+                            rex_classified[bid]["status_state"] = "done"
+                    except Exception:
+                        pass
     local_agent_cwds: dict[tuple[str, str], int] = {}
     prefetch_pids: list[int] = []
     has_local_codex = False
@@ -2262,19 +2373,10 @@ def read_pane_output(pane_id: str, lines: int = 200, read_format: str = "text",
         if meta.get("session_id"):
             target[:0] = ["-s", meta["session_id"]]
         if source in ("visible", "detection"):
-            # Older Rex servers silently ignore area and format compressed scrollback.
-            schema = _run_json([*cli, "api", "describe", "com.superlogical.terminal.format", "--json"],
-                               timeout=3.0).get("args_schema")
-            properties = schema.get("properties") if isinstance(schema, dict) else None
-            if not isinstance(properties, dict) or "area" not in properties:
-                return ""
-            request = {
-                "format": fmt, "trim": True, "unwrap": source == "detection",
-                "area": {"from": {"tag": "active", "x": 0, "y": 0}},
-            }
-            content = _run_json([*cli, "block", "call", *target, "format", json.dumps(request)],
-                                timeout=8.0).get("content")
-            if not isinstance(content, str):
+            content = _rex_format_visible(
+                rex_bin, meta.get("session_id"), raw_id, fmt, unwrap=source == "detection",
+            )
+            if not content:
                 return ""
         else:
             args = [*cli, "capture", *target, "--trim", f"--format={fmt}"]

@@ -1456,6 +1456,99 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
             self.assertEqual([a["chat_unavailable"] for a in oc_agents],
                              ["multi-pane-ambiguous", "multi-pane-ambiguous"])
 
+    def test_rex_agy_approve_plan_with_open_composer_is_done_not_blocked(self):
+        mod = load_backends()
+        sid, wid = "session:tc", "window:prime"
+        rex_view = {"label": "TC", "windows": [{"window_id": wid, "label": "PrimeBI", "layers": [{"kind": "tiled", "blocks": [
+            {"block_id": "block:plan", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            {"block_id": "block:modal", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            {"block_id": "block:unreadable", "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+        ]}]}]}
+        rex_details = {
+            "block:plan": {
+                "process": {"foreground": {"pid": 101, "name": "agy", "cwd": "/repo/prime"}},
+                "status_records": [{"state": "blocked", "kind": "permission", "app": "antigravity",
+                                    "effective_app": "antigravity", "msg": "Approve plan",
+                                    "owner": {"pid": 101, "name": "agy"}}],
+                "resume_records": [], "title": "",
+            },
+            "block:modal": {
+                "process": {"foreground": {"pid": 102, "name": "agy", "cwd": "/repo/prime"}},
+                "status_records": [{"state": "blocked", "kind": "permission", "app": "antigravity",
+                                    "effective_app": "antigravity", "msg": "Approve command",
+                                    "owner": {"pid": 102, "name": "agy"}}],
+                "resume_records": [], "title": "",
+            },
+            "block:unreadable": {
+                "process": {"foreground": {"pid": 103, "name": "agy", "cwd": "/repo/prime"}},
+                "status_records": [{"state": "blocked", "kind": "permission", "app": "antigravity",
+                                    "effective_app": "antigravity", "msg": "Approve plan",
+                                    "owner": {"pid": 103, "name": "agy"}}],
+                "resume_records": [], "title": "",
+            },
+        }
+        plan_screen = "\n".join([
+            "  1. 先搭好 Colab TTS Notebook（含 Esc to cancel 讨论）；",
+            "  2. 先出详细分镜脚本？",
+            "                                            1 artifact · /artifact to review",
+            "────────────────────────────────────────────────────────────────────────────",
+            ">",
+            "────────────────────────────────────────────────────────────────────────────",
+            "In: 6.0k │ Out: 2.1k │ Cached: 432.6k │ Total: 438.6k │ ⎇ master",
+            "Gemini 4 Neon (XHigh) │ xhigh │ v1.5.30 │ ●●●●○○○○○○ 438.6k/1.0m (41%)",
+        ])
+        modal_screen = "\n".join([
+            "Allow running command?",
+            "────────────────────────────────────────────────────────────────────────────",
+            "1. Allow once",
+            "2. Deny",
+            "────────────────────────────────────────────────────────────────────────────",
+            "Enter to select · Esc to cancel",
+            "In: 6.0k │ Out: 2.1k │ v1.5.30 │ ⎇ master",
+        ])
+        screens = {
+            "block:plan": plan_screen,
+            "block:modal": modal_screen,
+            "block:unreadable": "",
+        }
+        # Real modal under Approve plan must also stay blocked (fail closed).
+        self.assertFalse(mod._agy_free_text_composer_open(modal_screen, "Approve plan"))
+        self.assertTrue(mod._agy_free_text_composer_open(plan_screen, "Approve plan"))
+
+        def fake_rex(argv, timeout=8.0):
+            if "ls" in argv:
+                return _proc(json.dumps({"sessions": [{"session_id": sid}]}))
+            if "inspect" in argv:
+                return _proc(json.dumps(rex_view))
+            if "send" in argv:
+                return _proc("")
+            return _proc("", returncode=1)
+
+        with mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+             mock.patch.object(mod, "_REX_AGENT_CHAT_DIR", "/nonexistent-hooks"), \
+             mock.patch.object(mod, "_REX_CHAT_DIR", "/nonexistent-omp"), \
+             mock.patch.object(mod, "_run_cmd", side_effect=fake_rex) as run, \
+             mock.patch.object(mod, "_rex_local_host", return_value="host:local"), \
+             mock.patch.object(mod, "_rex_block_details", side_effect=lambda _b, _s, bid: rex_details[bid]), \
+             mock.patch.object(mod, "_rex_format_visible", side_effect=lambda _b, _s, bid, *_a, **_k: screens[bid]), \
+             mock.patch.object(mod, "_chat_process", return_value={}):
+            rex_agents, _, _, _ = mod.poll_rex()
+            by_id = {a["pane_id"]: a for a in rex_agents}
+            self.assertEqual(by_id["rex:block:plan"]["status"], "done")
+            self.assertEqual(by_id["rex:block:plan"]["title"], "Approve plan")
+            self.assertEqual(by_id["rex:block:modal"]["status"], "blocked")
+            self.assertEqual(by_id["rex:block:unreadable"]["status"], "blocked")
+            self.assertIs(mod.send_text_result("rex:block:plan", "继续执行", True, pane_kind="agent"),
+                          mod.Delivery.DELIVERED)
+            self.assertIs(mod.send_text_result("rex:block:modal", "继续执行", True, pane_kind="agent"),
+                          mod.Delivery.BLOCKED)
+            self.assertIs(mod.send_text_result("rex:block:unreadable", "继续执行", True, pane_kind="agent"),
+                          mod.Delivery.BLOCKED)
+        send_calls = [c for c in run.call_args_list if "send" in c.args[0]]
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(send_calls[0].args[0],
+                         ["rex", "--autostart=false", "send", "-s", sid, "-b", "block:plan", "--submit", "--", "继续执行"])
+
 
 if __name__ == "__main__":
     unittest.main()

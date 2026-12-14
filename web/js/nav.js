@@ -158,7 +158,12 @@ let imeComposing = false, imeEndedAt = 0;
 {
   const ti = document.getElementById('termInput');
   ti.addEventListener('compositionstart',()=>{imeComposing=true;});
-  ti.addEventListener('compositionend',()=>{imeComposing=false;imeEndedAt=Date.now();});
+  ti.addEventListener('compositionend',()=>{
+    imeComposing=false;
+    imeEndedAt=Date.now();
+    rememberReplyDraft('inline');
+  });
+  ti.addEventListener('blur',()=>{imeComposing=false;});
   ti.addEventListener('input',()=>{
     rememberReplyDraft('inline');
     if(!document.getElementById('sendError').hidden)hideSendError();
