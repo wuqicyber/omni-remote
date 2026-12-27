@@ -119,6 +119,21 @@ const ZH_UI = Object.freeze({
   'Continue': '继续', 'Run full test suite and report results': '跑全量测试并回报结果',
   'Summarize conclusions and changed files only': '只给结论和改动清单',
   'Investigate root cause only — do not edit code yet': '先别改代码，只排查根因',
+  'All Hosts': '全部主机',
+  'Aggregate all hosts in Inbox': '在收件箱聚合全部主机',
+  'Watch alerts and running agents across every saved relay in one view.': '在一个收件箱同时监控所有已保存主机的待处理与运行中会话。',
+  'Git changes': 'Git 变更', 'Refresh': '刷新', 'Loading git status…': '正在读取 Git 状态…',
+  'Not a Git repository.': '当前目录不是 Git 仓库。', 'Working tree clean.': '工作区干净，暂无改动。',
+  'Loading diff…': '正在加载 Diff…', 'No diff to display.': '暂无可展示的差异。',
+  'Diff clipped to preview size.': '差异内容过长，已截断预览。',
+  'Showing first 200 changed files.': '仅显示前 200 个改动文件。',
+  'Insert @path': '插入 @路径',
+  'Prompts': '提问', 'Diffs': '改动', 'Errors': '报错',
+  'Pair another device': '扫码连接其他设备', 'Show QR Code': '显示配对二维码',
+  'Copy Pairing Link': '复制配对链接', 'Pairing QR code': '配对二维码',
+  'Anyone who scans this QR code gets access to this relay. Generated locally in your browser.': '扫码即可携带当前 Token 访问该中继；二维码完全在浏览器本地离线生成。',
+  'Configure a Relay URL first.': '请先填写 Relay URL。',
+  'Pairing URL is too long for a QR code.': '配对链接过长，无法生成二维码。',
 });
 
 let appLanguageChoice = 'auto';

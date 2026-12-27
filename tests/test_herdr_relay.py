@@ -6421,6 +6421,70 @@ class IdlePollBackoffTests(unittest.TestCase):
             relay.mark_spaces_dirty()
             self.assertTrue(ev.is_set())
 
+    def test_git_ws_handlers_and_federated_hc_upload_and_model_enrichment(self):
+        with loaded_relay() as relay, tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "demo.py").write_text("print(1)\n", encoding="utf-8")
+
+            relay.known_panes.add("w1:p1")
+            relay.agent_cache["w1:p1"] = {"pane_id": "w1:p1", "agent": "claude", "cwd": str(repo)}
+            relay.pane_session_map["w1:p1"] = {
+                "agent": "claude", "kind": "id", "value": "11111111-2222-3333-4444-555555555555",
+            }
+            agents = [{"pane_id": "w1:p1", "agent": "claude", "cwd": str(repo)}]
+            with mock.patch.object(relay.transcript, "detect_model", return_value="Opus 4.6"):
+                relay.enrich_agent_models(agents)
+            self.assertEqual(agents[0]["model"], "Opus 4.6")
+
+            # Federated hc upload routes via backends.put_file_via_hc instead of local place_local.
+            spool = Path(tmp) / "s.part"
+            spool.write_bytes(b"abc")
+            with mock.patch.object(relay.backends, "is_federated_hc_pane", return_value=True), \
+                 mock.patch.object(relay.backends, "put_file_via_hc", return_value="/peer/pic.png") as hc_put:
+                dest = relay.store_upload(str(spool), "hc::fed", "pic.png")
+            self.assertEqual(dest, "/peer/pic.png")
+            hc_put.assert_called_once()
+
+            # WS handlers: get_git_status / get_git_diff / list_files
+            from types import SimpleNamespace
+            sent = []
+
+            class FakeWS:
+                def __init__(self, msgs):
+                    self._msgs = list(msgs)
+                    self.remote_address = ("127.0.0.1", 55555)
+                    self.request = SimpleNamespace(headers=SimpleNamespace(get=lambda *a, **k: ""))
+
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    if not self._msgs:
+                        raise StopAsyncIteration
+                    return json.dumps(self._msgs.pop(0))
+
+                async def send(self, payload):
+                    sent.append(json.loads(payload))
+
+            ws = FakeWS([
+                {"type": "get_git_status", "pane_id": "w1:p1", "request_id": 1},
+                {"type": "list_files", "pane_id": "w1:p1", "query": "demo", "request_id": 2},
+                {"type": "get_git_diff", "pane_id": "w1:p1", "path": "../secret", "request_id": 3},
+                {"type": "list_files", "pane_id": "unknown:p9", "query": "demo", "request_id": 4},
+            ])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()):
+                asyncio.run(relay.handle_client(ws))
+
+            by_req = {m.get("request_id"): m for m in sent if "request_id" in m}
+            self.assertEqual(by_req[1]["type"], "git_status")
+            self.assertFalse(by_req[1]["is_repo"])
+            self.assertEqual(by_req[2]["type"], "file_list")
+            self.assertEqual(by_req[2]["files"], ["demo.py"])
+            self.assertEqual(by_req[3]["type"], "git_diff")
+            self.assertTrue(by_req[3]["error"])
+            self.assertEqual(by_req[4]["files"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

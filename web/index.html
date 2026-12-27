@@ -108,6 +108,15 @@ document.addEventListener('DOMContentLoaded', () => bind());
     <label for="relayToken" style="margin-top:8px" data-i18n="Token (optional)">Token (optional)</label>
     <input id="relayToken" type="password" placeholder="shared secret" autocomplete="off" />
     <button onclick="saveAndConnect()" data-i18n="Connect">Connect</button>
+    <div class="pairing-qr-wrap">
+      <button type="button" id="pairingQrBtn" class="pairing-qr-toggle" aria-expanded="false" onclick="togglePairingQr()" data-i18n="Show QR Code">Show QR Code</button>
+      <div id="pairingQrPanel" class="pairing-qr-panel" hidden>
+        <div id="pairingQrBox" class="pairing-qr-box"></div>
+        <div id="pairingQrHost" class="hint"></div>
+        <button type="button" id="copyPairingUrlBtn" onclick="copyPairingUrl()" data-i18n="Copy Pairing Link">Copy Pairing Link</button>
+        <div class="hint" data-i18n="Anyone who scans this QR code gets access to this relay. Generated locally in your browser.">Anyone who scans this QR code gets access to this relay. Generated locally in your browser.</div>
+      </div>
+    </div>
     <div class="hint"><span data-i18n="Start the relay with">Start the relay with</span> <code>./relay/start.sh</code>. <a href="https://github.com/dcolinmorgan/herdr-remote/blob/main/QUICKSTART.md" style="color:var(--blue)" data-i18n="Setup guide →">Setup guide →</a></div>
   </div>
 
@@ -147,6 +156,7 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <span id="omniFilterLabel"></span>
       <button type="button" onclick="setOmniFilters('all')" data-i18n="Clear filters">Clear filters</button>
     </div>
+    <div class="fleet-host-bar" id="fleetHostBar" role="navigation" aria-label="Saved hosts" hidden></div>
   </div>
   <div class="agents" id="agents"></div>
 </div>
@@ -193,9 +203,11 @@ document.addEventListener('DOMContentLoaded', () => bind());
     <span class="term-title-wrap">
       <span class="src-badge" id="termSourceBadge" style="display:none"></span>
       <span class="agent-badge" id="termAgentBadge" style="display:none"></span>
+      <span class="model-badge" id="termModelBadge" style="display:none"></span>
       <span class="session-connection" id="sessionConnection" role="status" hidden></span>
       <span class="title" id="termTitle"></span><span class="title" id="historyTitle"></span>
     </span>
+    <button type="button" class="term-git-btn" id="gitStatusBtn" onclick="openGitDrawer()" aria-label="Git changes" title="Git changes"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M6 9v6M18 9a6 6 0 0 1-6 6H6"/></svg></button>
     <span class="session-modes" id="sessionModes" role="group" aria-label="Session view">
       <button type="button" id="terminalModeBtn" aria-pressed="true" onclick="showTerminalMode(true)" data-i18n="Terminal">Terminal</button>
       <button type="button" class="history-btn" id="historyBtn" aria-pressed="false" onclick="if (this.getAttribute('aria-pressed') !== 'true') toggleHistory()" data-i18n="Chat">Chat</button>
@@ -239,6 +251,18 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <button class="hist-toggle" id="historyFindBtn" aria-pressed="false" onclick="toggleHistoryFind()" title="Filter loaded turns" data-i18n="Find">Find</button>
       <button class="hist-toggle" id="historyToolsBtn" aria-pressed="true" onclick="toggleHistoryTools()" title="Show tool calls" data-i18n="Tools">Tools</button>
     </div>
+    <div class="hist-filter-bar" id="historyFilterBar" hidden>
+      <div class="hist-filter-chips" role="group" aria-label="Turn filter">
+        <button type="button" class="hist-chip" data-hist-filter="all" aria-pressed="true" onclick="setHistoryFilterKind('all')" data-i18n="All">All</button>
+        <button type="button" class="hist-chip" data-hist-filter="user" aria-pressed="false" onclick="setHistoryFilterKind('user')" data-i18n="Prompts">Prompts</button>
+        <button type="button" class="hist-chip" data-hist-filter="diff" aria-pressed="false" onclick="setHistoryFilterKind('diff')" data-i18n="Diffs">Diffs</button>
+        <button type="button" class="hist-chip" data-hist-filter="error" aria-pressed="false" onclick="setHistoryFilterKind('error')" data-i18n="Errors">Errors</button>
+      </div>
+      <div class="hist-jump-btns">
+        <button type="button" class="hist-jump" onclick="jumpHistoryMatch(-1)" aria-label="Previous">↑</button>
+        <button type="button" class="hist-jump" onclick="jumpHistoryMatch(1)" aria-label="Next">↓</button>
+      </div>
+    </div>
     <div class="hist-body" id="historyContent">
       <div id="historyTurns"></div>
       <div id="historyWorking" class="hist-working" hidden>
@@ -281,6 +305,7 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <button type="button" class="dock-toggle dock-keys" id="keysDockBtn" aria-pressed="false" onclick="toggleKeysDock()" aria-label="Keys"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h10"/></svg></button>
     </div>
   </div>
+  <div id="fileMentionMenu" class="file-mention-menu" role="listbox" aria-label="Files" hidden></div>
   <div class="term-input">
     <!-- Shown only when the relay advertises upload_max_bytes (upload.js). No `accept`: every
          type is allowed, and Android then offers photos, camera and files in one picker. -->
@@ -342,6 +367,17 @@ document.addEventListener('DOMContentLoaded', () => bind());
   </div>
 </div>
 
+<dialog id="gitDrawer" class="git-drawer" aria-labelledby="gitDrawerTitle">
+  <div class="git-drawer-head">
+    <span id="gitDrawerTitle" data-i18n="Git changes">Git changes</span>
+    <span id="gitDrawerBranch" class="git-branch-pill"></span>
+    <span style="flex:1"></span>
+    <button type="button" class="git-head-btn" onclick="refreshGitStatus()" data-i18n="Refresh">Refresh</button>
+    <button type="button" class="git-head-close" onclick="closeGitDrawer()" aria-label="Close">✕</button>
+  </div>
+  <div id="gitDrawerBody" class="git-drawer-body"></div>
+</dialog>
+
 <dialog id="launchCommandDialog" aria-labelledby="launchCommandTitle">
   <form onsubmit="prepareLaunchCommand(event)">
     <h2 id="launchCommandTitle" data-i18n="Run a command…">Run a command…</h2>
@@ -383,6 +419,8 @@ document.addEventListener('DOMContentLoaded', () => bind());
 <div id="omniToast" class="omni-toast" role="status" aria-live="polite" style="display:none"></div>
 
 <script src="js/state.js?v=inbox-1"></script>
+<script src="js/fleet.js?v=fleet-1"></script>
+<script src="js/qr.js?v=qr-1"></script>
 <script src="js/markdown.js?v=chat-opt-1"></script>
 <script src="js/diff.js?v=inbox-1"></script>
 <script src="js/triage.js?v=inbox-1"></script>
@@ -391,6 +429,7 @@ document.addEventListener('DOMContentLoaded', () => bind());
 <script src="js/cards.js?v=inbox-1"></script>
 <script src="js/pane-search.js?v=inbox-1"></script>
 <script src="js/mirror.js?v=inbox-1"></script>
+<script src="js/git.js?v=git-1"></script>
 <script src="js/chat.js?v=queue-refresh-1"></script>
 <script src="js/upload.js?v=codex-mobile-2"></script>
 <script src="js/replies.js?v=chat-opt-1"></script>

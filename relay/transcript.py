@@ -3085,3 +3085,197 @@ def _load_remote(value, parse, remote, ssh_args, remote_runner, harness="claude"
     parsed = (turns, title, file_truncated)
     cache_put(key, (size,), parsed)
     return parsed
+
+
+# ---------------------------------------------------------------------------- model extraction
+
+_MODEL_TEXT_PATTERNS = (
+    re.compile(r"((?:Sonnet|Opus|Haiku)\s+[\d\.]+(?:\s*\([^\)]+\))?)", re.IGNORECASE),
+    re.compile(r"(GPT-[\w\.\-]+)", re.IGNORECASE),
+    re.compile(r"(Claude\s+[\w\.\-]+)", re.IGNORECASE),
+    re.compile(r"(Gemini\s+[\d\.]+(?:\s+(?:Neon|Hydrogen|Carbon|Argon|Pro|Flash(?:\s+Lite)?|Ultra))?)", re.IGNORECASE),
+    re.compile(r"(DeepSeek-[\w\.\-]+)", re.IGNORECASE),
+)
+_AGY_MODEL_SETTING_RE = re.compile(
+    r"Model Selection`?\s+from\s+.+?\s+to\s+`?([^\n`]+?)(?=`|\.\s|\.$|$)",
+    re.IGNORECASE,
+)
+_MODEL_CACHE_MAX = 256
+_model_cache_lock = threading.Lock()
+_model_cache: dict[tuple[str, int, int, int], str] = {}
+
+
+def extract_model_from_text(text: str) -> str:
+    """Extract a recognizable model name from terminal/footer text, bottom-up."""
+    fallback = ""
+    for line in reversed((text or "").splitlines()):
+        for pat in _MODEL_TEXT_PATTERNS:
+            m = pat.search(line)
+            if not m:
+                continue
+            raw = m.group(1).strip()
+            is_trunc = raw.endswith("-")
+            cleaned = raw.rstrip("-.,:; ")
+            if not cleaned:
+                continue
+            if is_trunc:
+                if not fallback:
+                    fallback = cleaned
+                continue
+            return format_model_name(cleaned)
+    return format_model_name(fallback) if fallback else ""
+
+
+def format_model_name(raw: str) -> str:
+    """Normalize raw API/CLI model IDs into concise UI display labels."""
+    s = str(raw or "").strip().rstrip("-.,:; ")
+    if not s or s.lower() in {"unknown", "none", "default", "-"}:
+        return ""
+    # Strip provider prefixes like `anthropic/claude-opus-4-6` or `openai/gpt-5.4`.
+    if "/" in s and " " not in s:
+        s = s.rsplit("/", 1)[-1]
+    low = s.lower()
+    m = re.match(r"^(?:claude-)?(opus|sonnet|haiku)-(\d+)(?:[-.](\d+))?", low)
+    if m:
+        fam, maj, mn = m.group(1).capitalize(), m.group(2), m.group(3)
+        return f"{fam} {maj}.{mn}" if mn else f"{fam} {maj}"
+    m = re.match(r"^(opus|sonnet|haiku)\s+(\d+(?:\.\d+)?)", low)
+    if m:
+        return f"{m.group(1).capitalize()} {m.group(2)}"
+    m = re.match(r"^gemini-(\d+(?:\.\d+)?)(?:-([a-z0-9]+))?", low)
+    if m:
+        ver, fam = m.group(1), m.group(2)
+        if fam and fam not in {"low", "medium", "high", "xhigh", "max", "preview", "exp"}:
+            return f"Gemini {ver} {fam.capitalize()}"
+        return f"Gemini {ver}"
+    if low.startswith("gpt-"):
+        parts = [p for p in s.split("-") if p]
+        return "GPT-" + "-".join(p.capitalize() if p.isalpha() else p for p in parts[1:])
+    if low.startswith("o") and len(low) >= 2 and low[1].isdigit():
+        return s.lower()
+    if low.startswith("deepseek-"):
+        parts = [p for p in s.split("-") if p]
+        return "DeepSeek-" + "-".join(p.upper() if len(p) <= 2 else p.capitalize() for p in parts[1:])
+    return s[:36]
+
+
+def _extract_model_from_jsonl_lines(lines: list[str], harness: str) -> str:
+    for line in reversed(lines):
+        if not line or ("model" not in line.lower() and "Model Selection" not in line):
+            continue
+        if harness == "agy" and "Model Selection" in line:
+            m = _AGY_MODEL_SETTING_RE.search(line)
+            if m:
+                fmt = format_model_name(m.group(1))
+                if fmt:
+                    return fmt
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        candidates = []
+        if harness == "claude":
+            msg = obj.get("message")
+            if isinstance(msg, dict) and msg.get("model"):
+                candidates.append(msg["model"])
+            if obj.get("model"):
+                candidates.append(obj["model"])
+        elif harness == "codex":
+            payload = obj.get("payload")
+            if isinstance(payload, dict) and payload.get("model"):
+                candidates.append(payload["model"])
+            if obj.get("model"):
+                candidates.append(obj["model"])
+        elif harness in {"omp", "pi"}:
+            if obj.get("type") == "model_change":
+                candidates.append(obj.get("modelId") or obj.get("model"))
+            msg = obj.get("message")
+            if isinstance(msg, dict) and msg.get("model"):
+                candidates.append(msg["model"])
+            if obj.get("model"):
+                candidates.append(obj["model"])
+        else:
+            if obj.get("model"):
+                candidates.append(obj["model"])
+            msg = obj.get("message")
+            if isinstance(msg, dict) and msg.get("model"):
+                candidates.append(msg["model"])
+        for raw in candidates:
+            if isinstance(raw, str):
+                fmt = format_model_name(raw)
+                if fmt:
+                    return fmt
+    return ""
+
+
+def detect_model(session, agent: str = "") -> str:
+    """Fast, stat-cached model lookup from a local transcript ref. Returns '' if unavailable."""
+    if not ENABLED or not isinstance(session, dict):
+        return ""
+    harness = session.get("agent") or agent
+    kind = session.get("kind")
+    value = session.get("value")
+    if not harness or not isinstance(value, str) or not value:
+        return ""
+    if harness in PATH_HARNESSES:
+        if kind != "path":
+            return ""
+    else:
+        if kind != "id" or not ID_VALUE_RES.get(harness, UUID_RE).match(value):
+            return ""
+    entry = HARNESSES.get(harness)
+    if entry is None:
+        return ""
+    locate, _ = entry
+    if harness == "opencode":
+        return ""
+    try:
+        path = locate(value)
+    except Exception:
+        return ""
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    cache_key = (path, st.st_ino, st.st_size, st.st_mtime_ns)
+    with _model_cache_lock:
+        cached = _model_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+    model = ""
+    try:
+        with open(path, "rb") as fh:
+            tail_size = min(st.st_size, 32768)
+            fh.seek(max(0, st.st_size - tail_size))
+            tail_text = fh.read(tail_size).decode("utf-8", errors="replace")
+            if harness == "gemini" and path.endswith(".json"):
+                try:
+                    data = json.loads(tail_text if st.st_size <= 32768 else open(path, encoding="utf-8", errors="replace").read(131072))
+                    msgs = data.get("messages") if isinstance(data, dict) else None
+                    if isinstance(msgs, list):
+                        for item in reversed(msgs):
+                            if isinstance(item, dict) and item.get("model"):
+                                model = format_model_name(item["model"])
+                                if model:
+                                    break
+                except Exception:
+                    pass
+            else:
+                model = _extract_model_from_jsonl_lines(tail_text.splitlines(), harness)
+                if not model and st.st_size > 32768:
+                    fh.seek(0)
+                    head_text = fh.read(16384).decode("utf-8", errors="replace")
+                    model = _extract_model_from_jsonl_lines(head_text.splitlines(), harness)
+    except OSError:
+        model = ""
+
+    with _model_cache_lock:
+        if len(_model_cache) >= _MODEL_CACHE_MAX:
+            _model_cache.clear()
+        _model_cache[cache_key] = model
+    return model

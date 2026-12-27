@@ -127,9 +127,9 @@ function handleMessage(msg) {
       openBoundChat = true;
     }
     if (activePane && (pane || previous?.chat_target)) {
-      if (pane?.agent !== previous?.agent) {
+      if (pane?.agent !== previous?.agent || pane?.model !== previous?.model) {
         renderTerminalTitle(pane, activePane);
-        if (pane) refreshForLayoutChange(pane);
+        if (pane && pane?.agent !== previous?.agent) refreshForLayoutChange(pane);
       }
       renderSessionModes(pane);
     }
@@ -191,6 +191,12 @@ function handleMessage(msg) {
   } else if (msg.type === 'history' && msg.pane_id === activePane) {
     if (relayConnection === 'syncing') return;
     receiveHistory(msg);
+  } else if (msg.type === 'git_status') {
+    if (typeof receiveGitStatus === 'function') receiveGitStatus(msg);
+  } else if (msg.type === 'git_diff') {
+    if (typeof receiveGitDiff === 'function') receiveGitDiff(msg);
+  } else if (msg.type === 'file_list') {
+    if (typeof receiveFileList === 'function') receiveFileList(msg);
   }
 }
 

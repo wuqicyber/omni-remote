@@ -65,6 +65,17 @@ except ModuleNotFoundError:
     backends = module_from_spec(_backends_spec)
     _backends_spec.loader.exec_module(backends)
 
+try:
+    import git_ops
+except ModuleNotFoundError:
+    from importlib.util import module_from_spec, spec_from_file_location
+    _git_ops_spec = spec_from_file_location(
+        "herdr_remote_git_ops",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "git_ops.py"),
+    )
+    git_ops = module_from_spec(_git_ops_spec)
+    _git_ops_spec.loader.exec_module(git_ops)
+
 _extra_poll_cache = {"at": 0.0, "result": ([], [], [], [])}
 
 
@@ -1054,7 +1065,9 @@ def store_upload(spool_path, pane_id, name):
     ref = refs.get(pane_id)
     folder = uploads.folder_for_key(pane_id, ref)
     name = uploads.stored_name(uploads.clean_name(name), secrets.token_hex(4))
-    if remote:
+    if not remote and backends.is_federated_hc_pane(pane_id):
+        path = backends.put_file_via_hc(spool_path, pane_id, name)
+    elif remote:
         code, out = upload_ssh(remote, uploads.remote_write_script(folder, name), spool_path)
         lines = out.decode("utf-8", "replace").strip().splitlines()
         if code != 0 or not lines:
@@ -1648,6 +1661,50 @@ def get_agents_from_host(remote=None):
     return list_panes_from_host(remote=remote)[0]
 
 
+def _ssh_run_readonly(remote, shell_cmd, timeout=4.0):
+    """Run a read-only command on a configured SSH remote with tight timeout."""
+    cmd = ["ssh", *SSH_ARGS, remote, shell_cmd]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, b""
+
+
+def pane_cwd_and_remote(pane_id):
+    """Return `(cwd, remote)` for a known live pane, or `('', None)`."""
+    if pane_id not in known_panes:
+        return "", None
+    remote = pane_remote_map.get(pane_id)
+    rec = agent_cache.get(pane_id) or shell_pane_map.get(pane_id) or {}
+    cwd = str(rec.get("cwd") or "").strip()
+    if not cwd and backends.backend_of(pane_id):
+        meta = backends.get_pane_meta(pane_id) or {}
+        cwd = str(meta.get("cwd") or "").strip()
+    return cwd, remote
+
+
+def enrich_agent_models(agents):
+    """Attach normalized `model` labels to local agent records via stat-cached transcript reads."""
+    for a in agents:
+        if a.get("model") or a.get("remote"):
+            continue
+        pid = a.get("pane_id")
+        if not pid:
+            continue
+        session = None
+        if backends.backend_of(pid):
+            meta = backends.get_pane_meta(pid)
+            session = meta.get("session_ref") if meta else None
+        else:
+            session = pane_session_map.get(pid)
+        if not session:
+            continue
+        model = transcript.detect_model(session, agent=a.get("agent", ""))
+        if model:
+            a["model"] = model
+
+
 def get_all_panes():
     agents, shells = list_panes_from_host(remote=None)
     for remote in REMOTES:
@@ -1657,6 +1714,7 @@ def get_all_panes():
     extra_agents, extra_shells, _, _ = _poll_extra_cached(force=True)
     agents.extend(extra_agents)
     shells.extend(extra_shells)
+    enrich_agent_models(agents)
     return agents, shells
 
 
@@ -4903,6 +4961,53 @@ async def handle_client(ws):
                 await finish_upload(ws, upload_slot, msg, ip, device)
             elif msg_type == "upload_cancel":
                 await cancel_upload(upload_slot, msg)
+            elif msg_type == "get_git_status":
+                pane_id = msg.get("pane_id", "")
+                request_id = msg.get("request_id")
+                cwd, remote = pane_cwd_and_remote(pane_id)
+                if not cwd:
+                    body = {"is_repo": False, "branch": "", "ahead": 0, "behind": 0, "files": [], "error": ""}
+                else:
+                    body = await asyncio.to_thread(
+                        git_ops.git_status, cwd, remote=remote,
+                        ssh_fn=_ssh_run_readonly if remote else None,
+                    )
+                await ws.send(json.dumps({
+                    "type": "git_status", "pane_id": pane_id,
+                    **({"request_id": request_id} if request_id is not None else {}),
+                    **body,
+                }))
+            elif msg_type == "get_git_diff":
+                pane_id = msg.get("pane_id", "")
+                path = msg.get("path", "")
+                staged = bool(msg.get("staged"))
+                request_id = msg.get("request_id")
+                cwd, remote = pane_cwd_and_remote(pane_id)
+                if not cwd or not isinstance(path, str):
+                    body = {"diff": "", "truncated": False, "error": "unavailable workspace"}
+                else:
+                    body = await asyncio.to_thread(
+                        git_ops.git_diff, cwd, path, staged=staged, remote=remote,
+                        ssh_fn=_ssh_run_readonly if remote else None,
+                    )
+                await ws.send(json.dumps({
+                    "type": "git_diff", "pane_id": pane_id, "path": path, "staged": staged,
+                    **({"request_id": request_id} if request_id is not None else {}),
+                    **body,
+                }))
+            elif msg_type == "list_files":
+                pane_id = msg.get("pane_id", "")
+                query = str(msg.get("query") or "")[:120]
+                request_id = msg.get("request_id")
+                cwd, remote = pane_cwd_and_remote(pane_id)
+                files = await asyncio.to_thread(
+                    git_ops.list_workspace_files, cwd, query, remote=remote,
+                    ssh_fn=_ssh_run_readonly if remote else None,
+                ) if cwd else []
+                await ws.send(json.dumps({
+                    "type": "file_list", "pane_id": pane_id, "query": query, "files": files,
+                    **({"request_id": request_id} if request_id is not None else {}),
+                }))
             elif msg_type == "push_subscribe":
                 sub = msg.get("subscription")
                 if sub and sub not in push_subscriptions:

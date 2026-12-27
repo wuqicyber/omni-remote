@@ -212,6 +212,8 @@ function resetHistoryDisclosures() {
 
 const HISTORY_PAGE = 200;
 let historyRequestSequence = 0;
+let historyFilterKind = 'all'; // 'all' | 'user' | 'diff' | 'error'
+let historyMatchIndex = -1;
 let history_ = {
   turns: [], total: 0, hasMore: false, fileTruncated: false,
   tools: true, loading: false, silent: false, unavailable: null,
@@ -257,20 +259,63 @@ function loadOlderHistory() {
 
 function toggleHistoryFind() {
   const input = document.getElementById('historyFind');
+  const chips = document.getElementById('historyFilterBar');
   const on = input.style.display === 'none';
   input.style.display = on ? '' : 'none';
+  if (chips) chips.hidden = !on;
   setPressed('historyFindBtn', on);
   if (on) { input.focus(); return; }
-  const had = !!input.value;
+  const had = !!input.value || historyFilterKind !== 'all';
   closeHistoryFind();
   if (had) renderHistory();
 }
 
 function closeHistoryFind() {
   const input = document.getElementById('historyFind');
+  const chips = document.getElementById('historyFilterBar');
   input.value = '';
   input.style.display = 'none';
+  historyFilterKind = 'all';
+  historyMatchIndex = -1;
+  if (chips) {
+    chips.hidden = true;
+    for (const btn of chips.querySelectorAll('[data-hist-filter]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.histFilter === 'all'));
+    }
+  }
   setPressed('historyFindBtn', false);
+}
+
+function setHistoryFilterKind(kind) {
+  const next = ['all', 'user', 'diff', 'error'].includes(kind) ? kind : 'all';
+  historyFilterKind = next;
+  historyMatchIndex = -1;
+  const chips = document.getElementById('historyFilterBar');
+  if (chips) {
+    for (const btn of chips.querySelectorAll('[data-hist-filter]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.histFilter === next));
+    }
+  }
+  if ((next === 'diff' || next === 'error') && !history_.tools) {
+    history_.tools = true;
+    setPressed('historyToolsBtn', true);
+    loadHistory();
+    return;
+  }
+  renderHistory();
+}
+
+function jumpHistoryMatch(delta) {
+  const container = document.getElementById('historyTurns');
+  if (!container) return;
+  const targets = [...container.querySelectorAll('.hist-msg, .hist-tool, .hist-tool-group')];
+  if (!targets.length) return;
+  if (historyMatchIndex < 0) historyMatchIndex = delta > 0 ? 0 : targets.length - 1;
+  else historyMatchIndex = (historyMatchIndex + delta + targets.length) % targets.length;
+  for (const node of container.querySelectorAll('.hist-jump-focus')) node.classList.remove('hist-jump-focus');
+  const picked = targets[historyMatchIndex];
+  picked.classList.add('hist-jump-focus');
+  picked.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
 function toggleHistoryTools() {
@@ -933,12 +978,17 @@ function renderHistory() {
   const {turns, turnCountDelta} = mergedHistoryTurns();
   const totalCount = (history_.total || 0) + turnCountDelta;
   const needle = document.getElementById('historyFind').value.trim().toLowerCase();
-  const shown = needle
-    ? turns.filter(t => [t.text, t.target, t.result, t.output, t.diff]
-        .filter(Boolean).join('\n').toLowerCase().includes(needle))
-    : turns;
-  history_.lastRenderedTurns = needle ? null : turns.map(t => ({...t}));
-  count.textContent = needle
+  const filtering = Boolean(needle) || historyFilterKind !== 'all';
+  const shown = turns.filter(t => {
+    if (historyFilterKind === 'user' && t.role !== 'user') return false;
+    if (historyFilterKind === 'diff' && !t.diff) return false;
+    if (historyFilterKind === 'error' && !t.error) return false;
+    if (!needle) return true;
+    return [t.text, t.target, t.result, t.output, t.diff]
+      .filter(Boolean).join('\n').toLowerCase().includes(needle);
+  });
+  history_.lastRenderedTurns = filtering ? null : turns.map(t => ({...t}));
+  count.textContent = filtering
     ? tr('{shown} in {loaded} loaded', {shown: shown.length, loaded: turns.length})
     : (totalCount ? tr('{loaded} of {total}', {loaded: turns.length, total: totalCount}) : '');
   if (!turns.length) {
@@ -946,7 +996,7 @@ function renderHistory() {
     return;
   }
   const lang = resolvedAppLanguage();
-  const items = buildHistoryRenderItems(shown, !needle);
+  const items = buildHistoryRenderItems(shown, !filtering);
   const existingByKey = new Map();
   for (const child of [...el.children]) {
     if (child.__histKey) existingByKey.set(child.__histKey, child);

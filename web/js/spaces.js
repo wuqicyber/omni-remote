@@ -57,14 +57,18 @@ function selectionInside(el) {
 
 function render({fromRelay = false} = {}) {
   const fAgents = typeof filteredAgents === 'function' ? filteredAgents() : agents;
+  const peerAgents = typeof fleetExtraAgents === 'function' ? fleetExtraAgents() : [];
+  const allInboxAgents = peerAgents.length ? [...fAgents, ...peerAgents] : fAgents;
   const fShells = typeof filteredShellPanes === 'function' ? filteredShellPanes() : shellPanes;
-  document.getElementById('agentCount').textContent = fAgents.length
-    ? tr(fAgents.length === 1 ? '{count} session' : '{count} sessions', {count: fAgents.length})
+  const countAgents = (!activeWorkspace && activeNavMode === 'inbox') ? allInboxAgents : fAgents;
+  document.getElementById('agentCount').textContent = countAgents.length
+    ? tr(countAgents.length === 1 ? '{count} session' : '{count} sessions', {count: countAgents.length})
     : fShells.length ? tr(fShells.length === 1 ? '{count} terminal' : '{count} terminals', {count: fShells.length}) : '';
   const rows = workspaceRows();
   const visiblePanes = [...fAgents, ...fShells];
   const projects = spaceDirectoryRows(rows, visiblePanes);
-  renderOmniBar(rows, projects.length, fAgents);
+  renderOmniBar(rows, projects.length, allInboxAgents);
+  if (typeof renderFleetHostBar === 'function') renderFleetHostBar();
   rebuildNameMaps(rows);
   // A terminal that appears or goes away beside the open pane changes the strips, and this is every
   // path a snapshot arrives by. Cheap: two arrays already in hand, at most eight chips. After the
@@ -134,9 +138,11 @@ function restoreChipStripScroll(list, kept) {
 // tab, and through the sibling strip inside a session.
 function renderHerd(rows, occupied) {
   const fAgents = typeof filteredAgents === 'function' ? filteredAgents() : agents;
+  const peerAgents = typeof fleetExtraAgents === 'function' ? fleetExtraAgents() : [];
+  const herdAgents = peerAgents.length ? [...fAgents, ...peerAgents] : fAgents;
   const fShells = typeof filteredShellPanes === 'function' ? filteredShellPanes() : shellPanes;
   let html = occupied.size > 1 ? spaceStrip(rows) : '';
-  const sections = triage(fAgents, recentDir);
+  const sections = triage(herdAgents, recentDir);
   for (const s of sections) {
     if (!s.panes.length) continue;
     html += `<section class="inbox-section" aria-label="${escapeAttr(tr(s.label))}">${sectionHeader(s)}`;
@@ -145,7 +151,7 @@ function renderHerd(rows, occupied) {
     }
     html += '</section>';
   }
-  if (!fAgents.length) {
+  if (!herdAgents.length) {
     html += fShells.length
       ? `<div class="empty">${tr('No agents running.')} ${tr(fShells.length === 1 ? '{count} terminal' : '{count} terminals', {count: fShells.length})} — <button type="button" class="empty-cta" onclick="setNavMode('spaces')">${tr('open Spaces →')}</button></div>`
       // Nothing at all is the case that has a REASON worth printing -- mid-switch, or pointed at
@@ -488,14 +494,20 @@ function bindRowHandlers() {
   document.querySelectorAll('[data-pane-id]').forEach(el => {
     const id = el.dataset.paneId;
     const name = el.dataset.agentName;
+    const fleetUrl = el.dataset.fleetUrl;
     const inboxRow = el.closest('[data-inbox-row]');
     activateOn(el, () => {
+      if (fleetUrl && typeof openFleetPane === 'function') {
+        closeInboxActions();
+        openFleetPane(fleetUrl, id);
+        return;
+      }
       if (!inboxRow) { openTerminal(id); return; }
       const pane = agents.find(a => inboxKey(a) === inboxRow.dataset.inboxRow);
       closeInboxActions();
       openTabPane(pane);
     });
-    setupLongPress(el, 'agent', id, name);
+    if (!fleetUrl) setupLongPress(el, 'agent', id, name);
   });
   document.querySelectorAll('[data-tab-map]').forEach(el => activateOn(el, () => {
     const {tabMap} = el.dataset;

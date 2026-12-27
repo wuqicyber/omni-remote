@@ -294,6 +294,8 @@ function mirrorTick(scheduled = false) {
 function closeTerminal() { navClose('terminal', hideTerminal); }
 
 function hideTerminal() {
+  if (typeof hideFileMentionMenu === 'function') hideFileMentionMenu();
+  if (typeof closeGitDrawer === 'function') closeGitDrawer();
   activePane = null; clearInterval(refreshInterval);
   if (typeof syncActiveCard === 'function') syncActiveCard();
   if (typeof stopChatActivityTimer === 'function') stopChatActivityTimer();

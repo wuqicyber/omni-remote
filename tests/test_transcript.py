@@ -1892,6 +1892,63 @@ class ExtendedRemoteTests(unittest.TestCase):
                 self.assertEqual(body["unavailable"], "no-session")
                 runner.assert_not_called()
 
+    def test_detect_model_normalizes_claude_codex_omp_and_agy(self):
+        self.assertEqual(transcript.format_model_name("claude-opus-4-6"), "Opus 4.6")
+        self.assertEqual(transcript.format_model_name("anthropic/claude-sonnet-4-5-20250929"), "Sonnet 4.5")
+        self.assertEqual(transcript.format_model_name("gpt-5.4"), "GPT-5.4")
+        self.assertEqual(transcript.format_model_name("gemini-2.5-pro"), "Gemini 2.5 Pro")
+        self.assertEqual(transcript.extract_model_from_text("  Opus 5.6 │ gui-specdec\n"), "Opus 5.6")
+
+        transcript._model_cache.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_id = "11111111-2222-3333-4444-555555555555"
+            claude_file = root / f"{claude_id}.jsonl"
+            claude_file.write_text(
+                json.dumps({"type": "assistant", "message": {"model": "claude-opus-4-6", "content": []}}) + "\n",
+                encoding="utf-8",
+            )
+            codex_id = "22222222-2222-3333-4444-555555555555"
+            codex_file = root / f"rollout-{codex_id}.jsonl"
+            codex_file.write_text(
+                json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}}) + "\n",
+                encoding="utf-8",
+            )
+            omp_file = root / "omp-session.jsonl"
+            omp_file.write_text(
+                json.dumps({"type": "model_change", "modelId": "claude-sonnet-4-6"}) + "\n",
+                encoding="utf-8",
+            )
+            agy_id = "33333333-2222-3333-4444-555555555555"
+            agy_file = root / "transcript.jsonl"
+            agy_file.write_text(
+                json.dumps({"type": "TURN", "model": "gemini-2.5-pro"}) + "\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(transcript.HARNESSES, {
+                "claude": (lambda _v: str(claude_file), transcript.parse_claude),
+                "codex": (lambda _v: str(codex_file), transcript.parse_codex),
+                "omp": (lambda _v: str(omp_file), transcript.parse_pi),
+                "agy": (lambda _v: str(agy_file), transcript.parse_agy),
+            }):
+                self.assertEqual(
+                    transcript.detect_model({"agent": "claude", "kind": "id", "value": claude_id}),
+                    "Opus 4.6",
+                )
+                self.assertEqual(
+                    transcript.detect_model({"agent": "codex", "kind": "id", "value": codex_id}),
+                    "GPT-5.4",
+                )
+                self.assertEqual(
+                    transcript.detect_model({"agent": "omp", "kind": "path", "value": str(omp_file)}),
+                    "Sonnet 4.6",
+                )
+                self.assertEqual(
+                    transcript.detect_model({"agent": "agy", "kind": "id", "value": agy_id}),
+                    "Gemini 2.5 Pro",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

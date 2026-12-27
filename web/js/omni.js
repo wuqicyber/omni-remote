@@ -53,7 +53,7 @@ function inboxKey(pane) {
   const host = pane.host || 'local';
   let relay = '';
   try {
-    const url = new URL(wsRelayUrl || savedUrl);
+    const url = new URL(pane._fleetUrl || wsRelayUrl || savedUrl);
     relay = url.origin + url.pathname;
   } catch (e) {}
   return JSON.stringify([relay, host, sourceOf(pane), inboxSession(pane) || 'default', pane.pane_id]);
@@ -173,6 +173,26 @@ function agentBadgeHtml(item, compact) {
   const cls = meta ? meta.cls : 'agent-other';
   const label = meta ? meta.label : raw;
   return `<span class="agent-badge ${cls}${compact ? ' compact' : ''}" data-agent-type="${escapeAttr(key)}" title="${escapeAttr(label)}">${escapeHtml(label)}</span>`;
+}
+
+function modelBadgeHtml(item, compact) {
+  const raw = String(typeof item === 'string' ? item : (item?.model || '')).trim();
+  if (!raw) return '';
+  return `<span class="model-badge${compact ? ' compact' : ''}" title="${escapeAttr(raw)}">${escapeHtml(raw)}</span>`;
+}
+
+function updateTermModelBadge(pane) {
+  const el = document.getElementById('termModelBadge');
+  if (!el) return;
+  const raw = String(pane?.model || '').trim();
+  if (!raw) {
+    el.style.display = 'none';
+    el.textContent = '';
+    return;
+  }
+  el.textContent = raw;
+  el.title = raw;
+  el.style.display = 'inline-flex';
 }
 
 function sourceBadgeHtml(item, compact) {

@@ -1629,6 +1629,184 @@ class WebHistoryPanelTests(unittest.TestCase):
         finally:
             page.close()
 
+    def test_model_badges_chat_filters_git_drawer_mentions_qr_and_fleet_bar(self):
+        page = self._open("Asia/Shanghai")
+        try:
+            page.set_viewport_size({"width": 1024, "height": 820})
+            page.evaluate("""() => {
+              const sent = window.__sent = [];
+              ws = {readyState: WebSocket.OPEN, send: raw => sent.push(JSON.parse(raw))};
+              relayConnection = 'connected';
+              wsRelayUrl = 'ws://host-a.local:8375';
+              localStorage.setItem('herdr_relay_url', 'ws://host-a.local:8375');
+              localStorage.setItem('herdr_relay_token', 'tok-demo-123456');
+              localStorage.setItem('herdr_sessions', JSON.stringify([
+                {name: 'Mac-A', url: 'ws://host-a.local:8375', token: 'tok-demo-123456'},
+                {name: 'Mac-B', url: 'ws://host-b.local:8375', token: 'tok-b'},
+              ]));
+              document.getElementById('relayUrl').value = 'ws://host-a.local:8375';
+              document.getElementById('relayToken').value = 'tok-demo-123456';
+              agents = [
+                {
+                  pane_id: 'rex:block:c1',
+                  agent: 'claude',
+                  model: 'Opus 5.6',
+                  label: 'cl-1',
+                  project: 'omni',
+                  status: 'working',
+                  title: 'Reviewing changes',
+                  last_active_at: Date.now() - 30000,
+                  has_session: true,
+                  chat_target: 't-c1',
+                  source: 'rex',
+                },
+              ];
+              // Simulate an aggregated peer host snapshot without opening a real socket.
+              fleetAggregate = true;
+              fleetPeers.set('ws://host-b.local:8375', {
+                name: 'Mac-B',
+                url: 'ws://host-b.local:8375',
+                token: 'tok-b',
+                ws: null,
+                status: 'connected',
+                agents: [{
+                  pane_id: 'rex:block:peer1',
+                  agent: 'codex',
+                  model: 'GPT-5.4',
+                  label: 'cx-peer',
+                  project: 'remote-repo',
+                  status: 'blocked',
+                  title: 'Needs approval on Mac-B',
+                  host: 'Mac-B',
+                  _fleetUrl: 'ws://host-b.local:8375',
+                  _fleetName: 'Mac-B',
+                  source: 'rex',
+                }],
+                reconnectTimer: null,
+                delay: 3000,
+              });
+              render();
+            }""")
+
+            # Model badges render on both local and aggregated peer cards, and Fleet host bar shows both hosts.
+            self.assertEqual(
+                page.locator('#agentListView .agent[data-pane-id="rex:block:c1"] .model-badge').inner_text(),
+                "Opus 5.6",
+            )
+            self.assertEqual(
+                page.locator('#agentListView .agent[data-pane-id="rex:block:peer1"] .model-badge').inner_text(),
+                "GPT-5.4",
+            )
+            self.assertTrue(page.locator("#fleetHostBar").is_visible())
+            self.assertEqual(page.locator("#fleetHostBar .fleet-pill").count(), 3)
+
+            # Open local session -> model badge in header + Chat filter chips (Prompts / Diffs / Errors).
+            page.evaluate("""() => {
+              openTerminal('rex:block:c1');
+              clearInterval(refreshInterval);
+              const req = window.__sent.findLast(m => m.type === 'get_history');
+              handleMessage({
+                type: 'history',
+                pane_id: 'rex:block:c1',
+                request_id: req.request_id,
+                revision: 'rev-filter-1',
+                total: 4,
+                has_more: false,
+                messages: [
+                  {uuid: 'u1', role: 'user', text: 'fix parser', ts: '2026-12-27T05:00:00Z'},
+                  {uuid: 't1', role: 'tool', tool: 'Edit', target: 'relay/git_ops.py', text: 'Edit relay/git_ops.py', diff: '+new line', added: 1, removed: 0, ts: '2026-12-27T05:00:02Z'},
+                  {uuid: 't2', role: 'tool', tool: 'Bash', target: 'pytest', text: 'Bash pytest', error: true, result: 'exit 1', ts: '2026-12-27T05:00:04Z'},
+                  {uuid: 'a1', role: 'assistant', text: 'Fixed.', ts: '2026-12-27T05:00:06Z'},
+                ],
+              });
+            }""")
+            self.assertEqual(page.locator("#termModelBadge").inner_text(), "Opus 5.6")
+            self.assertTrue(page.locator("#termModelBadge").is_visible())
+
+            page.locator("#historyFindBtn").click()
+            self.assertTrue(page.locator("#historyFilterBar").is_visible())
+            page.locator('#historyFilterBar [data-hist-filter="user"]').click()
+            self.assertIn("1 in 4", page.locator("#historyCount").inner_text())
+            page.locator('#historyFilterBar [data-hist-filter="diff"]').click()
+            self.assertIn("1 in 4", page.locator("#historyCount").inner_text())
+            page.locator('#historyFilterBar [data-hist-filter="error"]').click()
+            self.assertIn("1 in 4", page.locator("#historyCount").inner_text())
+            page.locator('#historyFilterBar [data-hist-filter="all"]').click()
+
+            # Git changes drawer: status -> click file -> colored diff -> insert @path.
+            page.locator("#gitStatusBtn").click()
+            page.evaluate("""() => {
+              const req = window.__sent.findLast(m => m.type === 'get_git_status');
+              handleMessage({
+                type: 'git_status',
+                pane_id: 'rex:block:c1',
+                request_id: req.request_id,
+                is_repo: true,
+                branch: 'main',
+                ahead: 1,
+                behind: 0,
+                files: [{path: 'relay/git_ops.py', status: 'M', staged: false, unstaged: true, additions: 3, deletions: 1}],
+              });
+            }""")
+            self.assertIn("main", page.locator("#gitDrawerBranch").inner_text())
+            page.locator("#gitDrawer .git-file-btn").click()
+            page.evaluate("""() => {
+              const req = window.__sent.findLast(m => m.type === 'get_git_diff');
+              handleMessage({
+                type: 'git_diff',
+                pane_id: 'rex:block:c1',
+                path: 'relay/git_ops.py',
+                staged: false,
+                request_id: req.request_id,
+                diff: '@@ -1 +1 @@\\n-old\\n+new\\n',
+                truncated: false,
+              });
+            }""")
+            self.assertTrue(page.locator("#gitDrawer .hist-diff-add", has_text="+new").is_visible())
+            page.locator("#gitDrawer .git-mention-btn").click()
+            self.assertFalse(page.locator("#gitDrawer").is_visible())
+            self.assertEqual(page.locator("#termInput").input_value(), "@relay/git_ops.py ")
+
+            # @file autocomplete menu via input + Enter.
+            page.fill("#termInput", "check @git")
+            page.wait_for_timeout(160)
+            page.evaluate("""() => {
+              const req = window.__sent.findLast(m => m.type === 'list_files');
+              handleMessage({
+                type: 'file_list',
+                pane_id: 'rex:block:c1',
+                query: 'git',
+                request_id: req.request_id,
+                files: ['relay/git_ops.py', 'web/js/git.js'],
+              });
+            }""")
+            self.assertTrue(page.locator("#fileMentionMenu").is_visible())
+            page.locator("#termInput").press("ArrowDown")
+            page.locator("#termInput").press("Enter")
+            self.assertEqual(page.locator("#termInput").input_value(), "check @web/js/git.js ")
+
+            # Offline SVG QR pairing generates a local SVG matrix with zero external image URLs.
+            page.evaluate("toggleSettings()")
+            page.locator("#pairingQrBtn").click()
+            self.assertTrue(page.locator("#pairingQrPanel").is_visible())
+            svg = page.locator("#pairingQrBox svg.qr-svg")
+            self.assertTrue(svg.is_visible())
+            qr_check = page.evaluate("""() => {
+              const m = qrEncodeMatrix('https://example.local:8375/?token=abc123');
+              return {
+                size: m ? m.length : 0,
+                tlCorner: m ? [m[0][0], m[0][6], m[6][0], m[3][3]] : [],
+                darkModule: m ? m[m.length - 8][8] : 0,
+                hasExtImg: Boolean(document.querySelector('#pairingQrBox img')),
+              };
+            }""")
+            self.assertGreaterEqual(qr_check["size"], 21)
+            self.assertEqual(qr_check["tlCorner"], [1, 1, 1, 1])
+            self.assertEqual(qr_check["darkModule"], 1)
+            self.assertFalse(qr_check["hasExtImg"])
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

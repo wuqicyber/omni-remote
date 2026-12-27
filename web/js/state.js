@@ -190,6 +190,7 @@ function saveCurrentSession() {
   }
   saveSessions(sessions);
   renderSessions();
+  if (typeof syncFleetConnections === 'function') syncFleetConnections();
   if (window.cue) cue('success');
 }
 
@@ -209,6 +210,7 @@ function deleteSession(idx, e) {
     sessions.splice(idx, 1);
     saveSessions(sessions);
     renderSessions();
+    if (typeof syncFleetConnections === 'function') syncFleetConnections();
   }
 }
 
@@ -217,16 +219,22 @@ function renderSessions() {
   const el = document.getElementById('sessionList');
   if (!sessions.length) {
     el.innerHTML = '<div style="font-size:0.75rem;color:var(--muted)">' + tr('No saved sessions') + '</div>';
+    if (typeof renderFleetHostBar === 'function') renderFleetHostBar();
     return;
   }
   const currentUrl = localStorage.getItem('herdr_relay_url') || '';
-  el.innerHTML = sessions.map((s, i) => `
+  const itemsHtml = sessions.map((s, i) => `
     <div class="session-item${s.url === currentUrl ? ' active' : ''}" onclick="switchSession(${i})">
       <span class="session-name">${escapeHtml(s.name)}</span>
       <span class="session-url">${escapeHtml(new URL(s.url).hostname)}</span>
       <button onclick="deleteSession(${i}, event)" aria-label="Delete" style="background:none;border:none;color:var(--muted);cursor:pointer;padding:4px">×</button>
     </div>
   `).join('');
+  const aggToggle = sessions.length >= 2 && typeof fleetAggregate !== 'undefined'
+    ? `<div class="pref-row" style="margin-top:8px"><div class="pref-info"><div class="pref-title">${escapeHtml(tr('Aggregate all hosts in Inbox'))}</div><div class="hint">${escapeHtml(tr('Watch alerts and running agents across every saved relay in one view.'))}</div></div><button type="button" class="pref-toggle" id="fleetAggregateToggle" role="switch" aria-checked="${fleetAggregate}" onclick="toggleFleetAggregate()">${escapeHtml(tr(fleetAggregate ? 'On' : 'Off'))}</button></div>`
+    : '';
+  el.innerHTML = itemsHtml + aggToggle;
+  if (typeof renderFleetHostBar === 'function') renderFleetHostBar();
 }
 
 // Connection
@@ -346,6 +354,7 @@ function setStatus(status) {
   }
   renderRelayStatus();
   renderChatActivity();
+  if (typeof renderFleetHostBar === 'function') renderFleetHostBar();
 }
 
 function renderRelayStatus() {

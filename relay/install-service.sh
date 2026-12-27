@@ -472,6 +472,19 @@ if [ -z "${HERDR_VAPID_PRIVATE:-}" ] || [ -z "${HERDR_VAPID_PUBLIC:-}" ]; then
     fi
 fi
 
+# Apple Push (iOS Web Push) silently rejects mailto:herdr@localhost. Let interactive installs set
+# a real mailto: or https: contact URI while keeping non-interactive runs deterministic.
+if [ -n "${HERDR_VAPID_PUBLIC:-}" ] && [ -z "${HERDR_VAPID_SUBJECT:-}" ] && [ -t 0 ]; then
+    echo "  iOS Web Push requires a valid VAPID contact URI (mailto:you@example.com or https://...)."
+    printf "  VAPID subject (leave blank to keep default): "
+    read -r INPUT_VAPID_SUBJECT || true
+    case "$INPUT_VAPID_SUBJECT" in
+        mailto:*|https://*) HERDR_VAPID_SUBJECT="$INPUT_VAPID_SUBJECT" ;;
+        "") ;;
+        *) echo "  Warning: ignoring invalid VAPID subject (must start with mailto: or https://)." ;;
+    esac
+fi
+
 # --- Telegram configuration ---
 
 TELEGRAM_TOKEN="${HERDR_TG_TOKEN:-}"
@@ -992,6 +1005,7 @@ HERDR_CLOUDFLARED_PATH=${CLOUDFLARED_PATH:-}
 HERDR_TG_ENABLED=$TELEGRAM_ENABLED
 HERDR_TG_USERNAME=${HERDR_TG_USERNAME:-}
 HERDR_TG_CHAT_TYPE=${HERDR_TG_CHAT_TYPE:-unknown}
+HERDR_VAPID_SUBJECT=${HERDR_VAPID_SUBJECT:-}
 EOF
 )
 chmod 644 "$CONFIG_TMP"

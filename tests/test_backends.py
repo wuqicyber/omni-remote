@@ -1667,6 +1667,59 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
             a_done, _, _, _ = mod.poll_rex()
             self.assertEqual(a_done[0]["status"], "done")
 
+    def test_hc_rpc_client_persistent_pipe_and_herdr_app_actions(self):
+        mod = load_backends()
+        # Verify _HcRpcClient speaks persistent newline-delimited JSON-RPC over a real pipe.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_hc = Path(tmp) / "fake_hc.py"
+            fake_hc.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    req = json.loads(line)\n"
+                "    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'method':req['method'],'n':req['id']}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            fake_hc.chmod(0o755)
+            rpc = mod._HcRpcClient()
+            try:
+                ok1, r1 = rpc.call(str(fake_hc), "terminal.list", {})
+                ok2, r2 = rpc.call(str(fake_hc), "terminal.get", {"terminal": "t1"})
+                self.assertTrue(ok1 and ok2)
+                self.assertEqual(r1, {"method": "terminal.list", "n": 1})
+                self.assertEqual(r2, {"method": "terminal.get", "n": 2})
+            finally:
+                rpc.close()
+
+            # Federated hc put + herdr-app focus / tab.rename / tab.close
+            spool = Path(tmp) / "upload.part"
+            spool.write_bytes(b"hello")
+            with mod._lock:
+                mod._pane_meta["hc::fed"] = {"backend": "hc", "raw_id": "box/t7"}
+                mod._tab_meta["hc:tab:t1"] = {"backend": "hc", "raw_id": "raw-tab-1", "app_tab": True}
+            self.assertTrue(mod.is_federated_hc_pane("hc::fed"))
+
+            seen_cmds = []
+            def fake_run(argv, timeout=8.0):
+                seen_cmds.append(list(argv))
+                if "put" in argv:
+                    return _proc(json.dumps({"path": "/remote/uploads/pic.png"}))
+                return _proc("{}")
+
+            with mock.patch.object(mod, "find_hc_bin", return_value="/bin/hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value="/bin/herdr-app"), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=fake_run):
+                dest = mod.put_file_via_hc(str(spool), "hc::fed", "pic.png")
+                self.assertEqual(dest, "/remote/uploads/pic.png")
+                self.assertFalse(spool.exists())
+                self.assertTrue(mod.focus_target("pane", "hc::fed"))
+                self.assertTrue(mod.rename_tab("hc:tab:t1", "Build"))
+                self.assertTrue(mod.close_tab("hc:tab:t1"))
+
+            self.assertEqual(seen_cmds[1], ["/bin/herdr-app", "do", "agent.focus", json.dumps({"terminal": "box/t7"})])
+            self.assertEqual(seen_cmds[2], ["/bin/herdr-app", "do", "tab.rename", json.dumps({"tab": "raw-tab-1", "name": "Build"})])
+            self.assertEqual(seen_cmds[3], ["/bin/herdr-app", "do", "tab.close", json.dumps({"tab": "raw-tab-1"})])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ pass the relay's strict ID allowlist without relaxing security invariants.
 
 from __future__ import annotations
 
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ import sqlite3
 import stat
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from urllib.parse import unquote
@@ -1266,6 +1268,199 @@ def _run_json(argv: list[str], timeout: float) -> dict:
     return {}
 
 
+_ORIG_RUN_CMD = _run_cmd
+_ORIG_RUN_JSON = _run_json
+
+
+class _HcRpcClient:
+    """Persistent `hc connect` JSON-RPC 2.0 pipe that eliminates per-tick `hc` forks."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._bin: str = ""
+        self._buf = bytearray()
+        self._next_id = 0
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset_locked()
+
+    def _reset_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._bin = ""
+        self._buf.clear()
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _ensure_locked(self, hc_bin: str) -> bool:
+        if self._proc is not None and self._proc.poll() is None and self._bin == hc_bin:
+            return True
+        self._reset_locked()
+        try:
+            self._proc = subprocess.Popen(
+                [hc_bin, "connect"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            self._bin = hc_bin
+            return True
+        except OSError:
+            self._proc = None
+            self._bin = ""
+            return False
+
+    def _readline_locked(self, deadline: float) -> bytes | None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return None
+        fd = proc.stdout.fileno()
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl >= 0:
+                line = bytes(self._buf[:nl])
+                del self._buf[:nl + 1]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            with selectors.DefaultSelector() as sel:
+                sel.register(fd, selectors.EVENT_READ)
+                if not sel.select(timeout=remaining):
+                    return None
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return None
+            self._buf.extend(chunk)
+
+    def call(self, hc_bin: str, method: str, params: dict | None = None,
+             timeout: float = 4.0) -> tuple[bool, dict | None]:
+        with self._lock:
+            for attempt in range(2):
+                if not self._ensure_locked(hc_bin):
+                    return False, None
+                proc = self._proc
+                if proc is None or proc.stdin is None:
+                    return False, None
+                self._next_id += 1
+                req_id = self._next_id
+                payload = (json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": params or {},
+                }) + "\n").encode("utf-8")
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except OSError:
+                    self._reset_locked()
+                    if attempt == 0:
+                        continue
+                    return False, None
+                deadline = time.monotonic() + timeout
+                while True:
+                    raw = self._readline_locked(deadline)
+                    if raw is None:
+                        self._reset_locked()
+                        if attempt == 0:
+                            break
+                        return False, None
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(msg, dict) or msg.get("id") != req_id:
+                        continue
+                    if "error" in msg:
+                        return False, None
+                    res = msg.get("result")
+                    return True, res if isinstance(res, dict) else {}
+            return False, None
+
+
+_hc_rpc = _HcRpcClient()
+atexit.register(_hc_rpc.close)
+
+
+def _hc_use_rpc(hc_bin: str) -> bool:
+    return (
+        _env_enabled("OMNI_HC_RPC", True)
+        and _run_cmd is _ORIG_RUN_CMD
+        and _run_json is _ORIG_RUN_JSON
+        and os.path.isfile(hc_bin)
+        and os.access(hc_bin, os.X_OK)
+    )
+
+
+def _hc_fetch_json(hc_bin: str, method: str, params: dict, cli_argv: list[str],
+                   timeout: float = 4.0) -> dict | None:
+    if _hc_use_rpc(hc_bin):
+        ok, res = _hc_rpc.call(hc_bin, method, params, timeout=timeout)
+        if ok and isinstance(res, dict):
+            return res
+    proc = _run_cmd(cli_argv, timeout=timeout)
+    if not proc or proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def is_federated_hc_pane(pane_id: str) -> bool:
+    """True when `pane_id` targets a terminal on a federated `hc` peer (`machine/t7`)."""
+    meta = get_pane_meta(pane_id)
+    return bool(meta and meta.get("backend") == "hc" and "/" in str(meta.get("raw_id") or ""))
+
+
+def put_file_via_hc(spool_path: str, pane_id: str, clean_filename: str, *, timeout: float = 120.0) -> str:
+    """Deliver an uploaded file to a federated `hc` terminal via `hc put --json`."""
+    meta = get_pane_meta(pane_id)
+    if not meta or meta.get("backend") != "hc" or not meta.get("raw_id"):
+        raise OSError(f"unknown hc pane {pane_id}")
+    hc_bin = find_hc_bin()
+    if not hc_bin:
+        raise OSError("hc binary not found")
+    with tempfile.TemporaryDirectory() as staging:
+        staged = os.path.join(staging, clean_filename)
+        shutil.copyfile(spool_path, staged)
+        proc = _run_cmd([hc_bin, "put", "--json", meta["raw_id"], staged], timeout=timeout)
+    if not proc or proc.returncode != 0:
+        detail = ((proc.stderr or proc.stdout) if proc else "hc put failed").strip()[:200]
+        raise OSError(detail or "hc put failed")
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise OSError("hc put returned invalid JSON") from exc
+    dest = str(data.get("path") or "").strip() if isinstance(data, dict) else ""
+    if not dest:
+        raise OSError("hc put returned no destination path")
+    os.remove(spool_path)
+    return dest
+
+
 def _detect_agent_kind(app_hint: str = "", process_name: str = "", argv: list[str] | None = None,
                        title: str = "") -> str:
     """Return a normalized coding-agent name if recognized, else ''."""
@@ -1378,6 +1573,7 @@ def _hc_app_layout() -> dict[str, dict]:
                     continue
                 mapping[addr] = {
                     "raw_space": space["id"],
+                    "raw_tab": tab["id"],
                     "folder": space.get("folder") if isinstance(space.get("folder"), str) else "",
                     "workspace_id": ws_id, "workspace_label": space_name, "workspace_number": s_idx,
                     "tab_id": tab_id, "tab_label": tab_name, "tab_number": t_idx,
@@ -1420,16 +1616,12 @@ def _classify_hc_terminal(merged: dict) -> dict:
 
 
 def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
-    """Poll `hc ls --json`. Returns (agents, shells, workspaces, tabs)."""
+    """Poll `hc` via persistent `hc connect` JSON-RPC (fallback `hc ls --json`)."""
     hc_bin = find_hc_bin()
     if not hc_bin or not _env_enabled("OMNI_ENABLE_HC", True):
         return [], [], [], []
-    proc = _run_cmd([hc_bin, "ls", "--json"], timeout=6.0)
-    if not proc or proc.returncode != 0:
-        return [], [], [], []
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+    payload = _hc_fetch_json(hc_bin, "terminal.list", {}, [hc_bin, "ls", "--json"], timeout=6.0)
+    if not payload:
         return [], [], [], []
     terminals = payload.get("terminals")
     if not isinstance(terminals, list):
@@ -1450,11 +1642,15 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     hc_details: dict[str, dict] = {}
     if compact_local:
         def _fetch_hc_detail(addr: str) -> dict:
-            data = _run_json([hc_bin, "get", addr, "--json"], timeout=3.0)
-            return data if data.get("address") == addr and data.get("state") == "live" else {}
+            data = _hc_fetch_json(
+                hc_bin, "terminal.get", {"terminal": addr}, [hc_bin, "get", addr, "--json"], timeout=3.0,
+            ) or {}
+            term = data.get("terminal") if isinstance(data.get("terminal"), dict) else data
+            return term if term.get("address") == addr and term.get("state") == "live" else {}
 
-        if len(compact_local) == 1:
-            hc_details[compact_local[0]] = _fetch_hc_detail(compact_local[0])
+        if len(compact_local) == 1 or _hc_use_rpc(hc_bin):
+            for addr in compact_local:
+                hc_details[addr] = _fetch_hc_detail(addr)
         else:
             with ThreadPoolExecutor(max_workers=min(6, len(compact_local))) as pool:
                 futs = {pool.submit(_fetch_hc_detail, addr): addr for addr in compact_local}
@@ -1703,8 +1899,12 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
         _space_meta.update(launch_spaces)
         for k in [k for k, v in _tab_meta.items() if v.get("backend") == "hc"]:
             _tab_meta.pop(k, None)
+        raw_tabs_by_id = {loc["tab_id"]: loc["raw_tab"] for loc in layout.values() if loc.get("raw_tab")}
         for tab_id in tab_map:
-            _tab_meta[tab_id] = {"backend": "hc", "raw_id": tab_id}
+            entry = {"backend": "hc", "raw_id": raw_tabs_by_id.get(tab_id, tab_id)}
+            if tab_id in raw_tabs_by_id:
+                entry["app_tab"] = True
+            _tab_meta[tab_id] = entry
 
     return agents, shells, list(ws_map.values()), list(tab_map.values())
 
@@ -3036,8 +3236,18 @@ def send_keys_result(pane_id: str, keys: list[str], *, pane_kind: str | None = N
 
 
 def focus_target(kind: str, ident: str) -> bool:
-    """Focus a block/window; selecting a Rex session requires an explicit client."""
-    if backend_of(ident) != "rex" or kind not in {"pane", "tab"}:
+    """Focus a block/window in Rex or a terminal in Herdr Desktop."""
+    backend = backend_of(ident)
+    if backend == "hc":
+        if kind != "pane":
+            return False
+        app = find_herdr_app_bin()
+        meta = get_pane_meta(ident)
+        if not app or not meta or meta.get("backend") != "hc":
+            return False
+        proc = _run_cmd([app, "do", "agent.focus", json.dumps({"terminal": meta["raw_id"]})], timeout=6.0)
+        return bool(proc and proc.returncode == 0)
+    if backend != "rex" or kind not in {"pane", "tab"}:
         return False
     rex_bin = find_rex_bin()
     if not rex_bin:
@@ -3111,7 +3321,15 @@ def create_tab(workspace_id: str, label: str = "", *, program: str = "shell", fr
 
 def rename_tab(tab_id: str, label: str) -> bool:
     meta = get_tab_meta(tab_id)
-    if not meta or meta["backend"] != "rex" or not label:
+    if not meta or not label:
+        return False
+    if meta["backend"] == "hc":
+        app = find_herdr_app_bin()
+        if not app or not meta.get("app_tab"):
+            return False
+        proc = _run_cmd([app, "do", "tab.rename", json.dumps({"tab": meta["raw_id"], "name": label})], timeout=6.0)
+        return bool(proc and proc.returncode == 0)
+    if meta["backend"] != "rex":
         return False
     rex_bin = find_rex_bin()
     if not rex_bin:
@@ -3123,7 +3341,15 @@ def rename_tab(tab_id: str, label: str) -> bool:
 
 def close_tab(tab_id: str) -> bool:
     meta = get_tab_meta(tab_id)
-    if not meta or meta["backend"] != "rex":
+    if not meta:
+        return False
+    if meta["backend"] == "hc":
+        app = find_herdr_app_bin()
+        if not app or not meta.get("app_tab"):
+            return False
+        proc = _run_cmd([app, "do", "tab.close", json.dumps({"tab": meta["raw_id"]})], timeout=6.0)
+        return bool(proc and proc.returncode == 0)
+    if meta["backend"] != "rex":
         return False
     rex_bin = find_rex_bin()
     if not rex_bin:
