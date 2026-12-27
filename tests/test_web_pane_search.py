@@ -204,7 +204,7 @@ class WebPaneSearchTests(unittest.TestCase):
           render();
         }""")
         expect(self.field).to_have_value("search probe")
-        expect(result).to_contain_text("codex")
+        expect(result).to_contain_text("Codex")
         expect(result).to_be_focused()
         result.press("Enter")
         expect(self.dialog).to_be_hidden()

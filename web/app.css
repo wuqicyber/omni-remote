@@ -240,8 +240,8 @@ body { font-family: var(--font-mono); background: var(--bg); color: var(--text);
 .agent:not(.shell) .meta { display: flex; align-items: baseline; }
 .agent .card-context, .agent .card-handle { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .agent .card-context { flex-shrink: 2; }
-.agent .card-identity { flex: none; }
-.agent .card-identity .src-badge { margin: 0; }
+.agent .card-identity { flex: none; display: inline-flex; align-items: center; gap: 4px; }
+.agent .card-identity .src-badge, .agent .card-identity .agent-badge { margin: 0; }
 .card-timing { display: grid; gap: 2px; max-width: 9em; text-align: end; }
 .card-status { color: var(--muted); font: 600 .66rem system-ui, sans-serif; }
 .agent.blocked .card-status { color: var(--red); }
@@ -279,8 +279,28 @@ body { font-family: var(--font-mono); background: var(--bg); color: var(--text);
 .src-badge.src-rex { color: var(--src-rex); background: color-mix(in srgb, var(--src-rex) 15%, transparent); border: 1px solid color-mix(in srgb, var(--src-rex) 38%, transparent); }
 .src-badge.src-core { color: var(--src-core); background: color-mix(in srgb, var(--src-core) 15%, transparent); border: 1px solid color-mix(in srgb, var(--src-core) 38%, transparent); }
 .src-badge.src-tui { color: var(--src-tui); background: color-mix(in srgb, var(--src-tui) 15%, transparent); border: 1px solid color-mix(in srgb, var(--src-tui) 38%, transparent); }
+/* AI harness badges (Claude / Codex / Antigravity / OMP / Pi / OpenCode / Cursor / Gemini / Kimi) */
+.agent-badge {
+  --agent-accent: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  font-size: 0.58rem; font-weight: 700; letter-spacing: 0.02em;
+  padding: 1.5px 5px; border-radius: 5px; line-height: 1.3; vertical-align: middle;
+  color: var(--agent-accent);
+  background: color-mix(in srgb, var(--agent-accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--agent-accent) 36%, transparent);
+}
+.agent-badge.compact { font-size: 0.54rem; padding: 1px 4px; border-radius: 4px; }
+.agent-badge.agent-claude { --agent-accent: light-dark(#b84a1e, #f29d72); }
+.agent-badge.agent-codex { --agent-accent: light-dark(#0c7c59, #5ad8b0); }
+.agent-badge.agent-agy { --agent-accent: light-dark(#5643cc, #a89bff); }
+.agent-badge.agent-omp { --agent-accent: light-dark(#ad2e6b, #f38bb8); }
+.agent-badge.agent-pi { --agent-accent: light-dark(#0b6f99, #67c9f0); }
+.agent-badge.agent-opencode { --agent-accent: light-dark(#4d7c0f, #a3e635); }
+.agent-badge.agent-cursor { --agent-accent: light-dark(#1d5ed6, #7cb2ff); }
+.agent-badge.agent-gemini { --agent-accent: light-dark(#7c3aed, #c4b5fd); }
+.agent-badge.agent-kimi { --agent-accent: light-dark(#0f766e, #5eead4); }
 .term-title-wrap { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; height: 28px; }
-.term-title-wrap .src-badge { height: 18px; margin-right: 0; }
+.term-title-wrap .src-badge, .term-title-wrap .agent-badge { height: 18px; margin-right: 0; }
 
 .omni-bar { padding: 10px 12px 4px; }
 #omniFilterButton, .omni-filter-summary button, .omni-filter-actions button { min-height: 36px; padding: 0 9px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--text); font: .78rem system-ui, sans-serif; cursor: pointer; }
@@ -781,9 +801,38 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .term-editor-fit .compose-drawer { min-height: 0; flex-shrink: 1; overflow-y: auto; }
 .term-editor-fit #composeInput { min-height: 48px; max-height: max(48px, calc(var(--term-vp-height) / 3)); }
 
+.agent[aria-current="true"] {
+  background: color-mix(in srgb, var(--blue) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--border));
+}
+.hist-working-meta {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 48%;
+}
+.hist-working-meta[hidden] { display: none; }
+.palette-tabs { display: inline-flex; gap: 4px; background: var(--bg); padding: 2px; border-radius: 8px; border: 1px solid var(--border); }
+.palette-tab { padding: 4px 10px; border-radius: 6px; border: none; background: transparent; color: var(--muted); font-size: 0.78rem; font-weight: 600; cursor: pointer; }
+.palette-tab[aria-selected="true"] { background: var(--blue); color: var(--on-accent); }
+.snippet-add-row { display: flex; gap: 6px; margin: 0 12px 6px; }
+.snippet-add-row[hidden] { display: none; }
+.snippet-add-row input { flex: 1; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 16px; min-width: 0; }
+.snippet-add-row button { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--blue); background: var(--blue); color: var(--on-accent); font-size: 0.78rem; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+.snippet-row { display: flex; align-items: center; gap: 6px; padding: 6px 4px; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.snippet-row:last-child { border-bottom: none; }
+.snippet-insert { flex: 1; text-align: left; background: none; border: none; color: var(--text); font-size: 0.82rem; padding: 6px 8px; border-radius: 6px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.snippet-insert:hover { background: var(--border); }
+.snippet-send { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--blue); font-size: 0.74rem; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+.snippet-del { padding: 4px 8px; border-radius: 6px; border: none; background: none; color: var(--muted); font-size: 0.95rem; cursor: pointer; flex-shrink: 0; }
+.snippet-del:hover { color: var(--red); }
+
 /* Desktop */
 @media (min-width: 768px) {
-  body { max-width: 960px; margin: 0 auto; padding: 0 16px; }
+  body { max-width: 960px; margin: 0 auto; padding: 0 max(16px, env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0px) max(16px, env(safe-area-inset-left, 0px)); }
   /* relative, not static: the history panel is absolutely positioned, and a static parent sent it
      to the viewport instead -- full-bleed and over the app header.
      `top` has to go with the fixed positioning it was written for. Under `relative` it does not
@@ -801,6 +850,40 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
   .section-header { grid-column: 1 / -1; }
   .tab-heading, .empty-tab { grid-column: 1 / -1; }
   .chip-strip { grid-column: 1 / -1; }
+}
+@media (min-width: 768px) and (pointer: coarse) {
+  body.session-view-open {
+    max-width: none;
+    height: var(--term-vp-page-bottom, 100dvh);
+    overflow: hidden;
+    padding: 0 0 0 env(safe-area-inset-left, 0px);
+    display: grid;
+    grid-template-columns: clamp(260px, 36%, 340px) minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  body.session-view-open > .header { grid-column: 1 / -1; grid-row: 1; padding-right: calc(14px + env(safe-area-inset-right, 0px)); }
+  body.session-view-open > #agentListView {
+    display: flex !important;
+    flex-direction: column;
+    grid-column: 1;
+    grid-row: 2;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    border-right: 1px solid var(--border);
+  }
+  body.session-view-open > #agentListView .agents { display: block; padding: 8px 10px 24px; }
+  body.session-view-open > .terminal-view.active {
+    grid-column: 2;
+    grid-row: 2;
+    height: auto;
+    min-height: 0;
+    inset: 0;
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+  body.session-view-open .term-content { min-height: 0; margin-right: calc(-1 * env(safe-area-inset-right, 0px)); }
+  body.session-view-open .term-header .back { display: none; }
 }
 @media (min-width: 960px) {
   body { max-width: 1280px; }

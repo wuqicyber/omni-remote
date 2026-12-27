@@ -1488,6 +1488,147 @@ class WebHistoryPanelTests(unittest.TestCase):
         finally:
             page.close()
 
+    def test_working_elapsed_meta_snippets_palette_and_active_card_marker(self):
+        page = self._open("Asia/Shanghai")
+        page.set_viewport_size({"width": 1100, "height": 820})
+        try:
+            page.evaluate("""() => {
+              const now = Date.now();
+              window.sent = [];
+              ws = {readyState: 1, send: raw => sent.push(JSON.parse(raw))};
+              relayConnection = 'connected';
+              agents = [
+                {
+                  pane_id: 'rex:block:agy1',
+                  agent: 'agy',
+                  label: 'agy-1',
+                  project: 'omni',
+                  status: 'working',
+                  title: 'Auditing relay',
+                  last_active_at: now - 125000,
+                  has_session: true,
+                  chat_target: 't-agy1',
+                  source: 'rex',
+                },
+                {
+                  pane_id: 'rex:block:cl1',
+                  agent: 'claude',
+                  label: 'cl-1',
+                  project: 'omni',
+                  status: 'done',
+                  title: 'Finished claude',
+                  last_active_at: now - 5000,
+                  last_seen_at: now - 1000,
+                  has_session: true,
+                  chat_target: 't-cl1',
+                  source: 'rex',
+                },
+                {
+                  pane_id: 'hc:t3',
+                  agent: 'codex',
+                  label: 'cx-1',
+                  project: 'omni',
+                  status: 'idle',
+                  title: 'Codex task',
+                  has_session: true,
+                  chat_target: 't-cx1',
+                  source: 'herdr-core',
+                },
+                {
+                  pane_id: 'w1:p4',
+                  agent: 'omp',
+                  label: 'omp-1',
+                  project: 'omni',
+                  status: 'idle',
+                  title: 'OMP task',
+                  has_session: true,
+                  source: 'herdr',
+                },
+              ];
+              render();
+              openTerminal('rex:block:agy1');
+              clearInterval(refreshInterval);
+              const req = sent.findLast(m => m.type === 'get_history');
+              handleMessage({
+                type: 'history',
+                pane_id: 'rex:block:agy1',
+                request_id: req.request_id,
+                revision: 'rev-work-1',
+                total: 2,
+                has_more: false,
+                messages: [
+                  {uuid: 'u1', role: 'user', text: 'check performance', ts: '2026-12-27T05:00:00Z'},
+                  {uuid: 't1', role: 'tool', tool: 'Bash', target: 'pytest', text: 'Bash pytest', ts: '2026-12-27T05:00:05Z'},
+                ],
+              });
+            }""")
+            self.assertEqual(page.locator("#historyWorkingLabel").inner_text(), "Working · Auditing relay")
+            meta = page.locator("#historyWorkingMeta").inner_text()
+            self.assertIn("2m", meta)
+            self.assertIn("Bash · pytest", meta)
+
+            # AI harness badges render clearly on cards and in the session header.
+            self.assertEqual(
+                page.locator('#agentListView .agent[data-pane-id="rex:block:agy1"] .agent-badge').inner_text(),
+                "Antigravity",
+            )
+            self.assertEqual(
+                page.locator('#agentListView .agent[data-pane-id="rex:block:cl1"] .agent-badge').inner_text(),
+                "Claude",
+            )
+            self.assertEqual(
+                page.locator('#agentListView .agent[data-pane-id="hc:t3"] .agent-badge').inner_text(),
+                "Codex",
+            )
+            self.assertEqual(
+                page.locator('#agentListView .agent[data-pane-id="w1:p4"] .agent-badge').inner_text(),
+                "OMP",
+            )
+            self.assertEqual(page.locator("#termAgentBadge").inner_text(), "Antigravity")
+            self.assertTrue(page.locator("#termAgentBadge").is_visible())
+
+            # Active sidebar card carries aria-current="true" and updates on switch/close.
+            self.assertEqual(
+                page.locator('#agentListView .agent[data-pane-id="rex:block:agy1"]').get_attribute("aria-current"),
+                "true",
+            )
+            self.assertIsNone(
+                page.locator('#agentListView .agent[data-pane-id="rex:block:cl1"]').get_attribute("aria-current")
+            )
+
+            # Command palette includes agy commands and customizable Snippets tab.
+            page.evaluate("openCommandPalette()")
+            self.assertTrue(page.locator("#cmdList", has_text="/artifact").is_visible())
+            page.locator("#paletteTabSnippets").click()
+            self.assertTrue(page.locator("#snippetAddRow").is_visible())
+            page.fill("#snippetNewInput", "Ship it after tests")
+            page.locator("#snippetAddRow button").click()
+            self.assertTrue(page.locator("#cmdList .snippet-insert", has_text="Ship it after tests").is_visible())
+            page.locator("#cmdList .snippet-insert", has_text="Ship it after tests").click()
+            self.assertFalse(page.locator("#cmdPalette").is_visible())
+            self.assertEqual(page.locator("#termInput").input_value(), "Ship it after tests")
+
+            # Closing terminal clears active card marker, and AI Type filter narrows Inbox cleanly.
+            page.evaluate("closeTerminal()")
+            self.assertIsNone(
+                page.locator('#agentListView .agent[data-pane-id="rex:block:agy1"]').get_attribute("aria-current")
+            )
+            page.locator("#omniFilterButton").click()
+            page.select_option("#agentFilter", "claude")
+            page.locator("#applyOmniFilters").click()
+            page.wait_for_selector("#omniFilterSummary", state="visible")
+            self.assertEqual(page.locator("#omniFilterLabel").inner_text(), "Claude")
+            self.assertEqual(page.locator("#agentListView .agent").count(), 1)
+            self.assertEqual(
+                page.locator("#agentListView .agent .agent-badge").inner_text(),
+                "Claude",
+            )
+            page.locator("#omniFilterSummary button").click()
+            page.wait_for_selector("#omniFilterSummary", state="hidden")
+            self.assertEqual(page.locator("#agentListView .agent").count(), 4)
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

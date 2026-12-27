@@ -295,6 +295,8 @@ function closeTerminal() { navClose('terminal', hideTerminal); }
 
 function hideTerminal() {
   activePane = null; clearInterval(refreshInterval);
+  if (typeof syncActiveCard === 'function') syncActiveCard();
+  if (typeof stopChatActivityTimer === 'function') stopChatActivityTimer();
   activateReplyPane(null);
   if (typeof hideComposeDrawer === 'function') hideComposeDrawer();
   closeTermDisplay();

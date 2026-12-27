@@ -125,6 +125,9 @@ PANE_WALK_LIMIT = 6
 WS_PORT = int(os.environ.get("HERDR_RELAY_PORT", "8375"))
 RELAY_HOST = os.environ.get("HERDR_RELAY_HOST", "127.0.0.1")
 POLL_INTERVAL = 2
+IDLE_POLL_INTERVAL = max(float(POLL_INTERVAL), float(os.environ.get("HERDR_IDLE_POLL_INTERVAL", "10") or 10))
+PUSH_IDLE_POLL_INTERVAL = max(float(POLL_INTERVAL), min(IDLE_POLL_INTERVAL, 5.0))
+_poll_wakeup = None
 # Reading an idle agent pane to see whether it is really sitting on a question herdr's own
 # detection missed (see pane_awaiting_answer). Every such read is a herdr call -- an SSH round
 # trip on a remote host -- so it is NOT done every tick for every pane. A pane is read when its
@@ -2014,6 +2017,7 @@ def mark_spaces_dirty():
     """Ask the next poll to re-read the hierarchy instead of waiting out the slow cadence."""
     global spaces_dirty
     spaces_dirty = True
+    wake_poll_loop()
 
 
 def resolve_space(kind, ident, host=""):
@@ -3073,9 +3077,26 @@ async def send_current_snapshot(ws):
         )))
 
 
+def current_poll_interval():
+    """Keep active sessions crisp while backing off when no client is watching."""
+    if clients or pending_agent_prompts:
+        return POLL_INTERVAL
+    if push_subscriptions:
+        return max(float(POLL_INTERVAL), min(IDLE_POLL_INTERVAL, PUSH_IDLE_POLL_INTERVAL))
+    return max(float(POLL_INTERVAL), IDLE_POLL_INTERVAL)
+
+
+def wake_poll_loop():
+    if _poll_wakeup is not None:
+        _poll_wakeup.set()
+
+
 async def poll_loop():
+    global _poll_wakeup
+    _poll_wakeup = asyncio.Event()
     cycle = 0
     while True:
+        _poll_wakeup.clear()
         try:
             await _poll_once()
             if cycle % SESSION_REFRESH_EVERY == 0:
@@ -3083,7 +3104,11 @@ async def poll_loop():
         except Exception:
             log.exception("poll cycle failed; retrying")
         cycle += 1
-        await asyncio.sleep(POLL_INTERVAL)
+        interval = current_poll_interval()
+        try:
+            await asyncio.wait_for(_poll_wakeup.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            pass
 
 
 def probe_idle_questions(agents):
@@ -4278,7 +4303,10 @@ async def handle_client(ws):
         device = "script"
 
     log.info("Client connected: ip=%s device=%s origin=%s", ip, device, origin or "-")
+    was_empty = not clients
     clients.add(ws)
+    if was_empty:
+        wake_poll_loop()
     connected_at = time.monotonic()
     upload_slot = {"upload": None}
     try:

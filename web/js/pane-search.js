@@ -63,14 +63,15 @@ function paneSearchGroups(terms) {
       const project = names.get(agentWorkspaceKey(pane)) || pane.workspace_label || pane.project;
       const name = pane.agent ? sessionTaskTitle(pane) : pane.label || pane.title || shortCwd(pane) || id;
       const status = pane.agent ? sessionStatusLabel(pane) : '';
-      if (!matches([name, pane.label, pane.title, project, pane.workspace_label, pane.project, pane.agent, status,
+      const agentLabel = pane.agent ? agentDisplayLabel(pane) : '';
+      if (!matches([name, pane.label, pane.title, project, pane.workspace_label, pane.project, pane.agent, agentLabel, status,
         pane.cwd, id, host, hostLabel(host), source, label, short])) continue;
       const key = JSON.stringify([group, host, id]);
       if (seen.has(key)) continue;
       seen.add(key);
       const unavailable = ambiguous.has(id);
       const meta = [unavailable && tr('Several hosts use this pane ID.'), project !== name && project,
-        pane.agent, label, hostLabel(host), (pane.label && pane.label !== name) ? pane.label : (name !== id && id)]
+        agentLabel || pane.agent, label, hostLabel(host), (pane.label && pane.label !== name) ? pane.label : (name !== id && id)]
         .filter(Boolean).join(' · ');
       results.push({key, id, host, name, meta, status, unavailable});
     }

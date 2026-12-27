@@ -121,6 +121,42 @@ function renderConversationChrome() {
   updateScrollFab();
 }
 
+let chatActivityTimer = null;
+
+function stopChatActivityTimer() {
+  if (chatActivityTimer) {
+    clearInterval(chatActivityTimer);
+    chatActivityTimer = null;
+  }
+}
+
+function formatWorkingElapsed(sinceMs) {
+  if (typeof sinceMs !== 'number' || !Number.isFinite(sinceMs) || sinceMs <= 0) return '';
+  const sec = Math.max(0, Math.floor((Date.now() - sinceMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return `${min}m ${String(remSec).padStart(2, '0')}s`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return `${hr}h ${String(remMin).padStart(2, '0')}m`;
+}
+
+function latestWorkingStep(title) {
+  if (!Array.isArray(history_.turns) || !history_.turns.length) return '';
+  for (let i = history_.turns.length - 1; i >= Math.max(0, history_.turns.length - 6); i--) {
+    const turn = history_.turns[i];
+    if (turn.role === 'user') break;
+    if (turn.role === 'tool' && turn.tool) {
+      const target = (turn.target || '').trim();
+      const shortTarget = target.length > 32 ? '…' + target.slice(-31) : target;
+      const summary = shortTarget ? `${turn.tool} · ${shortTarget}` : turn.tool;
+      return summary === title ? '' : summary;
+    }
+  }
+  return '';
+}
+
 function renderChatActivity() {
   const indicator = document.getElementById('historyWorking');
   if (!indicator) return;
@@ -129,10 +165,28 @@ function renderChatActivity() {
     && !history_.unavailable && relayConnection === 'connected'
     && ws?.readyState === WebSocket.OPEN && pane?.status === 'working');
   const label = document.getElementById('historyWorkingLabel');
+  const title = (pane?.title || '').trim();
   if (label) {
-    const title = (pane?.title || '').trim();
     const nextText = title ? `${tr('Working')} · ${title}` : tr('Working');
     if (label.textContent !== nextText) label.textContent = nextText;
+  }
+  const meta = document.getElementById('historyWorkingMeta');
+  if (meta) {
+    const parts = [];
+    if (visible) {
+      const elapsed = formatWorkingElapsed(pane?.last_active_at);
+      if (elapsed) parts.push(elapsed);
+      const step = latestWorkingStep(title);
+      if (step) parts.push(step);
+    }
+    const nextMeta = parts.join(' · ');
+    if (meta.textContent !== nextMeta) meta.textContent = nextMeta;
+    meta.hidden = !nextMeta;
+  }
+  if (visible && pane?.last_active_at && !document.hidden) {
+    if (!chatActivityTimer) chatActivityTimer = setInterval(renderChatActivity, 1000);
+  } else {
+    stopChatActivityTimer();
   }
   if (visible === !indicator.hidden) return;
   const scroller = document.getElementById('historyContent');

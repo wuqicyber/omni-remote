@@ -4,6 +4,7 @@ const ZH_UI = Object.freeze({
   'Relay connected': 'Relay 已连接', '{count} session': '{count} 个会话', '{count} sessions': '{count} 个会话',
   'Filters': '筛选', 'Clear filters': '清除筛选', 'Apply filters': '应用筛选',
   'Space': '空间', 'Source': '来源', 'All spaces': '全部空间', 'All sources': '全部来源', 'Unavailable space': '不可用的空间',
+  'AI Type': 'AI 类型', 'All AI types': '全部 AI 类型',
   'No sessions match these filters.': '没有符合这些筛选条件的会话。', 'No sessions or terminals to display in this space.': '此空间暂无可显示的会话或终端。',
   'The relay is not listing the panes in this space.': '中继当前未展示此空间中的窗格。',
   'Answer required': '待回答', 'Status updated just now': '状态刚刚更新', 'Status updated {age} ago': '状态更新于 {age}前',
@@ -113,6 +114,11 @@ const ZH_UI = Object.freeze({
   'Code': '代码', 'you': '你', 'agent': 'Agent', 'note': '备注', 'tool': '工具', 'now': '刚刚', '{count}m': '{count} 分钟', '{count}h': '{count} 小时', '{count}d': '{count} 天',
   'No activity yet. Status changes appear here.': '暂无动态。状态变化会显示在这里。',
   'Right arrow': '右方向键', 'Left arrow': '左方向键', 'Up arrow': '上方向键', 'Down arrow': '下方向键',
+  'Snippets': '快捷短语', 'Search snippets…': '搜索短语…', 'Add snippet…': '添加常用短语…', 'Add': '添加',
+  'Insert': '填入输入框', 'Delete': '删除', 'No snippets match': '没有匹配的短语',
+  'Continue': '继续', 'Run full test suite and report results': '跑全量测试并回报结果',
+  'Summarize conclusions and changed files only': '只给结论和改动清单',
+  'Investigate root cause only — do not edit code yet': '先别改代码，只排查根因',
 });
 
 let appLanguageChoice = 'auto';

@@ -70,10 +70,10 @@ function agentCard(a, scope) {
   const handle = title === named ? '' : named;
   const contextHtml = context ? '<span class="card-context">' + escapeHtml(context)
     + '</span><span class="pane-sep"> · </span>' : '';
-  const identityHtml = '<span class="card-identity">' + escapeHtml(a.agent) + ' · '
+  const identityHtml = '<span class="card-identity">' + agentBadgeHtml(a, true)
     + sourceBadgeHtml({source}, true) + '</span>';
   const handleHtml = handle ? `<span class="card-handle"> · ${escapeHtml(handle)}</span>` : '';
-  const accessibleLabel = [title, context, a.agent, SOURCE_META[source].label, handle, status]
+  const accessibleLabel = [title, context, agentDisplayLabel(a), SOURCE_META[source].label, handle, status]
     .filter(Boolean).join(', ');
   const age = formatAge(a.last_active_at);
   const ageLabel = age && (age === tr('now') ? tr('Status updated just now') : tr('Status updated {age} ago', {age}));
@@ -85,7 +85,7 @@ function agentCard(a, scope) {
   // escapes any JS string it is interpolated into -- HTML-escaping it does not help, because the
   // browser decodes the attribute before it parses the handler. The id travels as data only, and
   // bindRowHandlers wires the click and the Enter/Space from the dataset.
-  return `<div class="agent${bucket === 'needs' ? ' blocked' : ''}${bucket === 'ready' ? ' ready' : ''}${a.focused ? ' focused' : ''}" role="button" tabindex="0" aria-label="${escapeAttr(accessibleLabel)}${a.focused ? ', focused in herdr' : ''}" data-pane-id="${escapeAttr(a.pane_id)}" data-agent-name="${escapeAttr(named)}" data-bucket="${bucket}" data-source="${escapeAttr(source)}">
+  return `<div class="agent${bucket === 'needs' ? ' blocked' : ''}${bucket === 'ready' ? ' ready' : ''}${a.focused ? ' focused' : ''}" role="button" tabindex="0"${a.pane_id === activePane ? ' aria-current="true"' : ''} aria-label="${escapeAttr(accessibleLabel)}${a.focused ? ', focused in herdr' : ''}" data-pane-id="${escapeAttr(a.pane_id)}" data-agent-name="${escapeAttr(named)}" data-bucket="${bucket}" data-source="${escapeAttr(source)}">
     <span class="dot status-${bucket}${pulseClass}" style="background:${TRIAGE_COLOR[bucket]}" aria-hidden="true"></span>
     <div class="info"><div class="project"><span class="pane-project">${escapeHtml(title)}</span></div><div class="meta">${contextHtml}${identityHtml}${handleHtml}</div></div>
     <div class="card-right">${timingHtml}<span class="card-chevron" aria-hidden="true">›</span></div>
@@ -103,7 +103,7 @@ function shellCard(p) {
     : named === p.pane_id ? '' : p.pane_id;
   const meta = [secondary, handle].filter(Boolean).map(escapeHtml).join(' · ');
   const srcBadge = typeof sourceBadgeHtml === 'function' ? sourceBadgeHtml(p) : '';
-  return `<div class="agent shell${p.focused ? ' focused' : ''}" role="button" tabindex="0" data-shell="1"
+  return `<div class="agent shell${p.focused ? ' focused' : ''}" role="button" tabindex="0" data-shell="1"${p.pane_id === activePane ? ' aria-current="true"' : ''}
     aria-label="${escapeAttr(named)}, terminal${p.focused ? ', focused in herdr' : ''}"
     data-pane-id="${escapeAttr(p.pane_id)}" data-agent-name="${escapeAttr(named)}" data-source="${escapeAttr(typeof sourceOf === 'function' ? sourceOf(p) : 'herdr')}">
     <span class="dot dot-hollow" aria-hidden="true"></span>
@@ -463,6 +463,14 @@ function renderTerminalTitle(pane, paneId) {
   document.getElementById('termTitle').textContent = kind ? `${name} · ${kind}` : name;
   document.getElementById('terminalView').dataset.runtime = sourceOf(pane);
   updateTermSourceBadge(pane);
+  if (typeof updateTermAgentBadge === 'function') updateTermAgentBadge(pane);
+}
+
+function syncActiveCard() {
+  for (const el of document.querySelectorAll('#agentListView .agent[data-pane-id]')) {
+    if (activePane && el.dataset.paneId === activePane) el.setAttribute('aria-current', 'true');
+    else el.removeAttribute('aria-current');
+  }
 }
 
 function openTerminal(paneId) {
@@ -493,6 +501,7 @@ function openTerminal(paneId) {
     sibsAnchoredTo = null;
   }
   activePane = paneId;
+  syncActiveCard();
   if (entering) {
     resetPaneSync();
     activateReplyPane(paneId);

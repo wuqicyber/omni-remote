@@ -1549,6 +1549,124 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
         self.assertEqual(send_calls[0].args[0],
                          ["rex", "--autostart=false", "send", "-s", sid, "-b", "block:plan", "--submit", "--", "继续执行"])
 
+    def test_live_binding_cache_skips_repeat_lsof_on_unchanged_pid(self):
+        mod = load_backends()
+        cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        with tempfile.TemporaryDirectory() as root:
+            agy_dir = Path(root) / "agy"
+            lock = agy_dir / "presence" / f"{cid}.lock"
+            lock.parent.mkdir(parents=True)
+            lock.touch()
+            procs = {
+                501: {"pid": 501, "ppid": 100, "pgid": 501, "tty": "ttys001", "interactive": True,
+                      "started": "Sun Dec  6 12:53:43 2026", "agent": "agy"},
+            }
+            term = {
+                "address": "t1", "state": "live", "rows": 40, "cwd": "/repo/app", "title": "Task",
+                "foreground": {"pid": 501, "name": "agy", "argv": ["agy"], "cwd": "/repo/app"},
+            }
+            lsof_calls = []
+            def fake_open_files(pids):
+                lsof_calls.append(list(pids))
+                return {p: ([str(lock)] if p == 501 else []) for p in pids}
+
+            with mock.patch.object(mod, "find_hc_bin", return_value="hc"), \
+                 mock.patch.object(mod, "find_herdr_app_bin", return_value=None), \
+                 mock.patch.object(mod, "_AGY_DATA_DIR", str(agy_dir)), \
+                 mock.patch.object(mod, "_CORE_AGENT_CHAT_DIR", str(Path(root) / "no-hooks")), \
+                 mock.patch.object(mod, "_CORE_CHAT_DIR", str(Path(root) / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", return_value=_proc(json.dumps({"terminals": [term]}))), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_open_files_by_pid", side_effect=fake_open_files):
+                a1, _, _, _ = mod.poll_hc()
+                a2, _, _, _ = mod.poll_hc()
+            self.assertEqual(len(lsof_calls), 1)
+            self.assertTrue(a1[0]["has_session"])
+            self.assertEqual(a1[0]["chat_target"], a2[0]["chat_target"])
+
+    def test_claude_screen_working_fallback_and_unix_ws_poll(self):
+        mod = load_backends()
+        working_screen = "\n".join([
+            "● Fermenting… (14m 0s · ↓ 30.7k tokens · still thinking with max effort)",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "  Opus 5.6 │ gui-specdec",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+        ])
+        idle_screen = "\n".join([
+            "Done summarizing.",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "  Opus 5.6 │ gui-specdec",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+        ])
+        modal_screen = "\n".join([
+            "Allow Bash?",
+            "1. Yes",
+            "2. No",
+            "Enter to select · Esc to cancel · esc to interrupt",
+        ])
+        self.assertTrue(mod._claude_screen_is_working(working_screen))
+        self.assertFalse(mod._claude_screen_is_working(idle_screen))
+        self.assertFalse(mod._claude_screen_is_working(modal_screen))
+
+        sid, wid, bid = "session:s1", "window:w1", "block:c1"
+        view = {
+            "session_id": sid, "label": "Proj", "active_window_id": wid,
+            "windows": [{
+                "window_id": wid, "label": "1", "focused_block_id": bid,
+                "layers": [{"kind": "tiled", "blocks": [
+                    {"block_id": bid, "label": "shell", "host_id": "host:local",
+                     "creator_name": "com.superlogical.terminal"},
+                ]}],
+            }],
+        }
+        screen_state = {"text": working_screen}
+
+        class FakeRPC:
+            def __init__(self, *_a, **_k):
+                self.api_revision = 69
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return None
+            def call(self, method, payload=None, **_k):
+                if method == "session.list":
+                    return {"sessions": [{"session_id": sid, "label": "Proj"}]}
+                if method == "session.attach":
+                    return {"view": view}
+                return {}
+            def block_call(self, _s, _b, method, *_a, **_k):
+                if method == "process":
+                    return {"foreground": {"pid": 999, "name": "claude.exe", "argv0": "claude", "cwd": "/repo"}}
+                if method == "program_status":
+                    return {"records": []}
+                if method == "program_resume_records":
+                    return {"records": []}
+                if method == "title":
+                    return {"title": ""}
+                return {}
+            def format_supports_area(self):
+                return True
+            def format_screen(self, *_a, **_k):
+                return screen_state["text"]
+
+        with mock.patch.object(mod, "find_rex_bin", return_value=__file__), \
+             mock.patch.object(mod, "_rex_whoami_cached", return_value={"endpoint": "unix:///tmp/fake.sock", "host_id": "host:local"}), \
+             mock.patch.object(mod, "_rex_unix_socket_path", return_value="/tmp/fake.sock"), \
+             mock.patch.object(mod, "_RexUnixRPC", FakeRPC), \
+             mock.patch.object(mod, "_run_cmd", side_effect=AssertionError("CLI should not run when Unix WS succeeds")), \
+             mock.patch.object(mod, "_chat_process", return_value={}):
+            a_work, _, _, _ = mod.poll_rex()
+            self.assertEqual(a_work[0]["status"], "working")
+            # Expire screen cache and flip to idle -> transitions cleanly to done.
+            mod._rex_claude_screen_cache.clear()
+            screen_state["text"] = idle_screen
+            a_done, _, _, _ = mod.poll_rex()
+            self.assertEqual(a_done[0]["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,8 +12,23 @@ const SOURCE_META = {
 
 const SOURCE_ORDER = ['rex', 'herdr-core', 'herdr'];
 
+const AGENT_META = {
+  claude: { label: 'Claude', cls: 'agent-claude' },
+  codex: { label: 'Codex', cls: 'agent-codex' },
+  agy: { label: 'Antigravity', cls: 'agent-agy' },
+  antigravity: { label: 'Antigravity', cls: 'agent-agy' },
+  omp: { label: 'OMP', cls: 'agent-omp' },
+  pi: { label: 'Pi', cls: 'agent-pi' },
+  opencode: { label: 'OpenCode', cls: 'agent-opencode' },
+  cursor: { label: 'Cursor', cls: 'agent-cursor' },
+  'cursor-agent': { label: 'Cursor', cls: 'agent-cursor' },
+  gemini: { label: 'Gemini', cls: 'agent-gemini' },
+  kimi: { label: 'Kimi', cls: 'agent-kimi' },
+};
+
 let activeSource = 'all';   // 'all' | 'rex' | 'herdr-core' | 'herdr'
 let activeWorkspaceFilter = '';
+let activeAgentFilter = 'all';
 let activeNavMode = 'inbox'; // 'inbox' | 'spaces'
 
 const INBOX_PREFS_KEY = 'omni_inbox';
@@ -128,6 +143,38 @@ function sourceOf(item) {
   return 'herdr';
 }
 
+function agentKeyOf(item) {
+  const raw = String(typeof item === 'string' ? item : (item?.agent || '')).trim().toLowerCase();
+  if (!raw) return '';
+  if (raw === 'antigravity' || raw.startsWith('agy')) return 'agy';
+  if (raw.startsWith('claude')) return 'claude';
+  if (raw.startsWith('codex')) return 'codex';
+  if (raw.startsWith('cursor')) return 'cursor';
+  if (raw.startsWith('gemini')) return 'gemini';
+  if (raw.startsWith('kimi')) return 'kimi';
+  if (raw.startsWith('opencode')) return 'opencode';
+  if (raw === 'omp' || raw.startsWith('omp-')) return 'omp';
+  if (raw === 'pi' || raw.startsWith('pi-')) return 'pi';
+  return raw;
+}
+
+function agentDisplayLabel(item) {
+  const raw = String(typeof item === 'string' ? item : (item?.agent || '')).trim();
+  if (!raw) return '';
+  const key = agentKeyOf(raw);
+  return AGENT_META[key]?.label || raw;
+}
+
+function agentBadgeHtml(item, compact) {
+  const raw = String(typeof item === 'string' ? item : (item?.agent || '')).trim();
+  if (!raw) return '';
+  const key = agentKeyOf(raw);
+  const meta = AGENT_META[key];
+  const cls = meta ? meta.cls : 'agent-other';
+  const label = meta ? meta.label : raw;
+  return `<span class="agent-badge ${cls}${compact ? ' compact' : ''}" data-agent-type="${escapeAttr(key)}" title="${escapeAttr(label)}">${escapeHtml(label)}</span>`;
+}
+
 function sourceBadgeHtml(item, compact) {
   if (!item) return '';
   const hasExplicit = Boolean(item.source) || /^(rex|hc):/.test(String(item.pane_id || item.workspace_id || ''));
@@ -149,8 +196,10 @@ function formatAge(ms) {
 }
 
 function matchesOmniFilter(item) {
-  return (activeSource === 'all' || sourceOf(item) === activeSource)
-    && (!activeWorkspaceFilter || agentWorkspaceKey(item) === activeWorkspaceFilter);
+  const sourceOk = activeSource === 'all' || sourceOf(item) === activeSource;
+  const spaceOk = !activeWorkspaceFilter || agentWorkspaceKey(item) === activeWorkspaceFilter;
+  const agentOk = activeAgentFilter === 'all' || !item?.pane_id || agentKeyOf(item) === activeAgentFilter;
+  return sourceOk && spaceOk && agentOk;
 }
 
 function filteredAgents() {
@@ -161,9 +210,10 @@ function filteredShellPanes() {
   return shellPanes.filter(matchesOmniFilter);
 }
 
-function setOmniFilters(src, workspace = '') {
+function setOmniFilters(src, workspace = '', agent = 'all') {
   activeSource = SOURCE_ORDER.includes(src) ? src : 'all';
   activeWorkspaceFilter = workspace;
+  activeAgentFilter = agent && agent !== 'all' ? agentKeyOf(agent) : 'all';
   inboxOpenKey = null;
   if (activeWorkspace) {
     const space = spaces.workspaces.find(w => spaceKey(w.host, w.workspace_id) === activeWorkspace)
@@ -188,6 +238,22 @@ function openOmniFilters() {
   select.replaceChildren(new Option(tr('All spaces'), ''), ...options);
   select.value = activeWorkspaceFilter;
   document.getElementById('sourceFilter').value = activeSource;
+  const agentSelect = document.getElementById('agentFilter');
+  if (agentSelect) {
+    const seen = new Map();
+    for (const a of agents) {
+      const k = agentKeyOf(a);
+      if (k && !seen.has(k)) seen.set(k, agentDisplayLabel(a));
+    }
+    if (activeAgentFilter !== 'all' && !seen.has(activeAgentFilter)) {
+      seen.set(activeAgentFilter, agentDisplayLabel(activeAgentFilter));
+    }
+    const agentOpts = [...seen.entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([k, label]) => new Option(label, k));
+    agentSelect.replaceChildren(new Option(tr('All AI types'), 'all'), ...agentOpts);
+    agentSelect.value = activeAgentFilter;
+  }
   const dialog = document.getElementById('omniFilterDialog');
   dialog.returnValue = '';
   dialog.showModal();
@@ -209,6 +275,7 @@ function renderOmniBar(rows, projectCount, visibleAgents) {
   const labels = [];
   if (activeWorkspaceFilter) labels.push(rows.find(row => row.key === activeWorkspaceFilter)?.name || tr('Unavailable space'));
   if (activeSource !== 'all') labels.push(SOURCE_META[activeSource].label);
+  if (activeAgentFilter !== 'all') labels.push(agentDisplayLabel(activeAgentFilter));
   document.getElementById('omniFilterSummary').hidden = !labels.length;
   document.getElementById('omniFilterLabel').textContent = labels.join(' · ');
 
@@ -245,6 +312,7 @@ function spaceDirectoryRows(rows, visiblePanes) {
     const space = records.get(row.key) || panes[0];
     if (activeSource !== 'all' && sourceOf(space) !== activeSource) continue;
     if (activeWorkspaceFilter && row.key !== activeWorkspaceFilter) continue;
+    if (activeAgentFilter !== 'all' && !panes.length) continue;
     results.push({row, space, members: panes.filter(p => p.agent)});
   }
   return results;
@@ -322,6 +390,27 @@ function updateTermSourceBadge(pane) {
   el.className = `src-badge ${meta.cls}`;
   el.textContent = meta.short;
   el.title = meta.label;
+  el.style.display = 'inline-flex';
+}
+
+function updateTermAgentBadge(pane) {
+  const el = document.getElementById('termAgentBadge');
+  if (!el) return;
+  const raw = String(pane?.agent || '').trim();
+  if (!raw) {
+    el.style.display = 'none';
+    el.className = 'agent-badge';
+    el.textContent = '';
+    el.removeAttribute('data-agent-type');
+    return;
+  }
+  const key = agentKeyOf(raw);
+  const meta = AGENT_META[key];
+  const label = meta ? meta.label : raw;
+  el.className = `agent-badge ${meta ? meta.cls : 'agent-other'}`;
+  el.dataset.agentType = key;
+  el.textContent = label;
+  el.title = label;
   el.style.display = 'inline-flex';
 }
 
@@ -725,7 +814,8 @@ function initNativeGestures() {
 document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('omniFilterDialog').addEventListener('close', e => {
     if (e.target.returnValue !== 'apply') return;
-    setOmniFilters(document.getElementById('sourceFilter').value, document.getElementById('spaceFilter').value);
+    const agentVal = document.getElementById('agentFilter')?.value || 'all';
+    setOmniFilters(document.getElementById('sourceFilter').value, document.getElementById('spaceFilter').value, agentVal);
   });
   applyNativePrefs();
   initQuickKeys();

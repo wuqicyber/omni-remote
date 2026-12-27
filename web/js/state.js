@@ -331,6 +331,7 @@ function scheduleReconnect() {
 // comes back reading offline until something pokes it. Poke it on the way in, but only when the
 // socket is actually gone -- CONNECTING and OPEN are left alone so this cannot cut a live one.
 document.addEventListener('visibilitychange', () => {
+  if (typeof renderChatActivity === 'function') renderChatActivity();
   if (document.visibilityState !== 'visible') return;
   if (!ws || ws.readyState > WebSocket.OPEN) { reconnectDelayMs = RECONNECT_BASE_MS; connect(); }
   else if (ws.readyState === WebSocket.OPEN && activePane) mirrorTick();

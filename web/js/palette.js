@@ -1,4 +1,12 @@
 const COMMANDS = {
+  agy: [
+    {cmd: '/artifact', desc: 'Review generated artifacts or plan', common: true},
+    {cmd: '/compact', desc: 'Compact conversation context', common: true},
+    {cmd: '/new', desc: 'Start a fresh session', common: true, danger: true},
+    {cmd: '/model', desc: 'Switch model', common: true},
+    {cmd: '/status', desc: 'Show session status', common: true},
+    {cmd: '/help', desc: 'Show all commands', common: false},
+  ],
   claude: [
     {cmd: '/compact', desc: 'Summarize context to free tokens', common: true},
     {cmd: '/clear', desc: 'Start fresh conversation', common: true, danger: true},
@@ -63,11 +71,89 @@ const COMMANDS = {
   ],
 };
 
+const SNIPPETS_STORAGE_KEY = 'omni_snippets';
+const DEFAULT_SNIPPETS = [
+  'Continue',
+  'Run full test suite and report results',
+  'Summarize conclusions and changed files only',
+  'Investigate root cause only — do not edit code yet',
+];
+let paletteTab = 'commands';
+
+function getSavedSnippets() {
+  try {
+    const raw = localStorage.getItem(SNIPPETS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(s => typeof s === 'string' && s.trim()).slice(0, 30);
+      }
+    }
+  } catch (e) {}
+  return DEFAULT_SNIPPETS.map(s => tr(s));
+}
+
+function saveSnippets(list) {
+  try {
+    localStorage.setItem(SNIPPETS_STORAGE_KEY, JSON.stringify(list.slice(0, 30)));
+  } catch (e) {}
+}
+
+function switchPaletteTab(tab) {
+  paletteTab = tab === 'snippets' ? 'snippets' : 'commands';
+  const cmdBtn = document.getElementById('paletteTabCommands');
+  const snipBtn = document.getElementById('paletteTabSnippets');
+  if (cmdBtn) cmdBtn.setAttribute('aria-selected', String(paletteTab === 'commands'));
+  if (snipBtn) snipBtn.setAttribute('aria-selected', String(paletteTab === 'snippets'));
+  const search = document.getElementById('cmdSearch');
+  if (search) {
+    search.placeholder = tr(paletteTab === 'snippets' ? 'Search snippets…' : 'Search commands…');
+  }
+  const addRow = document.getElementById('snippetAddRow');
+  if (addRow) addRow.hidden = paletteTab !== 'snippets';
+  filterCommands();
+}
+
+function addCustomSnippet() {
+  const input = document.getElementById('snippetNewInput');
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) return;
+  const list = getSavedSnippets();
+  if (!list.includes(text)) list.unshift(text);
+  saveSnippets(list);
+  input.value = '';
+  filterCommands();
+}
+
+function deleteCustomSnippet(index) {
+  const list = getSavedSnippets();
+  if (index < 0 || index >= list.length) return;
+  list.splice(index, 1);
+  saveSnippets(list);
+  filterCommands();
+}
+
+function insertSnippet(text) {
+  closePalette();
+  const input = document.getElementById('termInput');
+  if (!input) return;
+  input.value = input.value ? `${input.value.trimEnd()} ${text}` : text;
+  if (typeof rememberReplyDraft === 'function') rememberReplyDraft('inline');
+  input.focus();
+}
+
+function sendSnippet(text) {
+  closePalette();
+  if (typeof sendReply === 'function') sendReply(null, text);
+}
+
 function getAgentCommands() {
   const a = agents.find(x => x.pane_id === activePane);
   if (!a) return [];
   const key = (a.agent || '').toLowerCase();
   if (COMMANDS[key]) return COMMANDS[key];
+  if (key.startsWith('agy') || key.startsWith('antigravity')) return COMMANDS.agy;
   if (key.startsWith('claude')) return COMMANDS.claude;
   if (key.startsWith('codex')) return COMMANDS.codex;
   if (key.startsWith('pi') || key === 'kiro') return COMMANDS.pi;
@@ -82,7 +168,7 @@ function openCommandPalette() {
   document.getElementById('cmdPalette').style.display = '';
   navPush('palette', hidePalette);
   document.getElementById('cmdSearch').value = '';
-  filterCommands();
+  switchPaletteTab(paletteTab);
   document.getElementById('cmdSearch').focus();
 }
 function closePalette() { navClose('palette', hidePalette); }
@@ -90,9 +176,46 @@ function hidePalette() { document.getElementById('cmdPalette').style.display = '
 
 function filterCommands() {
   const q = (document.getElementById('cmdSearch').value || '').toLowerCase();
+  const el = document.getElementById('cmdList');
+  if (paletteTab === 'snippets') {
+    const all = getSavedSnippets();
+    const matched = all
+      .map((text, idx) => ({text, idx}))
+      .filter(item => !q || item.text.toLowerCase().includes(q));
+    if (!matched.length) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'padding:20px;text-align:center;color:var(--muted);font-size:0.8rem';
+      empty.textContent = tr('No snippets match');
+      el.replaceChildren(empty);
+      return;
+    }
+    el.replaceChildren(...matched.map(({text, idx}) => {
+      const row = document.createElement('div');
+      row.className = 'snippet-row';
+      const body = document.createElement('button');
+      body.type = 'button';
+      body.className = 'snippet-insert';
+      body.textContent = text;
+      body.title = tr('Insert');
+      body.addEventListener('click', () => insertSnippet(text));
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'snippet-send';
+      sendBtn.textContent = tr('Send');
+      sendBtn.addEventListener('click', () => sendSnippet(text));
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'snippet-del';
+      delBtn.setAttribute('aria-label', tr('Delete'));
+      delBtn.textContent = '×';
+      delBtn.addEventListener('click', () => deleteCustomSnippet(idx));
+      row.append(body, sendBtn, delBtn);
+      return row;
+    }));
+    return;
+  }
   const cmds = getAgentCommands();
   const filtered = q ? cmds.filter(c => c.cmd.includes(q) || c.desc.toLowerCase().includes(q)) : cmds.filter(c => c.common);
-  const el = document.getElementById('cmdList');
   if (!filtered.length) {
     const empty = document.createElement('div');
     empty.style.cssText = 'padding:20px;text-align:center;color:var(--muted);font-size:0.8rem';

@@ -6396,5 +6396,31 @@ class HerdrLocalProbeTests(unittest.TestCase):
             self.assertEqual(by_id["w1:p3"]["chat_unavailable"], "multi-pane-ambiguous")
 
 
+class IdlePollBackoffTests(unittest.TestCase):
+    def test_current_poll_interval_backs_off_when_idle_and_wakes_on_signal(self):
+        with loaded_relay() as relay:
+            relay.clients.clear()
+            relay.push_subscriptions.clear()
+            relay.pending_agent_prompts.clear()
+            self.assertEqual(relay.current_poll_interval(), relay.IDLE_POLL_INTERVAL)
+            self.assertGreater(relay.IDLE_POLL_INTERVAL, relay.POLL_INTERVAL)
+
+            relay.push_subscriptions.append({"endpoint": "https://push.example/1"})
+            self.assertEqual(relay.current_poll_interval(), relay.PUSH_IDLE_POLL_INTERVAL)
+
+            relay.clients.add(object())
+            self.assertEqual(relay.current_poll_interval(), relay.POLL_INTERVAL)
+
+            relay.clients.clear()
+            relay.push_subscriptions.clear()
+            relay.pending_agent_prompts["w1:p1"] = [{"text": "hi"}]
+            self.assertEqual(relay.current_poll_interval(), relay.POLL_INTERVAL)
+
+            ev = asyncio.Event()
+            relay._poll_wakeup = ev
+            relay.mark_spaces_dirty()
+            self.assertTrue(ev.is_set())
+
+
 if __name__ == "__main__":
     unittest.main()
