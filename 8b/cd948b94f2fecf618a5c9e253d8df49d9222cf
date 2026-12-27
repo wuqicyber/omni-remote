@@ -1,0 +1,46 @@
+relay/backends.py
+  h_0cc3b7d7475c37 17,32,149-212,229-231,233,1027-1077,1083-1084,1091-1096,1113-1114,1116-1123,1129-1130,1137-1138,1167,1469,1484-1486,1488-1489,1497,1499-1531,1533-1575,1577-1580,1582-1583,1587-1598,1600-1633,1636-1695,1734-1741,1743-1890,2042-2061,2064-2071,2170-2236,2242-2294,2306-2308,2310-2352,2354-2355,2357-2358,2369,2372-2416,2421-2434,2436-2494,2496-2519,2522-2528,2530-2599,2601-2607,2611,2614,2855-2874
+relay/herdr_relay.py
+  h_0cc3b7d7475c37 128-130,2020,3080-3093,3095-3096,3099,3107-3111,4306,4308-4309
+tests/test_backends.py
+  h_0cc3b7d7475c37 1552-1669
+tests/test_herdr_relay.py
+  h_0cc3b7d7475c37 6399-6424
+tests/test_web_history.py
+  h_0cc3b7d7475c37 1491-1631
+tests/test_web_pane_search.py
+  h_0cc3b7d7475c37 207
+tests/test_web_spaces.py
+  h_0cc3b7d7475c37 625-626
+web/app.css
+  h_0cc3b7d7475c37 243-244,282-301,303,804-832,835,854-887
+web/index.html
+  h_0cc3b7d7475c37 166-169,195,246,366-372,376-379
+web/js/cards.js
+  h_0cc3b7d7475c37 73,76,88,106,466-473,504
+web/js/chat.js
+  h_0cc3b7d7475c37 124-159,168,173-190
+web/js/i18n.js
+  h_0cc3b7d7475c37 7,117-121
+web/js/mirror.js
+  h_0cc3b7d7475c37 298-299
+web/js/omni.js
+  h_0cc3b7d7475c37 15-28,31,146-177,199-202,213,216,241-256,278,315,396-416,817-818
+web/js/palette.js
+  h_0cc3b7d7475c37 2-9,74-150,156,171,179-216
+web/js/pane-search.js
+  h_0cc3b7d7475c37 66-67,74
+web/js/state.js
+  h_0cc3b7d7475c37 334
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "8bcd948b94f2fecf618a5c9e253d8df49d9222cf",
+  "prompts": {},
+  "humans": {
+    "h_0cc3b7d7475c37": {
+      "author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
