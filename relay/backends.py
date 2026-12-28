@@ -1978,7 +1978,7 @@ def _rex_cached_unix_socket(rex_bin: str) -> str | None:
 
 
 class _RexUnixRPC:
-    """Short-lived Rex control WebSocket (`rex.control.v1`) over a local Unix socket."""
+    """Rex control WebSocket (`rex.control.v1`) over a local Unix socket."""
 
     def __init__(self, sock_path: str, *, timeout: float = 3.0):
         self.sock_path = sock_path
@@ -1987,8 +1987,14 @@ class _RexUnixRPC:
         self._ws = None
         self._req_id = 0
         self.api_revision = 0
+        self._attached_sessions: set[str] = set()
 
-    def __enter__(self) -> _RexUnixRPC:
+    def is_open(self) -> bool:
+        return self._ws is not None
+
+    def connect(self) -> _RexUnixRPC:
+        if self._ws is not None:
+            return self
         from websockets.sync.client import unix_connect
         self._cm = unix_connect(
             self.sock_path,
@@ -1996,28 +2002,77 @@ class _RexUnixRPC:
             subprotocols=["rex.control.v1"],
             open_timeout=min(1.5, self.timeout),
             close_timeout=1.0,
+            max_queue=256,
         )
-        self._ws = self._cm.__enter__()
-        self._ws.send(json.dumps({
-            "type": "hello",
-            "api_revision": 69,
-            "api_min_revision": 0,
-            "client": {"kind": "other", "name": "omni-remote"},
-        }))
-        welcome = json.loads(self._ws.recv(timeout=min(2.0, self.timeout)))
-        if not isinstance(welcome, dict) or welcome.get("type") != "welcome":
-            raise RuntimeError("rex control handshake failed")
-        self.api_revision = int(welcome.get("api_revision") or 0)
-        return self
+        try:
+            self._ws = self._cm.__enter__()
+            self._ws.send(json.dumps({
+                "type": "hello",
+                "api_revision": 69,
+                "api_min_revision": 0,
+                "client": {"kind": "other", "name": "omni-remote"},
+            }))
+            welcome = json.loads(self._ws.recv(timeout=min(2.0, self.timeout)))
+            if not isinstance(welcome, dict) or welcome.get("type") != "welcome":
+                raise RuntimeError("rex control handshake failed")
+            self.api_revision = int(welcome.get("api_revision") or 0)
+            self._attached_sessions.clear()
+            return self
+        except Exception:
+            self.close()
+            raise
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def close(self) -> None:
+        self._attached_sessions.clear()
         if self._cm is not None:
             try:
-                self._cm.__exit__(exc_type, exc, tb)
+                self._cm.__exit__(None, None, None)
             except Exception:
                 pass
         self._cm = None
         self._ws = None
+
+    def __enter__(self) -> _RexUnixRPC:
+        return self.connect()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def drain_events(self) -> None:
+        if self._ws is None:
+            return
+        for _ in range(512):
+            try:
+                self._ws.recv(timeout=0)
+            except TimeoutError:
+                break
+
+    def prune_attached(self, live_sids: set[str]) -> None:
+        self._attached_sessions &= live_sids
+
+    def ensure_attached(self, session_id: str) -> dict | None:
+        if session_id in self._attached_sessions:
+            return {}
+        attached = self.call("session.attach", {"session_id": session_id})
+        if not isinstance(attached, dict):
+            return None
+        self._attached_sessions.add(session_id)
+        return attached
+
+    def session_view(self, session_id: str) -> dict | None:
+        if session_id in self._attached_sessions:
+            res = self.call("session.view", {"session_id": session_id})
+            if isinstance(res, dict):
+                view = res.get("view") if isinstance(res.get("view"), dict) else res
+                if isinstance(view.get("windows"), list):
+                    return view
+            self._attached_sessions.discard(session_id)
+        attached = self.call("session.attach", {"session_id": session_id})
+        if not isinstance(attached, dict):
+            return None
+        self._attached_sessions.add(session_id)
+        view = attached.get("view")
+        return view if isinstance(view, dict) else attached
 
     def call(self, method: str, payload: dict | None = None, *, timeout: float | None = None) -> dict | None:
         if self._ws is None:
@@ -2084,6 +2139,87 @@ class _RexUnixRPC:
         res = self.block_call(session_id, block_id, "format", args, timeout=6.0)
         content = res.get("content")
         return content if isinstance(content, str) else ""
+
+
+class _RexUnixRPCPool:
+    """Thread-safe persistent local Rex WebSocket pool.
+
+    Keeping one connection open and using `session.view` after initial attach avoids
+    broadcasting `client_connected`/`client_disconnected` to Rex.app on every poll tick.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rpc: _RexUnixRPC | None = None
+        self._sock_path: str = ""
+        self._cls: type | None = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset_locked()
+
+    def _reset_locked(self) -> None:
+        rpc = self._rpc
+        self._rpc = None
+        self._sock_path = ""
+        self._cls = None
+        if rpc is not None:
+            try:
+                rpc.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    def _ensure_locked(self, sock_path: str, timeout: float):
+        cls = _RexUnixRPC
+        if (
+            self._rpc is not None
+            and self._sock_path == sock_path
+            and self._cls is cls
+            and (not hasattr(self._rpc, "is_open") or self._rpc.is_open())
+        ):
+            if hasattr(self._rpc, "timeout"):
+                self._rpc.timeout = timeout
+            return self._rpc
+        self._reset_locked()
+        rpc = cls(sock_path, timeout=timeout)
+        rpc.__enter__()
+        self._rpc = rpc
+        self._sock_path = sock_path
+        self._cls = cls
+        return rpc
+
+    def run(self, sock_path: str, fn, *, timeout: float = 4.0):
+        with self._lock:
+            for attempt in range(2):
+                rpc = self._ensure_locked(sock_path, timeout)
+                try:
+                    if hasattr(rpc, "drain_events"):
+                        rpc.drain_events()
+                    return fn(rpc)
+                except Exception:
+                    self._reset_locked()
+                    if attempt == 1:
+                        raise
+
+
+_rex_rpc_pool = _RexUnixRPCPool()
+atexit.register(_rex_rpc_pool.close)
+
+
+def _rex_rpc_ensure_attached(rpc, session_id: str) -> bool:
+    if hasattr(rpc, "ensure_attached"):
+        return rpc.ensure_attached(session_id) is not None
+    return rpc.call("session.attach", {"session_id": session_id}) is not None
+
+
+def _rex_rpc_session_view(rpc, session_id: str) -> dict | None:
+    if hasattr(rpc, "session_view"):
+        return rpc.session_view(session_id)
+    attached = rpc.call("session.attach", {"session_id": session_id})
+    if not isinstance(attached, dict):
+        return None
+    view = attached.get("view")
+    return view if isinstance(view, dict) else attached
 
 
 def _rex_local_host(rex_bin: str) -> str:
@@ -2264,9 +2400,11 @@ def _rex_format_visible(rex_bin: str, session_id: str | None, raw_id: str,
     sock_path = _rex_cached_unix_socket(rex_bin)
     if sock_path and session_id:
         try:
-            with _RexUnixRPC(sock_path, timeout=4.0) as rpc:
-                if rpc.call("session.attach", {"session_id": session_id}) is not None:
-                    return rpc.format_screen(session_id, raw_id, fmt, unwrap=unwrap, active_only=True)
+            def _fetch(rpc):
+                if not _rex_rpc_ensure_attached(rpc, session_id):
+                    return ""
+                return rpc.format_screen(session_id, raw_id, fmt, unwrap=unwrap, active_only=True)
+            return _rex_rpc_pool.run(sock_path, _fetch, timeout=4.0)
         except Exception:
             _rex_invalidate_whoami(rex_bin)
     cli = [rex_bin, "--autostart=false"]
@@ -2368,7 +2506,7 @@ def _classify_rex_block(info: dict) -> dict:
 
 
 def _rex_collect_via_unix_ws(rex_bin: str) -> tuple[list[tuple[int, dict, dict]], list[tuple[str, str]], dict[str, dict], str, set[str], set[str]] | None:
-    """Fast-path Rex poll over one scoped local Unix WebSocket (`rex.control.v1`)."""
+    """Fast-path Rex poll over a persistent local Unix WebSocket (`rex.control.v1`)."""
     if not _env_enabled("OMNI_REX_UNIX_WS", True) or not os.path.isfile(rex_bin):
         return None
     identity = _rex_whoami_cached(rex_bin)
@@ -2377,23 +2515,29 @@ def _rex_collect_via_unix_ws(rex_bin: str) -> tuple[list[tuple[int, dict, dict]]
         return None
     local_host = str(identity.get("host_id") or "")
     try:
-        with _RexUnixRPC(sock_path, timeout=4.0) as rpc:
+        def _collect(rpc):
             listed = rpc.call("session.list")
             if listed is None:
                 return None
             sessions = listed.get("sessions") or []
             if not isinstance(sessions, list):
                 return None
+            live_sids = {
+                str(s.get("session_id") or "").strip()
+                for s in sessions
+                if isinstance(s, dict) and str(s.get("session_id") or "").strip()
+            }
+            if hasattr(rpc, "prune_attached"):
+                rpc.prune_attached(live_sids)
             inspected: list[tuple[int, dict, dict]] = []
             block_tasks: list[tuple[str, str]] = []
             for s_idx, sess in enumerate(sessions, start=1):
                 sid = str(sess.get("session_id") or "").strip()
                 if not sid:
                     continue
-                attached = rpc.call("session.attach", {"session_id": sid})
-                if not isinstance(attached, dict):
+                sdata = _rex_rpc_session_view(rpc, sid)
+                if not isinstance(sdata, dict):
                     continue
-                sdata = attached.get("view") if isinstance(attached.get("view"), dict) else attached
                 inspected.append((s_idx, sess, sdata))
                 for win in sdata.get("windows") or []:
                     for layer in win.get("layers") or []:
@@ -2429,6 +2573,7 @@ def _rex_collect_via_unix_ws(rex_bin: str) -> tuple[list[tuple[int, dict, dict]]
                     if is_working:
                         fallback_working_claude.add(bid)
             return inspected, block_tasks, block_info, local_host, demoted_agy, fallback_working_claude
+        return _rex_rpc_pool.run(sock_path, _collect, timeout=4.0)
     except Exception:
         _rex_invalidate_whoami(rex_bin)
         return None
@@ -3055,13 +3200,16 @@ def read_pane_output(pane_id: str, lines: int = 200, read_format: str = "text",
             content = ""
             sock_path = _rex_cached_unix_socket(rex_bin)
             if sock_path and meta.get("session_id"):
+                sid = meta["session_id"]
                 try:
-                    with _RexUnixRPC(sock_path, timeout=6.0) as rpc:
-                        if rpc.call("session.attach", {"session_id": meta["session_id"]}) is not None:
-                            content = rpc.format_screen(
-                                meta["session_id"], raw_id, fmt,
-                                unwrap=source == "recent-unwrapped", active_only=False,
-                            )
+                    def _cap(rpc):
+                        if not _rex_rpc_ensure_attached(rpc, sid):
+                            return ""
+                        return rpc.format_screen(
+                            sid, raw_id, fmt,
+                            unwrap=source == "recent-unwrapped", active_only=False,
+                        )
+                    content = _rex_rpc_pool.run(sock_path, _cap, timeout=6.0)
                 except Exception:
                     _rex_invalidate_whoami(rex_bin)
             if not content:

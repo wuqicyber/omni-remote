@@ -1720,6 +1720,97 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
             self.assertEqual(seen_cmds[2], ["/bin/herdr-app", "do", "tab.rename", json.dumps({"tab": "raw-tab-1", "name": "Build"})])
             self.assertEqual(seen_cmds[3], ["/bin/herdr-app", "do", "tab.close", json.dumps({"tab": "raw-tab-1"})])
 
+    def test_rex_unix_rpc_pool_reuses_persistent_ws_and_recovers_on_drop(self):
+        mod = load_backends()
+        sid, wid, bid = "session:s1", "window:w1", "block:b1"
+        view = {
+            "session_id": sid, "label": "Proj", "active_window_id": wid,
+            "windows": [{
+                "window_id": wid, "label": "1", "focused_block_id": bid,
+                "layers": [{"kind": "tiled", "blocks": [
+                    {"block_id": bid, "label": "shell", "host_id": "host:local",
+                     "creator_name": "com.superlogical.terminal"},
+                ]}],
+            }],
+        }
+        stats = {"opens": 0, "closes": 0, "attaches": 0, "views": 0, "drains": 0, "drop_next": False}
+
+        class FakePersistentRPC(mod._RexUnixRPC):
+            def connect(self):
+                stats["opens"] += 1
+                self._ws = object()
+                self.api_revision = 69
+                self._attached_sessions.clear()
+                return self
+
+            def close(self):
+                if self._ws is not None:
+                    stats["closes"] += 1
+                self._ws = None
+                self._attached_sessions.clear()
+
+            def drain_events(self):
+                stats["drains"] += 1
+                if stats["drop_next"]:
+                    stats["drop_next"] = False
+                    raise EOFError("simulated rex server restart")
+
+            def call(self, method, payload=None, *, timeout=None):
+                if method == "session.list":
+                    return {"sessions": [{"session_id": sid, "label": "Proj"}]}
+                if method == "session.attach":
+                    stats["attaches"] += 1
+                    return {"view": view}
+                if method == "session.view":
+                    stats["views"] += 1
+                    return view if (payload or {}).get("session_id") in self._attached_sessions else None
+                if method == "help.all":
+                    return {"block_types": [{"methods": [{
+                        "invoke": {"method": "com.superlogical.terminal.format"},
+                        "args_schema": {"properties": {"area": {"type": "object"}}},
+                    }]}]}
+                if method == "com.superlogical.terminal.process":
+                    return {"foreground": {"pid": 123, "name": "codex", "cwd": "/repo"}}
+                if method == "com.superlogical.terminal.program_status":
+                    return {"records": [{"app": "codex", "state": "idle", "owner": {"pid": 123}}]}
+                if method == "com.superlogical.terminal.program_resume_records":
+                    return {"records": []}
+                if method == "com.superlogical.terminal.title":
+                    return {"title": "Codex"}
+                if method == "com.superlogical.terminal.format":
+                    return {"content": "visible screen", "eof": True}
+                return {}
+
+        try:
+            with mock.patch.object(mod, "find_rex_bin", return_value=__file__), \
+                 mock.patch.object(mod, "_rex_whoami_cached", return_value={"endpoint": "unix:///tmp/fake.sock", "host_id": "host:local"}), \
+                 mock.patch.object(mod, "_rex_unix_socket_path", return_value="/tmp/fake.sock"), \
+                 mock.patch.object(mod, "_rex_cached_unix_socket", return_value="/tmp/fake.sock"), \
+                 mock.patch.object(mod, "_RexUnixRPC", FakePersistentRPC), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=AssertionError("CLI must not run")), \
+                 mock.patch.object(mod, "_chat_process", return_value={}):
+                # Tick 1 attaches once; Tick 2 and _rex_format_visible reuse the same WS + session.view.
+                a1, _, _, _ = mod.poll_rex()
+                a2, _, _, _ = mod.poll_rex()
+                screen = mod._rex_format_visible(__file__, sid, bid, "text")
+                self.assertEqual(len(a1), 1)
+                self.assertEqual(len(a2), 1)
+                self.assertEqual(screen, "visible screen")
+                self.assertEqual(stats["opens"], 1)
+                self.assertEqual(stats["attaches"], 1)
+                self.assertEqual(stats["views"], 1)
+                self.assertEqual(stats["drains"], 3)
+
+                # Simulated drop reconnects transparently and re-attaches cleanly.
+                stats["drop_next"] = True
+                a3, _, _, _ = mod.poll_rex()
+                self.assertEqual(len(a3), 1)
+                self.assertEqual(stats["opens"], 2)
+                self.assertEqual(stats["closes"], 1)
+                self.assertEqual(stats["attaches"], 2)
+        finally:
+            mod._rex_rpc_pool.close()
+
 
 if __name__ == "__main__":
     unittest.main()
