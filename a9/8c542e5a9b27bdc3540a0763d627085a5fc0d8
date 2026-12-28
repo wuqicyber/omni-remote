@@ -1,0 +1,16 @@
+relay/transcript.py
+  h_0cc3b7d7475c37 3094
+tests/test_transcript.py
+  h_0cc3b7d7475c37 1901-1908
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "a98c542e5a9b27bdc3540a0763d627085a5fc0d8",
+  "prompts": {},
+  "humans": {
+    "h_0cc3b7d7475c37": {
+      "author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
