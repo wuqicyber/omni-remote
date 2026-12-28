@@ -1,0 +1,20 @@
+tests/test_web_assets.py
+  h_0cc3b7d7475c37 183-197
+tests/test_web_history.py
+  h_0cc3b7d7475c37 1736,1740-1743,1752,1756-1769,1783
+web/app.css
+  h_0cc3b7d7475c37 905,917-920,923-924,950,954,960
+web/index.html
+  h_0cc3b7d7475c37 30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "7a9679349573e32e972fea58442551b2817b76bd",
+  "prompts": {},
+  "humans": {
+    "h_0cc3b7d7475c37": {
+      "author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
