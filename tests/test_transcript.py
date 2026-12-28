@@ -1898,6 +1898,14 @@ class ExtendedRemoteTests(unittest.TestCase):
         self.assertEqual(transcript.format_model_name("gpt-5.4"), "GPT-5.4")
         self.assertEqual(transcript.format_model_name("gemini-2.5-pro"), "Gemini 2.5 Pro")
         self.assertEqual(transcript.extract_model_from_text("  Opus 5.6 │ gui-specdec\n"), "Opus 5.6")
+        self.assertEqual(
+            transcript.extract_model_from_text("  GPT-6.3 Astra high · weekly 99% left\n"),
+            "GPT-6.3 Astra",
+        )
+        self.assertEqual(
+            transcript.extract_model_from_text("  GPT-5.4 high · weekly 90% left\n"),
+            "GPT-5.4",
+        )
 
         transcript._model_cache.clear()
         with tempfile.TemporaryDirectory() as tmp:

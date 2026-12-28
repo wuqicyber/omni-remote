@@ -3091,7 +3091,7 @@ def _load_remote(value, parse, remote, ssh_args, remote_runner, harness="claude"
 
 _MODEL_TEXT_PATTERNS = (
     re.compile(r"((?:Sonnet|Opus|Haiku)\s+[\d\.]+(?:\s*\([^\)]+\))?)", re.IGNORECASE),
-    re.compile(r"(GPT-[\w\.\-]+)", re.IGNORECASE),
+    re.compile(r"(GPT-[\w\.\-]+(?:\s+(?!low\b|medium\b|high\b|xhigh\b|max\b|minimal\b|auto\b)[\w\.\-]+)?)", re.IGNORECASE),
     re.compile(r"(Claude\s+[\w\.\-]+)", re.IGNORECASE),
     re.compile(r"(Gemini\s+[\d\.]+(?:\s+(?:Neon|Hydrogen|Carbon|Argon|Pro|Flash(?:\s+Lite)?|Ultra))?)", re.IGNORECASE),
     re.compile(r"(DeepSeek-[\w\.\-]+)", re.IGNORECASE),
