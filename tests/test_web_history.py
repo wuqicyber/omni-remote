@@ -1733,10 +1733,14 @@ class WebHistoryPanelTests(unittest.TestCase):
             self.assertIn("1 in 4", page.locator("#historyCount").inner_text())
             page.locator('#historyFilterBar [data-hist-filter="all"]').click()
 
-            # Git changes drawer: status -> click file -> colored diff -> insert @path.
+            # Git changes drawer: many files must scroll cleanly without collapsing into hairline strips.
             page.locator("#gitStatusBtn").click()
             page.evaluate("""() => {
               const req = window.__sent.findLast(m => m.type === 'get_git_status');
+              const files = [{path: 'relay/git_ops.py', status: 'M', staged: false, unstaged: true, additions: 3, deletions: 1}];
+              for (let i = 0; i < 80; i++) {
+                files.push({path: `src/module_${i}.py`, status: 'M', staged: false, unstaged: true, additions: 1, deletions: 0});
+              }
               handleMessage({
                 type: 'git_status',
                 pane_id: 'rex:block:c1',
@@ -1745,11 +1749,24 @@ class WebHistoryPanelTests(unittest.TestCase):
                 branch: 'main',
                 ahead: 1,
                 behind: 0,
-                files: [{path: 'relay/git_ops.py', status: 'M', staged: false, unstaged: true, additions: 3, deletions: 1}],
+                files,
               });
             }""")
             self.assertIn("main", page.locator("#gitDrawerBranch").inner_text())
-            page.locator("#gitDrawer .git-file-btn").click()
+            git_geom = page.evaluate("""() => {
+              const body = document.getElementById('gitDrawerBody');
+              const items = Array.from(document.querySelectorAll('#gitDrawer .git-file-item'));
+              return {
+                count: items.length,
+                minHeight: Math.min(...items.map(el => el.getBoundingClientRect().height)),
+                scrollHeight: body.scrollHeight,
+                clientHeight: body.clientHeight,
+              };
+            }""")
+            self.assertEqual(git_geom["count"], 81)
+            self.assertGreaterEqual(git_geom["minHeight"], 28)
+            self.assertGreater(git_geom["scrollHeight"], git_geom["clientHeight"])
+            page.locator("#gitDrawer .git-file-btn").first.click()
             page.evaluate("""() => {
               const req = window.__sent.findLast(m => m.type === 'get_git_diff');
               handleMessage({
@@ -1763,7 +1780,7 @@ class WebHistoryPanelTests(unittest.TestCase):
               });
             }""")
             self.assertTrue(page.locator("#gitDrawer .hist-diff-add", has_text="+new").is_visible())
-            page.locator("#gitDrawer .git-mention-btn").click()
+            page.locator("#gitDrawer .git-mention-btn").first.click()
             self.assertFalse(page.locator("#gitDrawer").is_visible())
             self.assertEqual(page.locator("#termInput").input_value(), "@relay/git_ops.py ")
 

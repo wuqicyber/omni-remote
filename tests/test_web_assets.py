@@ -180,6 +180,21 @@ class WebAssetAuthTests(unittest.TestCase):
             self.assertIsNotNone(answer)
             self.assertEqual(answer.status_code, 401)
 
+    def test_scrollable_flex_lists_keep_item_height(self):
+        """Flex children with overflow:hidden collapse to 0px in tall lists without flex-shrink:0."""
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+
+        def rule_body(selector: str) -> str:
+            m = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", css)
+            self.assertIsNotNone(m, f"missing CSS rule for {selector}")
+            return m.group(1)
+
+        for sel in (".git-drawer-head", ".git-file-item", ".git-trunc-note", ".file-mention-item"):
+            self.assertRegex(rule_body(sel), r"\bflex-shrink\s*:\s*0\b", f"{sel} must not shrink")
+        body = rule_body(".git-drawer-body")
+        self.assertRegex(body, r"\bmin-height\s*:\s*0\b")
+        self.assertRegex(body, r"\boverflow-y\s*:\s*auto\b")
+
 
 if __name__ == "__main__":
     unittest.main()
