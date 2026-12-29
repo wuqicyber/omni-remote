@@ -3135,9 +3135,27 @@ async def send_current_snapshot(ws):
         )))
 
 
+PENDING_FAST_POLL_WINDOW = 15.0
+
+
+def _has_fresh_pending_prompt(now=None):
+    if not pending_agent_prompts:
+        return False
+    if now is None:
+        now = time.monotonic()
+    for entries in pending_agent_prompts.values():
+        for entry in entries:
+            if entry.get("seen_working"):
+                continue
+            sent_mono = entry.get("sent_mono")
+            if sent_mono is None or (now - sent_mono) < PENDING_FAST_POLL_WINDOW:
+                return True
+    return False
+
+
 def current_poll_interval():
     """Keep active sessions crisp while backing off when no client is watching."""
-    if clients or pending_agent_prompts:
+    if clients or _has_fresh_pending_prompt():
         return POLL_INTERVAL
     if push_subscriptions:
         return max(float(POLL_INTERVAL), min(IDLE_POLL_INTERVAL, PUSH_IDLE_POLL_INTERVAL))

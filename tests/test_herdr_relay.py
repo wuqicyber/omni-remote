@@ -6413,8 +6413,24 @@ class IdlePollBackoffTests(unittest.TestCase):
 
             relay.clients.clear()
             relay.push_subscriptions.clear()
-            relay.pending_agent_prompts["w1:p1"] = [{"text": "hi"}]
+            now_mono = time.monotonic()
+            relay.pending_agent_prompts["w1:p1"] = [{"text": "hi", "seen_working": False, "sent_mono": now_mono}]
             self.assertEqual(relay.current_poll_interval(), relay.POLL_INTERVAL)
+
+            # Once the task is already running (seen_working=True) and no client is watching, back off.
+            relay.pending_agent_prompts["w1:p1"] = [{"text": "hi", "seen_working": True, "sent_mono": now_mono}]
+            self.assertEqual(relay.current_poll_interval(), relay.IDLE_POLL_INTERVAL)
+            relay.push_subscriptions.append({"endpoint": "https://push.example/1"})
+            self.assertEqual(relay.current_poll_interval(), relay.PUSH_IDLE_POLL_INTERVAL)
+
+            # Unstarted prompts also back off after the brief fast-poll handoff window expires.
+            relay.push_subscriptions.clear()
+            relay.pending_agent_prompts["w1:p1"] = [{
+                "text": "hi",
+                "seen_working": False,
+                "sent_mono": now_mono - relay.PENDING_FAST_POLL_WINDOW - 1.0,
+            }]
+            self.assertEqual(relay.current_poll_interval(), relay.IDLE_POLL_INTERVAL)
 
             ev = asyncio.Event()
             relay._poll_wakeup = ev
