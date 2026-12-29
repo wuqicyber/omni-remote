@@ -1,0 +1,16 @@
+relay/herdr_relay.py
+  h_0cc3b7d7475c37 3138-3155,3158
+tests/test_herdr_relay.py
+  h_0cc3b7d7475c37 6416-6417,6420-6434
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "c6a5eabb6e54e4f0f4c3bde1f126cef210990d04",
+  "prompts": {},
+  "humans": {
+    "h_0cc3b7d7475c37": {
+      "author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
