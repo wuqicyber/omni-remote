@@ -652,5 +652,68 @@ class WebUndeliveredTextTests(unittest.TestCase):
         self.assertEqual(self.box(), "still here")
         self.assertIn("Not connected", self.notice())
 
+    def test_rejected_reply_keeps_reason_and_send_keys_errors_are_visible(self):
+        self.open_pane("blocked")
+        self.type_and_send("continue")
+        self.receipt(type="error", message="free-text response requires a detected question")
+        self.assertIn("Not sent. Your draft is kept.", self.page.inner_text("#replyStatus"))
+        self.assertIn("detected question", self.page.inner_text("#replyStatus"))
+        self.page.fill("#termInput", "continue now")
+        self.assertIsNone(self.notice())
+        self.assertIn("detected question", self.page.inner_text("#replyStatus"))
+
+        self.page.evaluate("""() => __msg(0, {
+          type: 'error', scope: 'send_keys', pane_id: 'w1:p1', message: 'send_keys command failed',
+        })""")
+        self.assertIn("send_keys command failed", self.notice())
+
+    def test_codex_question_card_renders_navigation_options_and_notes_controls(self):
+        self.page.evaluate("""() => {
+          __msg(0, {type:'agents', agents:[{pane_id:'rex:block:c1', agent:'codex', status:'blocked', host:'local'}]});
+          openTerminal('rex:block:c1');
+          clearInterval(refreshInterval);
+          __msg(0, {
+            type: 'blocked', pane_id: 'rex:block:c1', agent: 'codex', project: 'proj', host: 'local',
+            prompt_id: 'codex-p1', interaction: 'codex_question',
+            options: ['Canary', 'Blue-Green'], text_field: false, multi: false,
+            question_meta: {
+              index: 1, total: 3, unanswered: 3, question: 'Deploy mode?',
+              has_options: true, can_add_notes: true, can_navigate: true,
+              notes_open: false, unanswered_confirm: false,
+            },
+          });
+          __sock(0).sent.length = 0;
+        }""")
+        qa = self.page.locator("#quickActions")
+        self.assertIn("Question 1/3", qa.inner_text())
+        self.assertIn("3 unanswered", qa.inner_text())
+        qa.get_by_role("button", name="Next question").click()
+        qa.get_by_role("button", name="Add notes (Tab)").click()
+        qa.get_by_role("button", name="Submit (Enter)").click()
+        self.assertEqual(
+            [m for m in self.sent() if m["type"] == "send_keys"],
+            [
+                {"type": "send_keys", "pane_id": "rex:block:c1", "keys": ["ctrl+n"]},
+                {"type": "send_keys", "pane_id": "rex:block:c1", "keys": ["Tab"]},
+                {"type": "send_keys", "pane_id": "rex:block:c1", "keys": ["Enter"]},
+            ],
+        )
+
+        self.page.evaluate("""() => {
+          __sock(0).sent.length = 0;
+          __msg(0, {
+            type: 'blocked', pane_id: 'rex:block:c1', agent: 'codex', project: 'proj', host: 'local',
+            prompt_id: 'codex-p2', interaction: 'codex_question',
+            options: [], text_field: true, multi: false,
+            question_meta: {
+              index: 1, total: 3, unanswered: 3, question: 'Deploy mode?',
+              has_options: true, can_add_notes: false, can_navigate: true,
+              notes_open: true, unanswered_confirm: false,
+            },
+          });
+        }""")
+        self.assertTrue(qa.get_by_role("button", name="Clear notes (Tab)").is_visible())
+        self.assertTrue(qa.get_by_role("button", name="Submit").is_visible())
+
 if __name__ == "__main__":
     unittest.main()

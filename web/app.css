@@ -737,9 +737,22 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
    to live here rather than inline, or it would outrank the pressed rule. */
 .dock-toggle { padding: 6px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); cursor: pointer; flex-shrink: 0; display: flex; align-items: center; }
 .dock-toggle.dock-quick { color: var(--orange); }
+.dock-toggle.dock-capture { color: var(--blue); }
 .dock-toggle.dock-keys { color: var(--muted); }
 .dock-toggle.compose-toggle { color: var(--blue); }
 .dock-toggle[aria-pressed="true"] { background: var(--text); border-color: var(--text); color: var(--bg); }
+.dock-toggle.dock-capture[aria-pressed="true"] { background: var(--blue); border-color: var(--blue); color: var(--on-accent); }
+.term-content:focus { outline: none; }
+.term-content.kbd-captured:focus { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--blue) 65%, transparent); }
+.kbd-capture-banner { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 10px; border-top: 1px solid color-mix(in srgb, var(--blue) 35%, var(--border)); background: color-mix(in srgb, var(--blue) 10%, var(--surface)); color: var(--blue); font: 600 0.72rem/1.3 system-ui, sans-serif; }
+.kbd-capture-banner[hidden], .chat-view .kbd-capture-banner { display: none; }
+.kbd-capture-banner button { padding: 2px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--blue) 45%, var(--border)); background: var(--bg); color: var(--blue); font: inherit; cursor: pointer; }
+.fn-pad { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; }
+.fn-pad .nav-key { min-height: 28px; padding: 3px 2px; font-size: 11px; font-family: var(--font-mono); }
+.qa-codex-bar { flex: 1 1 100%; display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--blue) 35%, var(--border)); background: color-mix(in srgb, var(--blue) 8%, var(--surface)); font: 600 0.75rem/1.3 system-ui, sans-serif; color: var(--text); }
+.qa-codex-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qa-codex-bar .qa-codex-nav { flex: none; min-width: 30px; padding: 4px 8px; font-size: 0.78rem; background: var(--bg); color: var(--text); border: 1px solid var(--border); }
+.quick-actions button.btn-neutral { background: var(--bg); color: var(--text); border: 1px solid var(--border); }
 /* The same box as the dock toggles, so the row keeps its height. `[hidden]` has to be restated:
    `display: flex` here outranks the attribute's own `display: none`. Busy pulses rather than
    fills -- a fill is "pressed" in this row, and the attach button is not a toggle. */
@@ -894,26 +907,34 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 
 /* Read-only Git changes drawer */
 .git-drawer {
-  width: min(94vw, 640px); max-height: 82dvh; margin: auto; padding: 0;
+  width: min(94vw, 760px); max-height: 86dvh; margin: auto; padding: 0;
   border: 1px solid var(--border); border-radius: 14px;
   background: var(--surface); color: var(--text);
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.4); overflow: hidden;
 }
 .git-drawer[open] { display: flex; flex-direction: column; }
+.git-drawer:focus { outline: none; }
 .git-drawer::backdrop { background: rgba(0, 0, 0, 0.5); }
 .git-drawer-head {
-  display: flex; align-items: center; gap: 8px; padding: 11px 14px; flex-shrink: 0;
+  display: flex; align-items: center; gap: 6px; padding: 11px 14px; flex-shrink: 0; min-width: 0;
   border-bottom: 1px solid var(--border); font: 700 0.88rem system-ui, sans-serif;
 }
+#gitDrawerTitle { flex-shrink: 0; white-space: nowrap; }
 .git-branch-pill {
+  min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 2px 8px; border-radius: 999px; font: 600 0.72rem var(--font-mono);
   background: color-mix(in srgb, var(--blue) 14%, transparent); color: var(--blue);
 }
 .git-head-btn {
-  padding: 4px 10px; border-radius: 7px; border: 1px solid var(--border);
+  flex-shrink: 0; padding: 4px 10px; border-radius: 7px; border: 1px solid var(--border);
   background: var(--bg); color: var(--text); font: 600 0.74rem system-ui, sans-serif; cursor: pointer;
 }
-.git-head-close { background: none; border: none; color: var(--muted); font-size: 1.1rem; cursor: pointer; padding: 2px 6px; }
+.git-wrap-btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--blue) 14%, var(--bg));
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--border));
+  color: var(--blue);
+}
+.git-head-close { flex-shrink: 0; background: none; border: none; color: var(--muted); font-size: 1.1rem; cursor: pointer; padding: 2px 6px; }
 .git-drawer-body {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   padding: 8px 12px 14px; display: flex; flex-direction: column; gap: 6px;
@@ -922,6 +943,7 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .git-error { color: var(--red); }
 /* overflow:hidden drops flex automatic min-height to 0; prevent long file lists from collapsing into hairline stripes. */
 .git-file-item { flex-shrink: 0; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; background: var(--bg); }
+.git-file-item.open { border-color: color-mix(in srgb, var(--blue) 45%, var(--border)); }
 .git-file-row { display: flex; align-items: center; gap: 4px; }
 .git-file-btn {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
@@ -936,7 +958,9 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .git-code-a, .git-code-u { background: color-mix(in srgb, var(--green) 18%, transparent); color: var(--green); }
 .git-code-d { background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red); }
 .git-file-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.git-file-stat { display: inline-flex; gap: 5px; font-size: 0.72rem; flex-shrink: 0; }
+.git-file-dir { color: var(--muted); }
+.git-file-name { color: var(--text); font-weight: 600; }
+.git-file-stat { display: inline-flex; gap: 5px; font-size: 0.72rem; font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .git-add { color: var(--green); }
 .git-del { color: var(--red); }
 .git-mention-btn {
@@ -944,9 +968,33 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
   border: 1px solid var(--border); background: var(--surface); color: var(--blue);
   font: 700 0.76rem var(--font-mono); cursor: pointer;
 }
-.git-diff-box { border-top: 1px solid var(--border); background: var(--surface); max-height: 46dvh; overflow: auto; }
-.git-diff-pre { margin: 0; padding: 6px 8px; font: 0.72rem/1.45 var(--font-mono); white-space: pre; }
-.git-diff-meta { color: var(--muted); font-weight: 600; }
+.git-diff-box { border-top: 1px solid var(--border); background: var(--bg); max-height: 54dvh; overflow: auto; overscroll-behavior: contain; }
+.git-diff-pre { margin: 0; padding: 4px 0 8px; font: 0.74rem/1.58 var(--font-mono); white-space: pre; min-width: 100%; width: max-content; }
+.git-diff-pre.wrapped { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; width: 100%; }
+.git-diff-meta { padding: 2px 10px; font-size: 0.67rem; color: var(--muted); font-weight: 600; background: color-mix(in srgb, var(--text) 4%, var(--surface)); }
+.git-diff-pre .hist-diff-hunk {
+  margin: 4px 0 2px; padding: 4px 10px; font-size: 0.7rem; font-weight: 600; color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 11%, var(--surface));
+  border-top: 1px solid color-mix(in srgb, var(--blue) 22%, var(--border));
+  border-bottom: 1px solid color-mix(in srgb, var(--blue) 22%, var(--border));
+}
+.git-diff-pre .hist-diff-hunk .git-hunk-ctx { font-weight: 400; color: var(--muted); }
+.git-diff-code-row { position: relative; padding: 1px 10px 1px 4.7em; text-indent: -1.55em; min-height: 1.58em; }
+.git-diff-code-row::before {
+  content: attr(data-ln); position: absolute; left: 0; top: 0; bottom: 0; width: 3.05em; padding: 1px 0.45em 0 0;
+  text-align: right; text-indent: 0; color: var(--muted); opacity: 0.6;
+  font-size: 0.66rem; font-variant-numeric: tabular-nums; user-select: none;
+  border-right: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+}
+.git-diff-mark { display: inline-block; width: 1.55em; text-align: center; text-indent: 0; font-weight: 700; user-select: none; }
+.git-diff-pre .hist-diff-add { background: color-mix(in srgb, var(--green) 13%, transparent); box-shadow: inset 3px 0 0 var(--green); }
+.git-diff-pre .hist-diff-add .git-diff-mark { color: var(--green); }
+.git-diff-pre .hist-diff-del { background: color-mix(in srgb, var(--red) 13%, transparent); box-shadow: inset 3px 0 0 var(--red); }
+.git-diff-pre .hist-diff-del .git-diff-mark { color: var(--red); }
+.git-diff-pre .hist-diff-ctx { color: color-mix(in srgb, var(--text) 78%, var(--muted)); }
+.git-diff-pre .hist-diff-ctx .git-diff-mark { color: transparent; }
+.git-diff-chg-add { background: color-mix(in srgb, var(--green) 28%, transparent); color: inherit; border-radius: 3px; }
+.git-diff-chg-del { background: color-mix(in srgb, var(--red) 28%, transparent); color: inherit; border-radius: 3px; }
 .git-trunc-note { flex-shrink: 0; padding: 6px 10px; font-size: 0.72rem; color: var(--muted); text-align: center; }
 
 /* @file autocomplete menu */
@@ -1050,12 +1098,47 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 }
 @media (max-width: 767px) {
   .agents > .chip-strip[data-strip="spaces"] { display: none; }
+  .omni-bar { padding: 8px 10px 4px; }
+  .omni-controls { gap: 6px; }
+  .agents { padding: 6px 10px 24px; }
   .omni-controls .mode-seg button, .omni-controls > button, .omni-filter-actions button { min-height: 44px; }
+  .inbox-row .agent { padding: 10px 6px 10px 11px; gap: 8px; }
+  .inbox-more { width: 36px; }
   .inbox-actions { position: fixed; inset: auto 12px calc(env(safe-area-inset-bottom, 0px) + 12px); z-index: 30; width: auto; }
   .inbox-actions button { min-height: 44px; }
+  .agent .project { font-size: 0.86rem; line-height: 1.32; }
   .agent:not(.shell) .pane-project { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+  .agent:not(.shell) .meta { align-items: center; margin-top: 3px; }
+  .agent .card-identity { gap: 3px; }
+  .model-badge.compact { max-width: 76px; }
   .agent .card-handle { display: none; }
-  .card-timing { max-width: 83px; }
+  .card-timing { max-width: 78px; }
+  .card-age { font-size: 0.62rem; line-height: 1.25; }
+  .term-header { padding: 5px 6px; gap: 4px; }
+  .term-header .back { padding: 0 3px; }
+  .term-title-wrap { gap: 4px; overflow: hidden; }
+  .term-title-wrap .src-badge, .term-title-wrap .agent-badge { font-size: 0.52rem; padding: 1px 4px; }
+  .term-title-wrap .model-badge { font-size: 0.5rem; padding: 1px 4px; max-width: 68px; }
+  .term-accessory { padding: 4px 6px; gap: 4px; }
+  .qk-btn { min-width: 34px; padding: 0 7px; font-size: 11.5px; }
+  .quick-actions { max-height: 38dvh; overflow-y: auto; overscroll-behavior: contain; padding: 6px 8px; }
+  .quick-actions button { min-height: 36px; }
+  .git-drawer { width: calc(100vw - 12px); max-width: none; max-height: 90dvh; border-radius: 14px; }
+  .git-drawer-head { padding: 10px; gap: 6px; }
+  .git-drawer-body { padding: 8px 8px 14px; }
+  .git-file-btn { padding: 9px; min-height: 42px; align-items: flex-start; }
+  .git-file-path { white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+  .git-diff-box { max-height: 58dvh; }
+  .git-diff-pre { font-size: 0.72rem; line-height: 1.55; }
+  .git-diff-code-row { padding: 1px 8px 1px 4.05em; text-indent: -1.4em; }
+  .git-diff-code-row::before { width: 2.55em; padding-right: 0.35em; font-size: 0.62rem; }
+  .git-diff-mark { width: 1.4em; }
+}
+@media (pointer: coarse) and (max-width: 767px) {
+  #kbdCaptureBtn { display: none; }
+}
+@media (max-width: 420px) {
+  .term-title-wrap .model-badge { display: none !important; }
 }
 @media (max-width: 600px) {
   .term-content { padding: 10px 8px 14px; font-size: var(--term-size, 12px); }

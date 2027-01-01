@@ -1811,6 +1811,285 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
         finally:
             mod._rex_rpc_pool.close()
 
+    def test_osc7501_error_without_kind_is_idle_and_blocked_kind_propagates(self):
+        mod = load_backends()
+        self.assertEqual(mod._map_osc7501_status("error"), "idle")
+        self.assertEqual(mod._map_osc7501_status("error", "auth"), "blocked")
+        self.assertEqual(mod._map_osc7501_status("blocked", "question"), "blocked")
+        picked = mod._rex_pick_status([
+            {"state": "error", "msg": "Rate limit warning"},
+            {"state": "working", "msg": "Running tests"},
+        ])
+        self.assertEqual(picked["state"], "working")
+        picked_auth = mod._rex_pick_status([
+            {"state": "error", "kind": "auth", "msg": "Login required"},
+            {"state": "working", "msg": "Running tests"},
+        ])
+        self.assertEqual(picked_auth["state"], "error")
+        self.assertEqual(picked_auth["kind"], "auth")
+        parsed_err = mod._classify_rex_block({
+            "process": {"foreground": {"pid": 55, "name": "codex", "cwd": "/repo"}},
+            "status_records": [{"app": "codex", "state": "error", "msg": "Usage limit reached", "owner": {"pid": 55}}],
+            "title": "codex",
+        })
+        self.assertEqual(parsed_err["status_state"], "idle")
+        parsed_q = mod._classify_rex_block({
+            "process": {"foreground": {"pid": 56, "name": "codex", "cwd": "/repo"}},
+            "status_records": [{"app": "codex", "state": "blocked", "kind": "question", "owner": {"pid": 56}}],
+            "title": "codex",
+        })
+        self.assertEqual(parsed_q["status_state"], "blocked")
+        self.assertEqual(parsed_q["status_kind"], "question")
+
+    def test_rex_codex_live_proc_stays_current_when_same_process_loses_lock(self):
+        mod = load_backends()
+        owner = {"pid": 77, "ppid": 1, "pgid": 77, "tty": "ttys009", "interactive": True,
+                 "started": "Wed Dec 31 10:00:00 2026", "agent": "codex"}
+        meta = {
+            "chat_binding": "live-proc",
+            "session_id": "session:1",
+            "raw_id": "block:c1",
+            "host_id": "host:local",
+            "cwd": "/repo",
+            "title": "task-1",
+            "same_cwd_count": 3,
+            "session_ref": {"agent": "codex", "kind": "id", "value": "11111111-1111-4111-8111-111111111111"},
+            "live_owner": dict(owner),
+        }
+        view = {"windows": [{"layers": [{"blocks": [{"block_id": "block:c1", "host_id": "host:local"}]}]}]}
+        proc = {"foreground": {"pid": 77, "name": "codex"}, "ancestors": []}
+        with mock.patch.object(mod, "_rex_cached_unix_socket", return_value=None), \
+             mock.patch.object(mod, "_run_json", return_value=view), \
+             mock.patch.object(mod, "_rex_block_call", side_effect=lambda _b, _s, _id, m: proc if m == "process" else {"title": "codex"}), \
+             mock.patch.object(mod, "_agent_hook_binding", return_value=(None, None, None)), \
+             mock.patch.object(mod, "_rex_omp_binding", return_value=(None, None, False)), \
+             mock.patch.object(mod, "_live_proc_chat_binding", return_value=(None, None)), \
+             mock.patch.object(mod, "_live_agent_owner", return_value=(dict(owner), "codex")):
+            self.assertTrue(mod._rex_chat_is_current("rex", meta, "tok-original"))
+        with mock.patch.object(mod, "_rex_cached_unix_socket", return_value=None), \
+             mock.patch.object(mod, "_run_json", return_value=view), \
+             mock.patch.object(mod, "_rex_block_call", side_effect=lambda _b, _s, _id, m: proc if m == "process" else {"title": "codex"}), \
+             mock.patch.object(mod, "_agent_hook_binding", return_value=(None, None, None)), \
+             mock.patch.object(mod, "_rex_omp_binding", return_value=(None, None, False)), \
+             mock.patch.object(mod, "_live_proc_chat_binding", return_value=({"agent": "codex"}, "tok-different")), \
+             mock.patch.object(mod, "_live_agent_owner", return_value=(dict(owner), "codex")):
+            self.assertFalse(mod._rex_chat_is_current("rex", meta, "tok-original"))
+
+    def test_rex_terminal_input_rpc_and_cli_fallback_for_text_and_keys(self):
+        mod = load_backends()
+        meta = {"backend": "rex", "raw_id": "block:1", "session_id": "session:1", "pane_kind": "agent"}
+        recorded_parts = []
+
+        class FakeInputRPC:
+            def __init__(self, sock_path, *, timeout=3.0):
+                self._attached = set()
+            def __enter__(self): return self
+            def __exit__(self, *a): return None
+            def is_open(self): return True
+            def drain_events(self): pass
+            def ensure_attached(self, sid):
+                self._attached.add(sid)
+                return {}
+            def terminal_input(self, sid, bid, parts, *, timeout=6.0):
+                recorded_parts.append((sid, bid, parts))
+                return True
+
+        try:
+            with mock.patch.object(mod, "get_pane_meta", return_value=meta), \
+                 mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+                 mock.patch.object(mod, "_rex_cached_unix_socket", return_value="/tmp/fake.sock"), \
+                 mock.patch.object(mod, "_RexUnixRPC", FakeInputRPC), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=AssertionError("CLI should not run")):
+                self.assertIs(mod.send_text_result("rex:block:1", "continue", True, pane_kind="agent"),
+                              mod.Delivery.DELIVERED)
+                self.assertIs(mod.send_keys_result("rex:block:1", ["F2", "?", "Delete", "Left"]),
+                              mod.Delivery.DELIVERED)
+            self.assertEqual(recorded_parts, [
+                ("session:1", "block:1", [{"paste": "continue"}, {"key": "enter"}]),
+                ("session:1", "block:1", [{"key": "F2"}, {"text": "?"}, {"key": "delete"}, {"key": "left"}]),
+            ])
+        finally:
+            mod._rex_rpc_pool.close()
+
+        with mock.patch.object(mod, "get_pane_meta", return_value=meta), \
+             mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+             mock.patch.object(mod, "_rex_cached_unix_socket", return_value=None), \
+             mock.patch.object(mod, "_run_cmd", return_value=_proc()) as run:
+            self.assertIs(mod.send_keys_result("rex:block:1", ["F2", "Delete", "?", "Left"]),
+                          mod.Delivery.DELIVERED)
+        self.assertEqual(run.call_args_list, [
+            mock.call(["rex", "--autostart=false", "send-key", "-s", "session:1", "-b", "block:1", "F2", "delete"], timeout=8.0),
+            mock.call(["rex", "--autostart=false", "send", "-s", "session:1", "-b", "block:1", "--", "?"], timeout=8.0),
+            mock.call(["rex", "--autostart=false", "send-key", "-s", "session:1", "-b", "block:1", "left"], timeout=8.0),
+        ])
+
+    def test_codex_chat_binding_ignores_subagents_accepts_cli_flags_and_keeps_target_stable(self):
+        mod = load_backends()
+        tid_user = "11111111-1111-4111-8111-111111111111"
+        tid_sub = "22222222-2222-4222-8222-222222222222"
+        tid_auto = "33333333-3333-4333-8333-333333333333"
+        proc_info = {"name": "codex", "pid": 77}
+
+        for cmd in (
+            ["codex", "--dangerously-bypass-approvals-and-sandbox", "resume", tid_user],
+            ["codex", "resume", tid_user, "-a", "never", "-s", "danger-full-access", "--full-auto"],
+            ["codex", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high", "resume", tid_user, "--search"],
+        ):
+            rec = {"owner": {"pid": 77}, "program": "codex", "command": cmd, "chosen": True, "trusted": True}
+            ref, token = mod._rex_chat_binding("codex", "s1", "b1", [proc_info], [rec])
+            self.assertEqual(ref, {"agent": "codex", "kind": "id", "value": tid_user})
+            self.assertTrue(token)
+
+        bad_rec = {"owner": {"pid": 77}, "program": "codex",
+                   "command": ["codex", "resume", tid_user, "--bogus-flag"], "chosen": True, "trusted": True}
+        self.assertEqual(mod._rex_chat_binding("codex", "s1", "b1", [proc_info], [bad_rec]), (None, None))
+
+        started_str = "Sun Dec  6 12:53:43 2026"
+        started_epoch = mod._parse_lstart_epoch(started_str)
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            (home_path / "app-server-daemon").mkdir()
+            (home_path / "app-server-daemon" / "daemon.pid").write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+            sessions = home_path / "sessions" / "2026" / "12" / "06"
+            locks = home_path / "thread-writer-locks"
+            sessions.mkdir(parents=True)
+            locks.mkdir(parents=True)
+            rollout_user = sessions / f"rollout-2026-12-06T12-54-00-{tid_user}.jsonl"
+            lock_user = locks / f"{tid_user}.lock"
+            lock_sub = locks / f"{tid_sub}.lock"
+            lock_user.touch()
+            lock_sub.touch()
+
+            db = sqlite3.connect(home_path / "state_5.sqlite")
+            db.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT, "
+                "rollout_path TEXT, archived INTEGER, updated_at INTEGER, source TEXT, thread_source TEXT)"
+            )
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                (tid_user, "/repo/alpha", "核对部署检查记录", "目前结果如何", str(rollout_user),
+                 int(started_epoch) + 10, "vscode", "user"),
+            )
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                (tid_sub, "/repo/alpha", "", "", "", int(started_epoch) + 90,
+                 '{"subagent":{"thread_spawn":{"parent_thread_id":"x"}}}', "subagent"),
+            )
+            db.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                (tid_auto, "/repo/alpha", "", "", "", int(started_epoch) + 120, "vscode", "automation"),
+            )
+            db.commit()
+            db.close()
+
+            owner = {"pid": 501, "ppid": 500, "pgid": 501, "tty": "ttys009", "interactive": True,
+                     "started": started_str, "agent": "codex"}
+            with mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_chat_process", return_value=owner), \
+                 mock.patch.object(mod, "_child_pids_in_job", return_value=[]):
+                with mock.patch.object(mod, "_open_files_by_pid", return_value={4242: [str(lock_user), str(lock_sub)], 501: []}):
+                    ref = mod._probe_codex_daemon_session("/repo/alpha", same_cwd_count=1)
+                    self.assertEqual(ref["value"], tid_user)
+
+                with mock.patch.object(mod, "_open_files_by_pid", return_value={4242: [], 501: []}):
+                    ref_idle = mod._probe_codex_daemon_session("/repo/alpha", started_epoch=started_epoch)
+                    self.assertEqual(ref_idle["value"], tid_user)
+                    ref_spin = mod._probe_codex_daemon_session("/repo/alpha", title="⠋ 核对部署检查…", same_cwd_count=3)
+                    self.assertEqual(ref_spin["value"], tid_user)
+
+                    ref_before, tok_before = mod._live_proc_chat_binding(
+                        "rex", "block:1", {"pid": 501, "name": "codex", "cwd": "/repo/alpha"}, "codex",
+                        scope="session:1", cwd="/repo/alpha", title="核对部署检查记录", same_cwd_count=2,
+                    )
+                    self.assertEqual(ref_before["value"], tid_user)
+                    self.assertNotIn("transcript_path", ref_before)
+
+                    rollout_user.write_text('{"type":"session_meta"}\n', encoding="utf-8")
+                    ref_after, tok_after = mod._live_proc_chat_binding(
+                        "rex", "block:1", {"pid": 501, "name": "codex", "cwd": "/repo/alpha"}, "codex",
+                        scope="session:1", cwd="/repo/alpha", title="核对部署检查记录", same_cwd_count=2,
+                    )
+                    self.assertEqual(ref_after["value"], tid_user)
+                    self.assertEqual(ref_after["transcript_path"], os.path.realpath(rollout_user))
+                    self.assertEqual(tok_before, tok_after)
+
+    def test_poll_rex_retains_codex_live_proc_binding_across_transient_title_flicker(self):
+        mod = load_backends()
+        tid = "44444444-4444-4444-8444-444444444444"
+        started_str = "Sun Dec  6 12:53:43 2026"
+        owner = {"pid": 601, "ppid": 600, "pgid": 601, "tty": "ttys012", "interactive": True,
+                 "started": started_str, "agent": "codex"}
+        sid, wid, bid1, bid2 = "session:1", "window:1", "block:c1", "block:c2"
+        view = {"windows": [{"window_id": wid, "layers": [{"kind": "tiled", "blocks": [
+            {"block_id": bid1, "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+            {"block_id": bid2, "host_id": "host:local", "creator_name": "com.superlogical.terminal"},
+        ]}]}]}
+        state = {"msg1": "核对部署检查记录", "pid1": 601}
+        owner2 = {"pid": 602, "ppid": 600, "pgid": 602, "tty": "ttys013", "interactive": True,
+                  "started": started_str, "agent": "codex"}
+        owner_restarted = {"pid": 603, "ppid": 600, "pgid": 603, "tty": "ttys012", "interactive": True,
+                           "started": "Sun Dec  6 13:00:00 2026", "agent": "codex"}
+        procs = {601: owner, 602: owner2, 603: owner_restarted}
+
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            (home_path / "app-server-daemon").mkdir()
+            (home_path / "app-server-daemon" / "daemon.pid").write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+            (home_path / "sessions").mkdir()
+            db = sqlite3.connect(home_path / "state_5.sqlite")
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, name TEXT, title TEXT, rollout_path TEXT, archived INTEGER)")
+            db.execute("INSERT INTO threads VALUES (?, ?, ?, ?, '', 0)", (tid, "/repo/alpha", "核对部署检查记录", "init"))
+            db.commit()
+            db.close()
+
+            def fake_rex(argv, timeout=8.0):
+                if "ls" in argv:
+                    return _proc(json.dumps({"sessions": [{"session_id": sid}]}))
+                if "inspect" in argv:
+                    return _proc(json.dumps(view))
+                return _proc("", returncode=1)
+
+            def fake_details(_b, _s, bid):
+                if bid == bid1:
+                    return {
+                        "process": {"foreground": {"pid": state["pid1"], "name": "codex", "cwd": "/repo/alpha"}},
+                        "status_records": [{"state": "working", "app": "codex", "msg": state["msg1"]}],
+                        "resume_records": [], "title": "",
+                    }
+                return {
+                    "process": {"foreground": {"pid": 602, "name": "codex", "cwd": "/repo/alpha"}},
+                    "status_records": [], "resume_records": [], "title": "",
+                }
+
+            with mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+                 mock.patch.object(mod, "_CODEX_SESSIONS_DIR", str(home_path / "sessions")), \
+                 mock.patch.object(mod, "_REX_AGENT_CHAT_DIR", str(home_path / "no-hooks")), \
+                 mock.patch.object(mod, "_REX_CHAT_DIR", str(home_path / "no-omp")), \
+                 mock.patch.object(mod, "_run_cmd", side_effect=fake_rex), \
+                 mock.patch.object(mod, "_rex_local_host", return_value="host:local"), \
+                 mock.patch.object(mod, "_rex_block_details", side_effect=fake_details), \
+                 mock.patch.object(mod, "_chat_process", side_effect=lambda p: procs.get(p, {})), \
+                 mock.patch.object(mod, "_chat_ps", return_value="/opt/homebrew/bin/codex app-server --managed-daemon"), \
+                 mock.patch.object(mod, "_child_pids_in_job", return_value=[]), \
+                 mock.patch.object(mod, "_open_files_by_pid", return_value={4242: [], 601: [], 602: [], 603: []}):
+                a1, _, _, _ = mod.poll_rex()
+                by1 = {a["pane_id"]: a for a in a1}
+                self.assertTrue(by1[f"rex:{bid1}"]["has_session"])
+                self.assertFalse(by1[f"rex:{bid2}"]["has_session"])
+                first_target = by1[f"rex:{bid1}"]["chat_target"]
+
+                state["msg1"] = "Working"
+                a2, _, _, _ = mod.poll_rex()
+                by2 = {a["pane_id"]: a for a in a2}
+                self.assertTrue(by2[f"rex:{bid1}"]["has_session"])
+                self.assertEqual(by2[f"rex:{bid1}"]["chat_target"], first_target)
+
+                state["pid1"] = 603
+                a3, _, _, _ = mod.poll_rex()
+                by3 = {a["pane_id"]: a for a in a3}
+                self.assertFalse(by3[f"rex:{bid1}"]["has_session"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -175,18 +175,20 @@ function renderReplyStatus() {
   }[state];
   line.hidden = !label;
   line.dataset.state = state;
-  const message = label ? tr(label) : '';
+  const reason = state === 'rejected' && receipt?.message ? tr(receipt.message) : '';
+  const base = label ? tr(label) : '';
+  const message = reason && reason !== base ? `${base} · ${reason}` : base;
   if (line.textContent !== message) line.textContent = message;
   renderInlineSend();
   document.getElementById('composeSendBtn').disabled = state === 'sending';
   positionHistoryPanel();
 }
 
-function finishReply(request, phase) {
+function finishReply(request, phase, message = '') {
   if (replyRequests.get(request.id) !== request) return;
   replyRequests.delete(request.id);
   clearTimeout(request.timer);
-  replyReceipts.set(request.target.key, {phase});
+  replyReceipts.set(request.target.key, {phase, message});
   const draft = replyDraft(request.target.key);
   draft.unconfirmed = phase === 'unconfirmed';
   const clearEditor = phase === 'sent' && request.editor && draft[request.editor] === request.text;
@@ -228,7 +230,7 @@ function settleReplyMessage(msg) {
   if (msg.type === 'command_result' && msg.command !== request.command) return true;
   const phase = msg.type === 'command_result' && msg.ok === true && msg.delivery === 'written' ? 'sent'
     : msg.type === 'error' && msg.delivery !== 'unconfirmed' ? 'rejected' : 'unconfirmed';
-  finishReply(request, phase);
+  finishReply(request, phase, msg.type === 'error' ? (msg.message || '') : '');
   if (phase === 'rejected' && replyTarget?.key === request.target.key && msg.message) showSendError(msg.message);
   return true;
 }

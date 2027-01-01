@@ -613,6 +613,16 @@ class WebHistoryPanelTests(unittest.TestCase):
             self.assertIn("first conversation", chat.inner_text())
             page.evaluate("""() => {
               mirrorTick();
+              historyReply({unavailable: 'target-changed'});
+              window.retryFrom = sent.length;
+              bindChat('first');
+            }""")
+            self.assertEqual(page.evaluate("sent.slice(retryFrom).find(m => m.type === 'get_history')?.chat_target"),
+                             "first")
+            page.evaluate("historyReply({total: 1, messages: [{uuid: 'a', role: 'assistant', text: 'first conversation'}]})")
+            self.assertIn("first conversation", chat.inner_text())
+            page.evaluate("""() => {
+              mirrorTick();
               window.oldRequest = sent.findLast(m => m.type === 'get_history').request_id;
               historyReply({unavailable: 'target-changed'});
               bindChat('next');
@@ -1568,10 +1578,9 @@ class WebHistoryPanelTests(unittest.TestCase):
             self.assertIn("Bash · pytest", meta)
 
             # AI harness badges render clearly on cards and in the session header.
-            self.assertEqual(
-                page.locator('#agentListView .agent[data-pane-id="rex:block:agy1"] .agent-badge').inner_text(),
-                "Antigravity",
-            )
+            agy_card_badge = page.locator('#agentListView .agent[data-pane-id="rex:block:agy1"] .agent-badge')
+            self.assertEqual(agy_card_badge.inner_text(), "agy")
+            self.assertEqual(agy_card_badge.get_attribute("title"), "Antigravity")
             self.assertEqual(
                 page.locator('#agentListView .agent[data-pane-id="rex:block:cl1"] .agent-badge').inner_text(),
                 "Claude",
@@ -1584,7 +1593,8 @@ class WebHistoryPanelTests(unittest.TestCase):
                 page.locator('#agentListView .agent[data-pane-id="w1:p4"] .agent-badge').inner_text(),
                 "OMP",
             )
-            self.assertEqual(page.locator("#termAgentBadge").inner_text(), "Antigravity")
+            self.assertEqual(page.locator("#termAgentBadge").inner_text(), "agy")
+            self.assertEqual(page.locator("#termAgentBadge").get_attribute("title"), "Antigravity")
             self.assertTrue(page.locator("#termAgentBadge").is_visible())
 
             # Active sidebar card carries aria-current="true" and updates on switch/close.
@@ -1775,11 +1785,61 @@ class WebHistoryPanelTests(unittest.TestCase):
                 path: 'relay/git_ops.py',
                 staged: false,
                 request_id: req.request_id,
-                diff: '@@ -1 +1 @@\\n-old\\n+new\\n',
+                diff: [
+                  '@@ -10,3 +10,3 @@ def overview():',
+                  ' context line',
+                  '-old',
+                  '+new',
+                  '-- 白话：旧描述加上一段很长的中文说明用于验证移动端折行显示不会溢出屏幕宽度。',
+                  '+- 白话：新描述加上一段很长的中文说明用于验证移动端折行显示不会溢出屏幕宽度。',
+                ].join('\\n') + '\\n',
                 truncated: false,
               });
             }""")
             self.assertTrue(page.locator("#gitDrawer .hist-diff-add", has_text="+new").is_visible())
+            diff_style = page.evaluate("""() => {
+              const add = document.querySelector('#gitDrawer .hist-diff-add');
+              const del = document.querySelector('#gitDrawer .hist-diff-del');
+              const hunk = document.querySelector('#gitDrawer .hist-diff-hunk');
+              const pre = document.querySelector('#gitDrawer .git-diff-pre');
+              const marks = document.querySelectorAll('#gitDrawer mark.git-diff-chg-add, #gitDrawer mark.git-diff-chg-del');
+              return {
+                addBg: getComputedStyle(add).backgroundColor,
+                delBg: getComputedStyle(del).backgroundColor,
+                hunkBg: getComputedStyle(hunk).backgroundColor,
+                addLn: add.dataset.ln,
+                delLn: del.dataset.ln,
+                wrapped: pre.classList.contains('wrapped'),
+                markCount: marks.length,
+              };
+            }""")
+            self.assertNotIn(diff_style["addBg"], ("rgba(0, 0, 0, 0)", "transparent"))
+            self.assertNotIn(diff_style["delBg"], ("rgba(0, 0, 0, 0)", "transparent"))
+            self.assertNotEqual(diff_style["addBg"], diff_style["delBg"])
+            self.assertNotIn(diff_style["hunkBg"], ("rgba(0, 0, 0, 0)", "transparent"))
+            self.assertEqual(diff_style["addLn"], "11")
+            self.assertEqual(diff_style["delLn"], "11")
+            self.assertTrue(diff_style["wrapped"])
+            self.assertGreaterEqual(diff_style["markCount"], 2)
+            page.locator("#gitWrapBtn").click()
+            self.assertEqual(page.locator("#gitWrapBtn").get_attribute("aria-pressed"), "false")
+            self.assertFalse(page.evaluate("document.querySelector('#gitDrawer .git-diff-pre').classList.contains('wrapped')"))
+            page.locator("#gitWrapBtn").click()
+            self.assertEqual(page.locator("#gitWrapBtn").get_attribute("aria-pressed"), "true")
+            page.set_viewport_size({"width": 390, "height": 844})
+            mobile_git = page.evaluate("""() => {
+              document.getElementById('gitDrawerBranch').textContent = 'explore/gui-grounding-20261124-very-long-branch ↑12';
+              const head = document.querySelector('#gitDrawer .git-drawer-head').getBoundingClientRect();
+              const closeBtn = document.querySelector('#gitDrawer .git-head-close').getBoundingClientRect();
+              const box = document.querySelector('#gitDrawer .git-diff-box');
+              return {
+                closeInside: closeBtn.right <= head.right + 1,
+                noHorizOverflow: box.scrollWidth <= box.clientWidth + 2,
+              };
+            }""")
+            self.assertTrue(mobile_git["closeInside"])
+            self.assertTrue(mobile_git["noHorizOverflow"])
+            page.set_viewport_size({"width": 1024, "height": 820})
             page.locator("#gitDrawer .git-mention-btn").first.click()
             self.assertFalse(page.locator("#gitDrawer").is_visible())
             self.assertEqual(page.locator("#termInput").input_value(), "@relay/git_ops.py ")

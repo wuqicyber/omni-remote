@@ -34,11 +34,30 @@ function armMod(m) {
   renderMods();
 }
 
+const FN_KEYS = [
+  ['F1', 'F1'], ['F2', 'F2'], ['F3', 'F3'], ['F4', 'F4'], ['F5', 'F5'], ['F6', 'F6'],
+  ['F7', 'F7'], ['F8', 'F8'], ['F9', 'F9'], ['F10', 'F10'], ['F11', 'F11'], ['F12', 'F12'],
+  ['Backspace', 'Bksp', 'Backspace'], ['Delete', 'Del', 'Delete'], ['Home', 'Home'],
+  ['End', 'End'], ['__alt__', 'Alt', 'Alt modifier'], ['?', '?', 'Shortcuts (?)'],
+  ['ctrl+o', '^O', 'Ctrl+O'], ['ctrl+g', '^G', 'Ctrl+G'], ['ctrl+t', '^T', 'Ctrl+T'],
+  ['ctrl+p', '^P', 'Ctrl+P'], ['ctrl+n', '^N', 'Ctrl+N'], ['ctrl+w', '^W', 'Ctrl+W'],
+];
+const DOM_KEY_TO_RELAY = Object.freeze({
+  Enter: 'Enter', Escape: 'Escape', Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete',
+  ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+  PageUp: 'PageUp', PageDown: 'PageDown', Home: 'Home', End: 'End', ' ': 'Space',
+  F1: 'F1', F2: 'F2', F3: 'F3', F4: 'F4', F5: 'F5', F6: 'F6',
+  F7: 'F7', F8: 'F8', F9: 'F9', F10: 'F10', F11: 'F11', F12: 'F12',
+});
+let kbdCaptureActive = false;
+
 function renderMods() {
   const s = document.getElementById('modShift');
   const c = document.getElementById('modCtrl');
+  const a = document.getElementById('modAlt');
   if (s) s.classList.toggle('armed', armedMod === 'shift');
   if (c) c.classList.toggle('armed', armedMod === 'ctrl');
+  if (a) a.classList.toggle('armed', armedMod === 'alt');
 }
 
 function renderKeyQueue() {
@@ -47,10 +66,15 @@ function renderKeyQueue() {
   strip.style.display = 'flex';
   let html = keyQueue.map((k,i) => {
     const isDanger = DANGER_KEYS.has(k.toLowerCase());
-    const label = k.includes('+') ? k.replace('ctrl+','Ctrl ').replace('shift+','\u21e7 ') : k;
+    const label = k.includes('+')
+      ? k.replace('ctrl+','Ctrl ').replace('shift+','\u21e7 ').replace('alt+','Alt ')
+      : k;
     return `<span class="queue-chip${isDanger?' danger':''}" onclick="removeQueueKey(${i})">${label} \u00d7</span>`;
   }).join('');
-  if (armedMod) html += `<span style="color:var(--muted);font-size:12px;padding:4px">${armedMod==='shift'?'\u21e7':'Ctrl'} + \u2026</span>`;
+  if (armedMod) {
+    const modLabel = armedMod === 'shift' ? '\u21e7' : armedMod === 'alt' ? 'Alt' : 'Ctrl';
+    html += `<span style="color:var(--muted);font-size:12px;padding:4px">${modLabel} + \u2026</span>`;
+  }
   html += `<span style="margin-left:auto;display:flex;gap:4px">`;
   html += `<button onclick="sendQueuedKeys()" style="padding:6px 12px;border-radius:6px;border:none;background:${keyQueue.some(k=>DANGER_KEYS.has(k.toLowerCase()))?'var(--red)':'var(--blue)'};color:var(--on-accent);font-size:12px;font-weight:600;cursor:pointer">Send</button>`;
   html += `<button onclick="clearKeyQueue()" style="padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--muted);font-size:12px;cursor:pointer">✕</button>`;
@@ -93,7 +117,7 @@ function quickSend(text) {
 function switchKeyTab(tab) {
   setPressed('tabKeys', tab==='keys');
   setPressed('tabDigits', tab==='digits');
-  // The disclosure shares its line with the switch now, so it has to leave with the pad it opens.
+  setPressed('tabFn', tab==='fn');
   document.getElementById('presetsBtn').style.display = tab==='keys' ? '' : 'none';
   document.getElementById('keysPad').style.display = tab==='keys' ? '' : 'none';
   const dp = document.getElementById('digitsPad');
@@ -101,7 +125,89 @@ function switchKeyTab(tab) {
   if (tab==='digits' && !dp.innerHTML) {
     dp.innerHTML = [1,2,3,4,5,6,7,8,9].map(d => `<button class="digit-key" onclick="fireKey('${d}')">${d}</button>`).join('');
   }
+  const fp = document.getElementById('fnPad');
+  if (fp) {
+    fp.style.display = tab==='fn' ? 'grid' : 'none';
+    if (tab==='fn' && !fp.children.length) {
+      const nodes = FN_KEYS.map(([key, label, accessible = label]) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = key === '__alt__' ? 'nav-key mod-key' : 'nav-key';
+        if (key === '__alt__') btn.id = 'modAlt';
+        btn.setAttribute('aria-label', tr(accessible));
+        btn.title = tr(accessible);
+        btn.textContent = label;
+        btn.addEventListener('click', () => key === '__alt__' ? armMod('alt') : fireKey(key));
+        return btn;
+      });
+      fp.replaceChildren(...nodes);
+      renderMods();
+    }
+  }
 }
+
+function toggleKeyboardCapture(force) {
+  kbdCaptureActive = typeof force === 'boolean' ? force : !kbdCaptureActive;
+  setPressed('kbdCaptureBtn', kbdCaptureActive);
+  const term = document.getElementById('termContent');
+  if (term) {
+    term.classList.toggle('kbd-captured', kbdCaptureActive);
+    if (kbdCaptureActive) term.focus({preventScroll: true});
+  }
+  const banner = document.getElementById('kbdCaptureBanner');
+  if (banner) banner.hidden = !kbdCaptureActive;
+  if (typeof positionHistoryPanel === 'function') positionHistoryPanel();
+  if (window.cue) cue('toggle');
+}
+
+function isEditableElement(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  return Boolean(el.closest && el.closest('input, textarea, select, dialog[open]'));
+}
+
+function handleTerminalKeydown(e) {
+  if (!kbdCaptureActive || !activePane || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const view = document.getElementById('terminalView');
+  if (!view || !view.classList.contains('active')) return;
+  if (paneContentMode() !== 'terminal') return;
+  if (e.metaKey || e.isComposing || e.keyCode === 229) return;
+  const palette = document.getElementById('cmdPalette');
+  if (palette && palette.style.display !== 'none') return;
+  if (isEditableElement(e.target)) return;
+  if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) return;
+
+  const special = DOM_KEY_TO_RELAY[e.key];
+  const mods = [];
+  if (e.ctrlKey) mods.push('ctrl');
+  if (e.altKey) mods.push('alt');
+  if (e.shiftKey && special) mods.push('shift');
+
+  if (special) {
+    e.preventDefault();
+    const token = mods.length ? `${mods.join('+')}+${special}` : special;
+    sendKeys([token], {direct: true});
+    return;
+  }
+  if (e.key.length === 1) {
+    e.preventDefault();
+    if (mods.length) {
+      const base = e.key.toLowerCase();
+      sendKeys([`${mods.join('+')}+${base}`], {direct: true});
+    } else if (/^\d$/.test(e.key) || e.key === '?') {
+      sendKeys([e.key], {direct: true});
+    } else {
+      sendRawText(e.key);
+    }
+  }
+}
+
+document.addEventListener('keydown', handleTerminalKeydown);
+document.getElementById('termContent')?.addEventListener('click', () => {
+  if (!kbdCaptureActive) return;
+  if (selectionInside(document.getElementById('termContent'))) return;
+  document.getElementById('termContent')?.focus({preventScroll: true});
+});
 
 function toggleCtrlPresets() {
   const el = document.getElementById('ctrlPresets');

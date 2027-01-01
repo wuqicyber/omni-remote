@@ -122,7 +122,7 @@ const ZH_UI = Object.freeze({
   'All Hosts': '全部主机',
   'Aggregate all hosts in Inbox': '在收件箱聚合全部主机',
   'Watch alerts and running agents across every saved relay in one view.': '在一个收件箱同时监控所有已保存主机的待处理与运行中会话。',
-  'Git changes': 'Git 变更', 'Refresh': '刷新', 'Loading git status…': '正在读取 Git 状态…',
+  'Git changes': 'Git 变更', 'Refresh': '刷新', 'Wrap': '换行', 'Scroll': '滚动', 'Loading git status…': '正在读取 Git 状态…',
   'Not a Git repository.': '当前目录不是 Git 仓库。', 'Working tree clean.': '工作区干净，暂无改动。',
   'Loading diff…': '正在加载 Diff…', 'No diff to display.': '暂无可展示的差异。',
   'Diff clipped to preview size.': '差异内容过长，已截断预览。',
@@ -134,6 +134,26 @@ const ZH_UI = Object.freeze({
   'Anyone who scans this QR code gets access to this relay. Generated locally in your browser.': '扫码即可携带当前 Token 访问该中继；二维码完全在浏览器本地离线生成。',
   'Configure a Relay URL first.': '请先填写 Relay URL。',
   'Pairing URL is too long for a QR code.': '配对链接过长，无法生成二维码。',
+  'Keyboard capture': '键盘直通捕获',
+  'Capture physical keyboard in Terminal': '在终端视图捕获物理键盘按键',
+  'Keyboard capture active — keys go to terminal': '键盘直通已开启，按键将直接发送到终端',
+  'Turn off': '关闭',
+  'Key could not be sent.': '按键发送失败。',
+  'send_keys command failed': '终端按键发送失败。',
+  'backend send_keys failed': '后端按键发送失败。',
+  'Question {index}/{total}': '问题 {index}/{total}',
+  '{count} unanswered': '未答 {count} 题',
+  'Submit with unanswered questions?': '存在未回答问题，确认提交？',
+  'Previous question': '上一题',
+  'Next question': '下一题',
+  'Add notes (Tab)': '添加备注 (Tab)',
+  'Clear notes (Tab)': '清除备注 (Tab)',
+  'Submit (Enter)': '提交 (Enter)',
+  'Submit': '提交',
+  'Cancel (Esc)': '取消 (Esc)',
+  'Type your answer below, then Send': '请在下方输入回答后点击发送',
+  'Shortcuts (?)': '快捷键 (?)',
+  'Alt modifier': 'Alt 修饰键',
 });
 
 let appLanguageChoice = 'auto';
@@ -193,6 +213,7 @@ function refreshAppLanguage() {
   renderQuickKeys();
   renderRelayStatus();
   renderReplyStatus();
+  if (typeof syncGitWrapBtn === 'function') syncGitWrapBtn();
   if (activePane) renderSessionModes(paneById(activePane));
   applyTerminalLayout();
   renderConversationChrome();

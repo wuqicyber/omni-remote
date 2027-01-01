@@ -314,6 +314,67 @@ class WebKeyPadTests(unittest.TestCase):
             self.sent(),
             [{"type": "send_keys", "pane_id": "w0:p1", "keys": ["ctrl+PageUp"]}])
 
+    def test_fn_pad_digits_direct_and_desktop_keyboard_capture(self):
+        self.page.evaluate("() => switchKeyTab('fn')")
+        try:
+            clipped = self.page.evaluate(
+                """() => [...document.querySelectorAll('#fnPad button')]
+                     .filter(b => b.scrollWidth > b.clientWidth + 1)
+                     .map(b => b.textContent.trim())""")
+            self.assertEqual(clipped, [])
+            self.assertFalse(self.page.evaluate("() => !!document.getElementById('presetsBtn').offsetParent"))
+            self.page.evaluate("() => { window.__sent = []; }")
+            self.page.locator("#fnPad button", has_text="F2").click()
+            self.page.locator("#fnPad button", has_text="?").click()
+            self.page.locator("#fnPad button", has_text="Del").click()
+            self.page.locator("#fnPad button", has_text="^O").click()
+            self.assertEqual(self.sent(), [
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["F2"]},
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["?"]},
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["Delete"]},
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["ctrl+o"]},
+            ])
+        finally:
+            self.page.evaluate("() => switchKeyTab('keys')")
+
+        self.page.evaluate("() => { window.__sent = []; switchKeyTab('digits'); }")
+        try:
+            self.page.locator("#digitsPad button", has_text="2").click()
+            self.assertEqual(self.sent(), [
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["2"], "direct": True},
+            ])
+        finally:
+            self.page.evaluate("() => switchKeyTab('keys')")
+
+        self.page.evaluate("() => { window.__sent = []; toggleKeyboardCapture(true); }")
+        try:
+            self.assertEqual(self.page.get_attribute("#kbdCaptureBtn", "aria-pressed"), "true")
+            self.assertTrue(self.page.locator("#kbdCaptureBanner").is_visible())
+            self.page.keyboard.press("F2")
+            self.page.keyboard.press("ArrowLeft")
+            self.page.keyboard.press("Shift+Tab")
+            self.page.keyboard.press("Control+o")
+            self.page.keyboard.press("?")
+            self.page.keyboard.press("q")
+            self.page.keyboard.press("1")
+            sent = self.sent()
+            self.assertEqual(sent, [
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["F2"], "direct": True},
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["Left"], "direct": True},
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["shift+Tab"], "direct": True},
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["ctrl+o"], "direct": True},
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["?"], "direct": True},
+                {"type": "send_text", "pane_id": "w0:p1", "text": "q"},
+                {"type": "send_keys", "pane_id": "w0:p1", "keys": ["1"], "direct": True},
+            ])
+            self.page.evaluate("() => { window.__sent = []; }")
+            self.page.locator("#termInput").click()
+            self.page.keyboard.type("abc")
+            self.assertEqual(self.sent(), [])
+            self.assertEqual(self.page.input_value("#termInput"), "abc")
+        finally:
+            self.page.evaluate("() => { toggleKeyboardCapture(false); document.getElementById('termInput').value = ''; }")
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 @unittest.skipIf(_chrome() is None, "no chromium build available")

@@ -2027,11 +2027,8 @@ class RelayKeyGrammarTests(unittest.TestCase):
     # in lower case is not wrong.
     ACCEPTED = ("ctrl+c", "shift+tab", "alt+Up", "ctrl+shift+p", "C-c", "Enter", "Escape",
                 "esc", "tab", "Space", "Backspace", "F5", "f12", "Up", "1", "y")
-    # PageUp/PageDown/Home/End are accepted by the RELAY but refused by herdr in every spelling
-    # (re-probed on 0.8.2); they leave as CSI bytes through `pane send-text`. Insert and Delete are
-    # equally refused by herdr and deliberately not covered, which is why they stay rejected here.
-    ACCEPTED = ACCEPTED + ("PageUp", "pagedown", "Home", "End", "ctrl+Home", "shift+PageUp")
-    REJECTED = ("BSpace", "BTab", "PgUp", "Insert", "Delete",
+    ACCEPTED = ACCEPTED + ("?", "Delete", "PageUp", "pagedown", "Home", "End", "ctrl+Home", "shift+PageUp")
+    REJECTED = ("BSpace", "BTab", "PgUp", "Insert",
                 "C-u", "M-x", "cmd+q", "ctrl+", "+c", "", "nonsense",
                 "ctrl+ctrl+c", "ctrl+ctrl+Home")
 
@@ -2130,6 +2127,8 @@ class RelayCsiKeyTests(unittest.TestCase):
     # xterm's encoding: 1 + shift(1) + alt(2) + ctrl(4). The tilde keys carry the modifier as a
     # second parameter; the letter keys grow a leading `1;` they do not have when bare.
     EXPECTED = {
+        "Delete": "\x1b[3~",
+        "ctrl+Delete": "\x1b[3;5~",
         "PageUp": "\x1b[5~",
         "PageDown": "\x1b[6~",
         "pageup": "\x1b[5~",
@@ -2151,7 +2150,7 @@ class RelayCsiKeyTests(unittest.TestCase):
     def test_keys_herdr_can_send_itself_get_no_sequence(self):
         """An empty return is what routes a key to `send-keys`, so it must stay empty."""
         with loaded_relay() as relay:
-            for key in ("Enter", "Escape", "ctrl+c", "Up", "C-c", "y", "F5", "Delete", "Insert"):
+            for key in ("Enter", "Escape", "ctrl+c", "Up", "C-c", "y", "F5", "Insert"):
                 with self.subTest(key=key):
                     self.assertEqual(relay.key_escape_sequence(key), "")
 
@@ -4844,6 +4843,44 @@ class AnswerKeyAfterMenuGoneTests(unittest.TestCase):
             self.assertEqual(run.call_args[0][:4], ("pane", "send-keys", "pane-1", "1"))
             self.assertTrue(reply.get("ok"))
 
+    def test_direct_digit_bypasses_menu_prompt_echo_and_skips_read(self):
+        with loaded_relay() as relay:
+            pane_id = "pane-1"
+            relay.known_panes.add(pane_id)
+            ws = _FakeWebSocket([json.dumps({
+                "type": "send_keys", "pane_id": pane_id, "keys": ["1"], "direct": True,
+            })])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "read_pane") as read, \
+                 mock.patch.object(relay, "run_herdr_result") as run:
+                run.return_value.returncode = 0
+                asyncio.run(relay.handle_client(ws))
+            read.assert_not_called()
+            self.assertEqual(run.call_args[0][:4], ("pane", "send-keys", pane_id, "1"))
+            self.assertTrue(json.loads(ws.sent[-1]).get("ok"))
+
+    def test_non_digit_keys_skip_read_pane_and_errors_carry_send_keys_scope(self):
+        with loaded_relay() as relay:
+            pane_id = "pane-1"
+            relay.known_panes.add(pane_id)
+            ws = _FakeWebSocket([
+                json.dumps({"type": "send_keys", "pane_id": pane_id, "keys": ["F2"]}),
+                json.dumps({"type": "send_keys", "pane_id": pane_id, "keys": ["?"]}),
+                json.dumps({"type": "send_keys", "pane_id": pane_id, "keys": ["Insert"]}),
+            ])
+            with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                 mock.patch.object(relay, "read_pane") as read, \
+                 mock.patch.object(relay, "run_herdr_result") as run:
+                run.return_value.returncode = 0
+                asyncio.run(relay.handle_client(ws))
+            read.assert_not_called()
+            self.assertEqual(run.call_args_list[0].args[:4], ("pane", "send-keys", pane_id, "F2"))
+            self.assertEqual(run.call_args_list[1].args[:4], ("pane", "send-text", pane_id, "?"))
+            err = json.loads(ws.sent[-1])
+            self.assertEqual(err["type"], "error")
+            self.assertEqual(err["scope"], "send_keys")
+            self.assertEqual(err["pane_id"], pane_id)
+
 
 class NumberedMenuPromptIdStabilityTests(unittest.TestCase):
     """The prompt_id of a Claude menu must survive the live status region churning around it."""
@@ -6500,6 +6537,114 @@ class IdlePollBackoffTests(unittest.TestCase):
             self.assertEqual(by_req[3]["type"], "git_diff")
             self.assertTrue(by_req[3]["error"])
             self.assertEqual(by_req[4]["files"], [])
+
+
+class CodexQuestionAndBackendDispatchTests(unittest.TestCase):
+    CODEX_MULTI = "\n".join([
+        "  Question 1/3 (3 unanswered) · auto-resolves in 1m 00s",
+        "  Choose a deployment strategy.",
+        "",
+        "  › 1. Canary  Roll out to 10% first.",
+        "    2. Blue-Green  Swap whole fleet.",
+        "    3. None of the above  Optionally, add details in notes (tab)",
+        "",
+        "  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt",
+    ])
+
+    CODEX_NOTES = "\n".join([
+        "  Question 1/3 (3 unanswered)",
+        "  Choose a deployment strategy.",
+        "",
+        "  › 1. Canary  Roll out to 10% first.",
+        "    2. Blue-Green  Swap whole fleet.",
+        "  > custom note",
+        "  tab or esc to clear notes | enter to submit answer | ctrl+p / ctrl+n change question",
+    ])
+
+    CODEX_FREEFORM = "\n".join([
+        "  Question 1/1 (1 unanswered)",
+        "  Which branch should we target?",
+        "  > ",
+        "  enter to submit answer | esc to interrupt",
+    ])
+
+    CODEX_UNANSWERED_CONFIRM = "\n".join([
+        "  Submit with unanswered questions?",
+        "  2 unanswered questions",
+        "  › 1. Submit  Submit with 2 unanswered questions",
+        "    2. Go back  Return to unanswered questions",
+        "  Press enter to confirm or esc to go back",
+    ])
+
+    def test_detects_codex_multi_notes_freeform_and_ignores_echoed_output(self):
+        with loaded_relay() as relay:
+            self.assertTrue(relay.pane_awaiting_answer(self.CODEX_MULTI))
+            msg = relay.blocked_message("rex:block:c1", "codex", "proj", "local", self.CODEX_MULTI)
+            self.assertEqual(msg["interaction"], "codex_question")
+            self.assertEqual(len(msg["options"]), 3)
+            self.assertFalse(msg["text_field"])
+            self.assertEqual(msg["question_meta"]["index"], 1)
+            self.assertEqual(msg["question_meta"]["total"], 3)
+            self.assertEqual(msg["question_meta"]["unanswered"], 3)
+            self.assertTrue(msg["question_meta"]["can_add_notes"])
+            self.assertTrue(msg["question_meta"]["can_navigate"])
+
+            ticked = self.CODEX_MULTI.replace("1m 00s", "59s")
+            self.assertEqual(
+                relay.question_prompt_id("rex:block:c1", self.CODEX_MULTI),
+                relay.question_prompt_id("rex:block:c1", ticked),
+            )
+
+            notes_msg = relay.blocked_message("rex:block:c1", "codex", "proj", "local", self.CODEX_NOTES)
+            self.assertEqual(notes_msg["interaction"], "codex_question")
+            self.assertTrue(notes_msg["text_field"])
+            self.assertEqual(notes_msg["options"], [])
+
+            self.assertTrue(relay.pane_awaiting_answer(self.CODEX_FREEFORM))
+            free_msg = relay.blocked_message("rex:block:c1", "codex", "proj", "local", self.CODEX_FREEFORM)
+            self.assertEqual(free_msg["interaction"], "codex_question")
+            self.assertTrue(free_msg["text_field"])
+
+            echoed = self.CODEX_MULTI + "\n\n› Ask Codex to do anything\ndemo-proj · Working\n"
+            self.assertFalse(relay.pane_awaiting_answer(echoed))
+
+    def test_codex_notes_unanswered_confirm_and_rex_checkbox_dispatch_via_backends(self):
+        with loaded_relay() as relay:
+            pid = "rex:block:c1"
+            relay.update_pane_maps([{
+                "pane_id": pid, "agent": "codex", "status": "blocked",
+                "host": "local", "remote": None, "project": "proj",
+            }])
+
+            prompt_id = relay.question_prompt_id(pid, self.CODEX_MULTI)
+            with mock.patch.object(relay, "read_pane", return_value=self.CODEX_MULTI), \
+                 mock.patch.object(relay, "_mutate_herdr", side_effect=AssertionError("herdr must not run")), \
+                 mock.patch.object(relay.backends, "send_keys", return_value=True) as send_k, \
+                 mock.patch.object(relay.backends, "send_text", return_value=True) as send_t:
+                reply = asyncio.run(relay.handle_pane_reply({
+                    "type": "respond", "pane_id": pid, "host": "local", "pane_kind": "agent",
+                    "prompt_id": prompt_id, "text": "Use 5% canary", "request_id": "omni-reply-1",
+                }, "127.0.0.1", "macOS"))
+            self.assertTrue(reply["ok"])
+            self.assertEqual(reply["delivery"], "written")
+            send_k.assert_called_once_with(pid, ["Tab"])
+            send_t.assert_called_once_with(pid, "Use 5% canary", submit=True, force=True)
+
+            confirm_id = relay.question_prompt_id(pid, self.CODEX_UNANSWERED_CONFIRM)
+            with mock.patch.object(relay, "read_pane", return_value=self.CODEX_UNANSWERED_CONFIRM), \
+                 mock.patch.object(relay.backends, "send_keys_result", return_value=relay.backends.Delivery.DELIVERED) as send_kr:
+                reply2 = asyncio.run(relay.handle_pane_reply({
+                    "type": "respond", "pane_id": pid, "host": "local", "pane_kind": "agent",
+                    "prompt_id": confirm_id, "text": "1", "request_id": "omni-reply-2",
+                }, "127.0.0.1", "macOS"))
+            self.assertTrue(reply2["ok"])
+            send_kr.assert_called_once_with(pid, ["1", "Enter"], pane_kind="agent", chat_target=None)
+
+            with mock.patch.object(relay, "read_pane", return_value=ClaudeMultiSelectMenuTests.MENU), \
+                 mock.patch.object(relay, "_mutate_herdr", side_effect=AssertionError("herdr must not run")), \
+                 mock.patch.object(relay.backends, "send_keys", return_value=True) as send_k:
+                self.assertTrue(relay.toggle_checkbox_option(pid, "Color output"))
+            send_k.assert_called_once_with(pid, ["1"])
 
 
 if __name__ == "__main__":

@@ -15,8 +15,8 @@ const SOURCE_ORDER = ['rex', 'herdr-core', 'herdr'];
 const AGENT_META = {
   claude: { label: 'Claude', cls: 'agent-claude' },
   codex: { label: 'Codex', cls: 'agent-codex' },
-  agy: { label: 'Antigravity', cls: 'agent-agy' },
-  antigravity: { label: 'Antigravity', cls: 'agent-agy' },
+  agy: { label: 'agy', title: 'Antigravity', cls: 'agent-agy' },
+  antigravity: { label: 'agy', title: 'Antigravity', cls: 'agent-agy' },
   omp: { label: 'OMP', cls: 'agent-omp' },
   pi: { label: 'Pi', cls: 'agent-pi' },
   opencode: { label: 'OpenCode', cls: 'agent-opencode' },
@@ -172,7 +172,8 @@ function agentBadgeHtml(item, compact) {
   const meta = AGENT_META[key];
   const cls = meta ? meta.cls : 'agent-other';
   const label = meta ? meta.label : raw;
-  return `<span class="agent-badge ${cls}${compact ? ' compact' : ''}" data-agent-type="${escapeAttr(key)}" title="${escapeAttr(label)}">${escapeHtml(label)}</span>`;
+  const tip = meta?.title || label;
+  return `<span class="agent-badge ${cls}${compact ? ' compact' : ''}" data-agent-type="${escapeAttr(key)}" title="${escapeAttr(tip)}">${escapeHtml(label)}</span>`;
 }
 
 function modelBadgeHtml(item, compact) {
@@ -430,7 +431,7 @@ function updateTermAgentBadge(pane) {
   el.className = `agent-badge ${meta ? meta.cls : 'agent-other'}`;
   el.dataset.agentType = key;
   el.textContent = label;
-  el.title = label;
+  el.title = meta?.title || label;
   el.style.display = 'inline-flex';
 }
 
@@ -440,8 +441,10 @@ const TERM_SIZE_KEY = 'omni_term_size';
 const TERM_KEYS = [
   ['Enter', '⏎', 'Terminal Enter'], ['Escape', 'Esc'], ['Tab', 'Tab'], ['ctrl+c', 'Ctrl+C'],
   ['Up', '↑', 'Up arrow'], ['Down', '↓', 'Down arrow'], ['shift+Tab', '⇧Tab', 'Shift+Tab'],
-  ['Left', '←', 'Left arrow'], ['Right', '→', 'Right arrow'], ['PageUp', 'PgUp'],
-  ['PageDown', 'PgDn'], ['Home', 'Home'], ['End', 'End'],
+  ['Left', '←', 'Left arrow'], ['Right', '→', 'Right arrow'], ['Space', 'Space'],
+  ['Backspace', '⌫', 'Backspace'], ['Delete', 'Del', 'Delete'], ['F2', 'F2'],
+  ['?', '?', 'Shortcuts (?)'], ['ctrl+o', '^O', 'Ctrl+O'],
+  ['PageUp', 'PgUp'], ['PageDown', 'PgDn'], ['Home', 'Home'], ['End', 'End'],
 ];
 const TERM_KEYS_DEFAULT = TERM_KEYS.slice(0, 6).map(([key]) => key);
 const TERM_KEYS_PREF = 'omni_quick_keys';

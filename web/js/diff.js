@@ -60,8 +60,9 @@ function handleMessage(msg) {
     return;
   }
   if (msg.type === 'error') {
-    if ((msg.scope === 'send_text' || msg.scope === 'respond') && (!msg.pane_id || msg.pane_id === activePane)) {
-      showSendError(msg.message || 'Not sent. Your draft is kept.');
+    if ((msg.scope === 'send_text' || msg.scope === 'respond' || msg.scope === 'send_keys')
+        && (!msg.pane_id || msg.pane_id === activePane)) {
+      showSendError(msg.message || (msg.scope === 'send_keys' ? 'Key could not be sent.' : 'Not sent. Your draft is kept.'));
     } else if (window.cue) cue('error');
     // A question refusal is attributable -- the relay names the scope, the pane and the option --
     // so it can be shown against the control that caused it instead of only being heard. The
@@ -107,6 +108,7 @@ function handleMessage(msg) {
         multi: previous.multi,
         prompt_id: previous.prompt_id,
         selected_options: previous.selected_options,
+        question_meta: previous.question_meta,
       };
     });
     const pane = activePane && paneById(activePane);
@@ -122,8 +124,8 @@ function handleMessage(msg) {
     } else if (pane?.agent !== previous?.agent || (!previous?.chat_target && pane?.chat_target)) {
       openBoundChat = !!adoptNativeReplyTarget(previous, pane) && !!pane?.chat_target
         && !terminalViewPinned && (wasConversation || preferChatView);
-    } else if (pane?.has_session === true && previous?.has_session === false
-        && wasConversation && history_.unsupportedPanel) {
+    } else if (pane?.has_session === true && wasConversation && history_.unsupportedPanel
+        && (previous?.has_session === false || history_.unavailable === 'target-changed')) {
       openBoundChat = true;
     }
     if (activePane && (pane || previous?.chat_target)) {
@@ -171,6 +173,7 @@ function handleMessage(msg) {
       a.text_field=!!msg.text_field;
       a.text_value=msg.text_value||'';
       a.multi=msg.multi;
+      a.question_meta=msg.question_meta||null;
     }
     else agents.push({...msg, status:'blocked'});
     // Only for a block the reader has not been told about. `update` marks a re-broadcast of a

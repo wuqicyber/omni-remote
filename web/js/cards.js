@@ -25,7 +25,8 @@ function sessionTaskTitle(p) {
 function sessionStatusLabel(p) {
   const bucket = bucketOf(p);
   if (bucket === 'needs') {
-    if (p.interaction === 'omp_question' || p.interaction === 'multi_question') return tr('Answer required');
+    if (p.interaction === 'omp_question' || p.interaction === 'multi_question'
+        || p.interaction === 'codex_question' || p.blocked_kind === 'question') return tr('Answer required');
     if (Array.isArray(p.options) && p.options.some(option =>
       typeof option === 'string' && SHORT_LABEL_OPTIONS.has(option.trim().toLowerCase()))) {
       return tr('Approval required');
@@ -539,86 +540,102 @@ function openTerminal(paneId) {
       promptEl.textContent = promptText;
       qa.appendChild(promptEl);
     }
+    if (a.interaction === 'codex_question' && a.question_meta) {
+      const meta = a.question_meta;
+      const bar = document.createElement('div');
+      bar.className = 'qa-codex-bar';
+      const title = document.createElement('span');
+      title.className = 'qa-codex-title';
+      if (meta.unanswered_confirm) {
+        title.textContent = tr('Submit with unanswered questions?');
+      } else {
+        const progress = tr('Question {index}/{total}', {index: meta.index || 1, total: meta.total || 1});
+        const left = typeof meta.unanswered === 'number'
+          ? ` · ${tr('{count} unanswered', {count: meta.unanswered})}` : '';
+        title.textContent = meta.question ? `${progress}${left} · ${meta.question}` : `${progress}${left}`;
+      }
+      title.title = title.textContent;
+      bar.appendChild(title);
+      if (meta.can_navigate) {
+        const prevBtn = document.createElement('button');
+        prevBtn.type = 'button';
+        prevBtn.className = 'qa-codex-nav';
+        prevBtn.setAttribute('aria-label', tr('Previous question'));
+        prevBtn.textContent = '←';
+        prevBtn.addEventListener('click', () => sendKey('ctrl+p'));
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'qa-codex-nav';
+        nextBtn.setAttribute('aria-label', tr('Next question'));
+        nextBtn.textContent = '→';
+        nextBtn.addEventListener('click', () => sendKey('ctrl+n'));
+        bar.append(prevBtn, nextBtn);
+      }
+      qa.appendChild(bar);
+    }
   }
   if (a&&a.status==='blocked'&&a.text_field) {
-    // A text field on the pane has focus, which the relay reports because nothing else in the
-    // message says so: Claude's "Type something." turns one of the menu's own rows into an input
-    // rather than opening a second screen, so the option list is still there and still parses.
-    // Buttons drawn from it cannot work -- the field takes a digit as a character, and the arrow
-    // keys are the only way back to the list -- so say what is wanted instead of offering taps
-    // that would type their own label into the box. No focus() here: this card is rebuilt from
-    // every snapshot, and pulling up the keyboard twice a second is worse than not pulling it up.
     const typed = (a.text_value || '').trim();
     const hint = document.createElement('div');
     hint.className = 'qa-hint';
-    // Show what is already in the row. Sending replaces it rather than appending -- `send-text`
-    // appends, so before that a typo made on a phone could not be corrected at all -- but the
-    // reader still cannot see the row without scrolling the mirror, and a reply box that silently
-    // overwrites something invisible is its own trap.
     hint.textContent = typed
       ? `Answer: ${typed} \u2014 type below to replace it`
-      : 'Type your answer below, then Send';
+      : tr('Type your answer below, then Send');
     qa.appendChild(hint);
-    // Tapping "Type something" is a request for somewhere to type, so give them the keyboard --
-    // once, on the way in. The relay has already walked the pane's cursor onto that row, which is
-    // what opens the input; before that change the tap lit a button and produced no box at all.
     if (textFieldFocusedFor !== paneId) {
       textFieldFocusedFor = paneId;
       const input = document.getElementById('termInput');
       if (input && !entering) setTimeout(() => { if (activePane === paneId) input.focus(); }, 0);
     }
-    // What you had already ticked is still ticked on the pane, but choosing the free-text row
-    // replaces the whole dock -- so without this the selection you spent four taps on is simply
-    // gone from the screen while you type, and there is no way to check it before submitting.
-    const kept = Array.isArray(a.selected_options) ? a.selected_options.filter(
-      o => o && !FREE_TEXT_LABELS.has(o.toLowerCase())) : [];
-    if (kept.length) {
-      const chosen = document.createElement('div');
-      chosen.className = 'qa-hint';
-      chosen.textContent = 'Still selected: ' + kept.join(', ');
-      qa.appendChild(chosen);
+    if (a.interaction === 'codex_question') {
+      const submitBtn = document.createElement('button');
+      submitBtn.className = 'btn-yes';
+      submitBtn.textContent = tr('Submit');
+      submitBtn.addEventListener('click', () => sendKey('Enter'));
+      qa.appendChild(submitBtn);
+      if (a.question_meta?.has_options) {
+        const clearNotes = document.createElement('button');
+        clearNotes.className = 'btn-neutral';
+        clearNotes.textContent = tr('Clear notes (Tab)');
+        clearNotes.addEventListener('click', () => sendKey('Tab'));
+        qa.appendChild(clearNotes);
+      }
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'btn-no';
+      cancelBtn.textContent = tr('Cancel (Esc)');
+      cancelBtn.addEventListener('click', () => sendKey('Escape'));
+      qa.appendChild(cancelBtn);
+    } else {
+      const kept = Array.isArray(a.selected_options) ? a.selected_options.filter(
+        o => o && !FREE_TEXT_LABELS.has(o.toLowerCase())) : [];
+      if (kept.length) {
+        const chosen = document.createElement('div');
+        chosen.className = 'qa-hint';
+        chosen.textContent = 'Still selected: ' + kept.join(', ');
+        qa.appendChild(chosen);
+      }
+      const refused = questionErrorHint(paneId);
+      if (refused) qa.appendChild(refused);
+      const submitText = document.createElement('button');
+      submitText.className = 'btn-yes';
+      submitText.textContent = 'Submit';
+      submitText.addEventListener('click',()=>submitQuestion(a.prompt_id));
+      qa.appendChild(submitText);
+      if (typed) {
+        const clear = document.createElement('button');
+        clear.className = 'btn-no';
+        clear.textContent = 'Clear';
+        clear.addEventListener('click',()=>sendKeys(Array([...typed].length).fill('Backspace')));
+        qa.appendChild(clear);
+      }
+      const back = document.createElement('button');
+      back.className = 'btn-no';
+      back.textContent = '\u2190 Back to options';
+      back.addEventListener('click',()=>sendKey('Down'));
+      qa.appendChild(back);
     }
-    const refused = questionErrorHint(paneId);
-    if (refused) qa.appendChild(refused);
-    // The only way off the input row is an arrow key -- Escape cancels the entire question and
-    // throws the selection away, which is not what "go back" means. Without a control for it a
-    // reader who taps the free-text row by accident is stuck in a text box with no exit.
-    // Submit belongs here too. It was only drawn on the options branch, so typing an answer took
-    // the one control that finishes the question off the screen -- the reader was left holding a
-    // typed reply and no way to send it. The relay steps the pane's cursor off the input on its
-    // own, so this is the same button it is over there.
-    const submitText = document.createElement('button');
-    submitText.className = 'btn-yes';
-    submitText.textContent = 'Submit';
-    submitText.addEventListener('click',()=>submitQuestion(a.prompt_id));
-    qa.appendChild(submitText);
-    // Emptying the row is the one edit Send cannot express, since an empty message sends nothing.
-    // Backspace reaches that row (measured), and the relay reports how much is in it, so this
-    // needs no new message -- it is the keys the reader would press if they were at the desk.
-    if (typed) {
-      const clear = document.createElement('button');
-      clear.className = 'btn-no';
-      clear.textContent = 'Clear';
-      // One Backspace per CHARACTER: [...typed], not typed.length, which counts an emoji as
-      // two and would eat the character before it. The relay counts that row in code points.
-      clear.addEventListener('click',()=>sendKeys(Array([...typed].length).fill('Backspace')));
-      qa.appendChild(clear);
-    }
-    const back = document.createElement('button');
-    back.className = 'btn-no';
-    back.textContent = '\u2190 Back to options';
-    // Down, not Up: the free-text row is the LAST of the menu's checkboxes, so Down steps off it
-    // onto "Chat about this" while Up would walk back up into the options -- and Escape, the other
-    // obvious candidate, cancels the whole question and discards everything already ticked.
-    back.addEventListener('click',()=>sendKey('Down'));
-    qa.appendChild(back);
   } else if (a&&a.status==='blocked') {
     if (textFieldFocusedFor === paneId) textFieldFocusedFor = null;
-    // Two interactions carry a checkbox list: omp's own question grammar, and the numbered
-    // checkbox menu every other harness draws (claude's AskUserQuestion with multiSelect). They
-    // differ only in the keys the RELAY presses; the protocol shape a client sees is identical,
-    // so both route here rather than one of them falling through to the plain-options branch,
-    // where a tap would report an answer the agent never received.
     const multiQuestion = (a.interaction==='omp_question'||a.interaction==='multi_question')&&a.multi;
     const opts = multiQuestion
       ? (Array.isArray(a.multi_options)?a.multi_options:[])
@@ -627,10 +644,6 @@ function openTerminal(paneId) {
       const button = document.createElement('button');
       const lower = option.toLowerCase();
       button.className = lower.includes('yes')||lower.includes('approve')?'btn-yes':lower.includes('trust')?'btn-trust':'btn-no';
-      // Codex's fixed option set reads well cut at the first comma ("yes, single permission" ->
-      // "yes"). Claude's numbered menu is all "Yes, and ..." variants, so the same cut collapsed
-      // every option to Yes/Yes/Yes/No and the menu became unusable. Only the options the cut was
-      // designed for get it; anything else keeps its full label and wraps onto its own row.
       button.textContent = SHORT_LABEL_OPTIONS.has(lower) ? option.split(',')[0] : option;
       if (button.textContent.length > 18) button.classList.add('opt-long');
       if (multiQuestion) {
@@ -649,7 +662,20 @@ function openTerminal(paneId) {
     }
     const refused = questionErrorHint(paneId);
     if (refused) qa.appendChild(refused);
-    if (multiQuestion) {
+    if (a.interaction === 'codex_question') {
+      if (a.question_meta?.can_add_notes) {
+        const notesBtn = document.createElement('button');
+        notesBtn.className = 'btn-neutral';
+        notesBtn.textContent = tr('Add notes (Tab)');
+        notesBtn.addEventListener('click', () => sendKey('Tab'));
+        qa.appendChild(notesBtn);
+      }
+      const submitBtn = document.createElement('button');
+      submitBtn.className = 'btn-yes';
+      submitBtn.textContent = tr('Submit (Enter)');
+      submitBtn.addEventListener('click', () => sendKey('Enter'));
+      qa.appendChild(submitBtn);
+    } else if (multiQuestion) {
       const submit=document.createElement('button');
       submit.className='btn-yes';
       submit.textContent='Submit';

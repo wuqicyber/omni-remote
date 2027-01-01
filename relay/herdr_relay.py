@@ -398,19 +398,10 @@ SAFE_RESPONSES = {
     "yes, single permission", "trust, always allow", "no (tab to edit)",
     "approve all pending", "configure individually", "exit (cancel subagents)",
 }
-# Keys the relay will forward, in the grammar herdr actually validates. Live-verified against
-# herdr 0.8.0 (protocol 19) on a throwaway session:
-#   accepted -- bare specials (Enter Escape Tab Space Backspace BS Up Down Left Right F1..F12),
-#               any single character, `+`-joined chords (ctrl+c, shift+tab, alt+Up), and `C-c`,
-#               which is the ONE tmux-style spelling herdr still aliases to interrupt;
-#   rejected -- C-u, M-x, BTab, BSpace, PageUp, PageDown, Home, End, Insert, Delete.
-# `BSpace` used to sit in this set and could never have worked: herdr answers
-# `invalid_key: unsupported key BSpace`. Chords are validated by key_is_allowed(), not enumerated
-# here, because the web app composes them at runtime (ctrl+/shift+ any key) -- this set is the
-# bare-key half of the grammar, and it must stay a self-contained literal expression
-# (tests/test_telegram.py evaluates it straight out of the AST).
+# Bare-key half of the allowlist; must stay a self-contained literal expression
+# (tests/test_telegram.py evaluates it directly from the AST).
 SAFE_KEYS = {
-    "y", "n", "a",
+    "y", "n", "a", "?",
     "Enter", "Escape", "Tab", "Space", "Backspace", "BS",
     "Up", "Down", "Left", "Right",
     "C-c",
@@ -441,10 +432,9 @@ SAFE_SPECIAL_KEYS = {
 # Modified forms are computed rather than enumerated -- xterm encodes the modifier as
 # 1 + shift(1) + alt(2) + ctrl(4), so ctrl+Home is ESC[1;5H and shift+PageUp is ESC[5;2~.
 #
-# Insert and Delete are refused by herdr too and would be one line each here; they stay out until
-# a client asks for them, so this table only covers keys something actually sends.
+# Insert is refused by herdr too and stays out until a client asks for it.
 CSI_MODIFIER_BITS = {"shift": 1, "alt": 2, "ctrl": 4}
-CSI_TILDE_KEYS = {"pageup": "5", "pagedown": "6"}
+CSI_TILDE_KEYS = {"delete": "3", "pageup": "5", "pagedown": "6"}
 CSI_LETTER_KEYS = {"home": "H", "end": "F"}
 
 
@@ -2350,20 +2340,28 @@ def pane_scrolled_away(text):
     return "(ctrl+end)" in " ".join(text.split()).lower()
 
 
-def reveal_question_menu(pane_id, remote=None):
-    """Bring a scrolled-away menu back into the viewport, and answer with the fresh screen.
+def _pane_send_keys(pane_id, *keys, remote=None, **routing):
+    if backends.backend_of(pane_id):
+        return backends.send_keys(pane_id, list(keys))
+    return _mutate_herdr("pane", "send-keys", pane_id, *keys, remote=remote, **routing)
 
-    ctrl+End is claude's own "jump to bottom", and it is the key claude itself advertises in the
-    indicator above. It goes out as CSI bytes through send-text because herdr's validator refuses
-    every spelling of End (see key_escape_sequence). This moves the operator's view -- but only
-    to the question they are being asked to answer, and only when a client has just tried to
-    answer it.
-    """
-    sequence = key_escape_sequence("ctrl+End")
-    if not sequence or not _mutate_herdr(
-        "pane", "send-text", pane_id, sequence, remote=remote
-    ):
-        return None
+
+def _pane_send_text(pane_id, text, remote=None, **routing):
+    if backends.backend_of(pane_id):
+        return backends.send_text(pane_id, text, submit=False, force=True)
+    return _mutate_herdr("pane", "send-text", pane_id, text, remote=remote, **routing)
+
+
+def reveal_question_menu(pane_id, remote=None):
+    if backends.backend_of(pane_id):
+        if not backends.send_keys(pane_id, ["ctrl+End"]):
+            return None
+    else:
+        sequence = key_escape_sequence("ctrl+End")
+        if not sequence or not _mutate_herdr(
+            "pane", "send-text", pane_id, sequence, remote=remote
+        ):
+            return None
     time.sleep(0.2)
     return read_pane(pane_id, remote=remote)
 
@@ -2490,9 +2488,8 @@ def focus_menu_row(pane_id, content, number, remote=None, **routing):
     if current == number:
         return True
     direction = "Down" if number > current else "Up"
-    return _mutate_herdr(
-        "pane", "send-keys", pane_id, *([direction] * abs(number - current)),
-        remote=remote, **routing,
+    return _pane_send_keys(
+        pane_id, *([direction] * abs(number - current)), remote=remote, **routing
     )
 
 
@@ -2521,22 +2518,98 @@ def checkbox_field_focused(text):
 QUESTION_FOOTER_TAIL_LINES = 4
 
 
+CODEX_QUESTION_HEADER_RE = re.compile(
+    r"^\s*Question\s+(\d+)/(\d+)(?:\s*\((\d+)\s+unanswered\))?",
+    re.IGNORECASE,
+)
+
+
+CODEX_FOOTER_END_RE = re.compile(
+    r"(?:esc to interrupt|esc to clear notes|change question|navigate questions|"
+    r"enter to submit answer|esc to go back)"
+    r"(?:\s*[·|]\s*page\s+\d+/\d+(?:\s*\([^)]*\))?)?\s*$"
+)
+
+
+def codex_question_footer_at_bottom(text):
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    tail = " ".join(" ".join(lines[-QUESTION_FOOTER_TAIL_LINES:]).split()).lower()
+    if not CODEX_FOOTER_END_RE.search(tail):
+        return False
+    if "enter to submit answer" in tail and any(
+        hint in tail for hint in (
+            "esc to interrupt", "esc to clear notes", "tab to add notes",
+            "navigate questions", "change question",
+        )
+    ):
+        return True
+    if "enter to confirm" in tail and "esc to go back" in tail:
+        full_lower = " ".join(lines[-12:]).lower()
+        return "unanswered" in full_lower
+    return False
+
+
+def detect_codex_question(text):
+    if not codex_question_footer_at_bottom(text):
+        return None
+    lines = [line for line in text.splitlines() if line.strip()]
+    tail = " ".join(" ".join(lines[-QUESTION_FOOTER_TAIL_LINES:]).split()).lower()
+    header_idx = None
+    index = 1
+    total = 1
+    unanswered = None
+    for idx, line in enumerate(lines):
+        match = CODEX_QUESTION_HEADER_RE.match(line)
+        if match:
+            header_idx = idx
+            index = int(match.group(1))
+            total = int(match.group(2))
+            unanswered = int(match.group(3)) if match.group(3) is not None else None
+    options = detect_numbered_options(text)
+    unanswered_confirm = (
+        "esc to go back" in tail
+        and len(options) == 2
+        and "unanswered" in " ".join(lines[-12:]).lower()
+    )
+    notes_open = (
+        "esc to clear notes" in tail
+        or "tab or esc to clear" in tail
+        or (not options and not unanswered_confirm and "enter to submit answer" in tail)
+    )
+    can_add_notes = "tab to add notes" in tail and not notes_open
+    can_navigate = total > 1 or "navigate questions" in tail or "change question" in tail
+    question_lines = []
+    if header_idx is not None:
+        for line in lines[header_idx + 1:]:
+            stripped = line.strip()
+            low = stripped.lower()
+            if NUMBERED_OPTION_RE.match(unboxed(line)):
+                break
+            if any(marker in low for marker in (
+                "enter to submit answer", "tab to add notes", "tab or esc to clear",
+                "esc to interrupt", "navigate questions", "change question",
+            )):
+                break
+            question_lines.append(stripped)
+    question_text = " ".join(question_lines).strip()
+    return {
+        "index": index,
+        "total": total,
+        "unanswered": unanswered,
+        "question": question_text,
+        "options": options,
+        "notes_open": notes_open,
+        "can_add_notes": can_add_notes,
+        "can_navigate": can_navigate,
+        "unanswered_confirm": unanswered_confirm,
+    }
+
+
 def question_footer_at_bottom(text):
-    """True when the dialog's footer is the last thing on the screen.
-
-    A live prompt owns the bottom of its pane. The SAME menu as ordinary output -- an agent that
-    printed one, a transcript being read back, a session testing this very feature -- has the
-    agent's own composer and status line below it, and is not a question anybody can answer.
-
-    Without this the probe promoted such a pane to `blocked` and served another pane's option
-    list on it; the checkbox dock then replaced the reply box, so the reader could not even type
-    a message to the agent whose pane it actually was. Reported from the phone, and reproduced
-    exactly: the live menu and the same menu with a prompt under it both answered True.
-
-    The screen this reads has already been through read_pane, whose CHROME_RE drops any line
-    holding a LOWERCASE `esc to cancel`. Claude writes `Esc`, so the footer survives -- see the
-    note on CHROME_RE, because that is a coupling between two rules that look unrelated.
-    """
+    if codex_question_footer_at_bottom(text):
+        return True
     lines = [line for line in text.splitlines() if line.strip()]
     tail = " ".join(" ".join(lines[-QUESTION_FOOTER_TAIL_LINES:]).split()).lower()
     return "esc to cancel" in tail and (
@@ -2545,31 +2618,8 @@ def question_footer_at_bottom(text):
 
 
 def pane_awaiting_answer(text):
-    """True when this screen is a question waiting to be answered, whatever herdr's status says.
-
-    herdr decides `blocked` from the dialog's own footer, and that footer WRAPS. claude's question
-    footer -- "Enter to select · ↑/↓ to navigate · Esc to cancel" -- is 49 cells, and its rule
-    (`live_blocked_form`, priority 980) needs `esc to cancel` as a literal after the last
-    horizontal rule. On a pane narrower than that the phrase is split across two lines, the
-    literal is not found, and detection falls through to `live_prompt_box` (950, **idle**).
-
-    Measured on one pane, one question, two widths: 103 columns answered
-    `state: blocked, rule: live_blocked_form`; 46 columns answered `state: idle, rule:
-    live_prompt_box`. The control is claude's own trust dialog, whose footer is 32 cells and does
-    not wrap -- herdr reports that one blocked at 46 columns.
-
-    A pane's width is not a setting: it follows whatever terminal is attached, so connecting to
-    the host from a phone shrinks every pane to the handset's width. The question is therefore
-    least likely to be noticed in exactly the situation a remote client is the only way to answer
-    it. This is the relay declining to inherit that.
-
-    Matched on whitespace-normalised text, which is the entire point -- it is the wrap, not the
-    words, that herdr's rule loses. The checkbox menu short-circuits because its rows are
-    unambiguous on their own: `N. [ ] Label` twice over is an AskUserQuestion and nothing else.
-    """
-    # The footer is checked FIRST and at the bottom, because it is the only thing that separates
-    # a question from a picture of one. A checkbox menu is unmistakable in shape but says nothing
-    # about whether it is live.
+    if detect_codex_question(text):
+        return True
     if not question_footer_at_bottom(text):
         return False
     return bool(detect_checkbox_options(text)) or bool(detect_numbered_options(text))
@@ -2689,16 +2739,36 @@ def custom_editor_active(text):
     independent of where the terminal happened to break the line.
     """
     flat = " ".join(text.split())
-    return (
+    if (
         "Enter your response:" in flat
         or ("Custom answer:" in flat and "submit" in flat.lower())
         or "ctrl+g to edit in" in flat.lower()
-    )
+    ):
+        return True
+    codex_q = detect_codex_question(text)
+    return bool(codex_q and codex_q["notes_open"])
 
 
 def question_prompt_id(pane_id, content):
     question = detect_question(content)
     if not question:
+        codex_q = detect_codex_question(content)
+        if codex_q:
+            signature = json.dumps(
+                {
+                    "pane_id": pane_id,
+                    "codex_question": [
+                        codex_q["index"],
+                        codex_q["total"],
+                        codex_q["question"],
+                        codex_q["options"],
+                        codex_q["notes_open"],
+                        codex_q["unanswered_confirm"],
+                    ],
+                },
+                sort_keys=True,
+            )
+            return hashlib.sha256(signature.encode("utf-8")).hexdigest()[:20]
         checkbox = detect_checkbox_options(content)
         if checkbox:
             # Hash the LABELS ONLY. The whole point of this menu is that a tap flips `[ ]` to
@@ -2754,16 +2824,14 @@ def prompt_matches(pane_id, prompt_id, remote=None):
 def blocked_message(pane_id, agent, project, host, content):
     question = detect_question(content) if agent == "omp" else None
     options = detect_options(content) if agent == "omp" else detect_approval_options(content)
-    # omp has its own question grammar; everything else falls back to a Claude-style 1..N menu.
-    # The checkbox menu is looked for FIRST of those two, because the two overlap in shape and
-    # only this one must not be answered by pressing a number once: a digit here toggles a box,
-    # and nothing is delivered to the agent until Submit. A client that saw it as an ordinary
-    # numbered menu would report the question answered while the agent still sat there blocked.
     checkbox = [] if agent == "omp" or options else detect_checkbox_options(content)
+    codex_q = None if agent == "omp" or options or checkbox else detect_codex_question(content)
     numbered = (
-        agent != "omp" and not options and not checkbox and detect_numbered_options(content)
+        agent != "omp" and not options and not checkbox and not codex_q and detect_numbered_options(content)
     )
-    if numbered:
+    if codex_q:
+        options = [] if codex_q["notes_open"] else codex_q["options"]
+    elif numbered:
         options = numbered
     omp_multi = bool(question and question["multi"])
     multi = omp_multi or bool(checkbox)
@@ -2778,13 +2846,9 @@ def blocked_message(pane_id, agent, project, host, content):
             and "Done selecting" not in option["label"] and option["checked"]
         ]
     else:
-        # A question that is not multi has no checked rows to report by construction:
-        # question["multi"] is `any(option["multi"]) or has_done`, so its being false means no
-        # option carries a marker at all. This was the same comprehension as above, spelled out
-        # for a case where it could only ever return [].
         multi_options = []
         selected_options = []
-    return {
+    payload = {
         "type": "blocked",
         "pane_id": pane_id,
         "agent": agent,
@@ -2795,34 +2859,35 @@ def blocked_message(pane_id, agent, project, host, content):
         "options": [] if multi else options,
         "multi_options": multi_options,
         "selected_options": selected_options,
-        # "omp_question" is omp's arrow-key grammar and is left exactly as it was. A checkbox
-        # menu is the same PROTOCOL shape -- multi_options, selected_options, question_toggle,
-        # question_submit -- driven by different keys, so it gets its own name rather than
-        # borrowing one that would be a lie on a claude pane. herdi-mac, herdi-ios and herdi-win
-        # switch on `multi` alone and need no change; the web app checks this field and accepts
-        # both.
         "interaction": (
             "omp_question" if question
             else "multi_question" if checkbox
+            else "codex_question" if codex_q
             else "numbered" if numbered
             else "prompt"
         ),
-        # A text field on the pane has focus. The menu is still drawn and still parses -- Claude's
-        # "Type something." turns one of its own rows into an input rather than opening a second
-        # screen -- so nothing else in this message distinguishes the two states, and a client
-        # that draws option buttons here draws buttons that cannot work: the field takes every
-        # digit as a character, and the arrow keys are the only way back to the list. Clients
-        # older than this field ignore it and behave exactly as they did.
-        # A checkbox menu answers this itself (see checkbox_field_focused). Everything else keeps
-        # the footer test, which was verified against all four states of claude's SINGLE-select
-        # menu and is not disturbed here.
-        "text_field": checkbox_field_focused(content) if checkbox else custom_editor_active(content),
-        # What is already typed into the free-text row, so a client can show it and offer to
-        # clear it. Empty for every other kind of prompt.
+        "text_field": (
+            checkbox_field_focused(content) if checkbox
+            else codex_q["notes_open"] if codex_q
+            else custom_editor_active(content)
+        ),
         "text_value": free_text_value(content) if checkbox else "",
         "multi": multi,
         "update": False,
     }
+    if codex_q:
+        payload["question_meta"] = {
+            "index": codex_q["index"],
+            "total": codex_q["total"],
+            "unanswered": codex_q["unanswered"],
+            "question": codex_q["question"],
+            "has_options": bool(codex_q["options"]),
+            "can_add_notes": codex_q["can_add_notes"],
+            "can_navigate": codex_q["can_navigate"],
+            "notes_open": codex_q["notes_open"],
+            "unanswered_confirm": codex_q["unanswered_confirm"],
+        }
+    return payload
 
 
 def pane_is_omp(pane_id, remote=None):
@@ -2836,21 +2901,11 @@ def move_question_cursor(pane_id, question, target_index, remote=None):
     selected_index = question["selected_index"]
     direction = "Down" if target_index >= selected_index else "Up"
     keys = [direction] * abs(target_index - selected_index)
-    return not keys or _mutate_herdr("pane", "send-keys", pane_id, *keys, remote=remote)
+    return not keys or _pane_send_keys(pane_id, *keys, remote=remote)
 
 
 def toggle_checkbox_option(pane_id, option_label, remote=None):
-    """Flip one row of a numbered checkbox menu by pressing its digit.
-
-    The digit is read off the row rather than counted from the client's list, because the two
-    disagree the moment a menu holds a row the client was not given -- "Chat about this" carries
-    no checkbox and is not an option, but it does carry a number.
-    """
     content = question_screen(pane_id, remote=remote)
-    # While the input has focus every digit lands in it as a CHARACTER instead of toggling
-    # anything, so refuse rather than type into the reader's answer. The test is focus, not
-    # custom_editor_active: that one goes true as soon as the free-text row is TICKED, which
-    # would have refused every toggle on the menu for the rest of the question.
     if checkbox_field_focused(content):
         return False
     row = next(
@@ -2863,53 +2918,24 @@ def toggle_checkbox_option(pane_id, option_label, remote=None):
     if row is None:
         return False
     if row["label"].casefold() in QUESTION_FREE_TEXT_LABELS:
-        # "Type something" is not an answer, it is a request for somewhere to type -- so this row
-        # needs BOTH keys, in this order:
-        #   the digit ticks its box, which is what makes the typed answer count. Measured: with
-        #     the box left clear the row submitted as `[ ] and dark mode please`.
-        #   the cursor walk opens the input. The digit alone leaves the reader with a lit button
-        #     and no text box, and a Send the relay then refused outright.
-        # Tick first, because a digit pressed while the input has focus is typed INTO it. The
-        # cursor does not move on a digit press, so `content` still describes where it is.
-        if not row["checked"] and not _mutate_herdr(
-            "pane", "send-keys", pane_id, str(row["number"]), remote=remote
-        ):
+        if not row["checked"] and not _pane_send_keys(pane_id, str(row["number"]), remote=remote):
             return False
         return focus_menu_row(pane_id, content, row["number"], remote=remote)
-    return _mutate_herdr("pane", "send-keys", pane_id, str(row["number"]), remote=remote)
+    return _pane_send_keys(pane_id, str(row["number"]), remote=remote)
 
 
 def submit_checkbox_question(pane_id, remote=None):
-    """Deliver a checkbox menu's answer: walk Right to the Submit tab, then press its number.
-
-    Each question in a group is a tab and Submit is the tab past the last of them, so the walk
-    is a loop rather than one keypress. The review screen is an ordinary numbered menu
-    ("1. Submit answers", "2. Cancel") and its number is READ rather than assumed -- it is the
-    one screen where a wrong digit answers Cancel and throws the reader's selection away.
-
-    The checkbox list is what says we have not arrived yet. Checking for "submit" among the
-    numbered labels alone is not enough: the question screen's own "Type something" row has the
-    word Submit on the line beneath it, which detect_numbered_options glues onto that label
-    whenever the options carry no descriptions -- and pressing its number would tick a box and
-    open a text field instead of submitting anything.
-    """
     for step in range(QUESTION_TAB_LIMIT):
         content = question_screen(pane_id, remote=remote) if step == 0 else read_pane(
             pane_id, remote=remote
         )
         if checkbox_field_focused(content):
-            # Right inside the input moves the text caret, not the tab -- measured, submitting
-            # from there simply failed. Step the cursor off the row first; Down, because the
-            # free-text row is the last checkbox and Up would walk back into the options.
-            if not _mutate_herdr("pane", "send-keys", pane_id, "Down", remote=remote):
+            if not _pane_send_keys(pane_id, "Down", remote=remote):
                 return False
             time.sleep(0.15)
             continue
         if any(INLINE_SUBMIT_RE.match(line) for line in content.splitlines()):
-            # Down from the input lands here. Enter opens the review screen, which the next turn
-            # of this loop answers; measured, it carried "Push, Watch, and dark mode please" --
-            # the typed answer among the ticked ones.
-            if not _mutate_herdr("pane", "send-keys", pane_id, "Enter", remote=remote):
+            if not _pane_send_keys(pane_id, "Enter", remote=remote):
                 return False
             time.sleep(0.3)
             continue
@@ -2924,8 +2950,8 @@ def submit_checkbox_question(pane_id, remote=None):
             )
             if index is None:
                 return False
-            return _mutate_herdr("pane", "send-keys", pane_id, str(index), remote=remote)
-        if not _mutate_herdr("pane", "send-keys", pane_id, "Right", remote=remote):
+            return _pane_send_keys(pane_id, str(index), remote=remote)
+        if not _pane_send_keys(pane_id, "Right", remote=remote):
             return False
         time.sleep(0.15)
     return False
@@ -2944,7 +2970,7 @@ def toggle_question_option(pane_id, option_label, remote=None):
     ), None)
     if target_index is None or not move_question_cursor(pane_id, question, target_index, remote=remote):
         return False
-    return _mutate_herdr("pane", "send-keys", pane_id, "Enter", remote=remote)
+    return _pane_send_keys(pane_id, "Enter", remote=remote)
 
 
 def submit_multi_question(pane_id, remote=None):
@@ -2962,49 +2988,44 @@ def submit_multi_question(pane_id, remote=None):
     if done_index is not None:
         if not move_question_cursor(pane_id, question, done_index, remote=remote):
             return False
-        return _mutate_herdr("pane", "send-keys", pane_id, "Enter", remote=remote)
+        return _pane_send_keys(pane_id, "Enter", remote=remote)
     if "Submit" in content and any(
         marker in content for marker in ("\uf14a", "\uf046", "\u2611", "[x]", "[X]")
     ):
-        return _mutate_herdr("pane", "send-keys", pane_id, "Tab", "Enter", remote=remote)
+        return _pane_send_keys(pane_id, "Tab", "Enter", remote=remote)
     return False
 
 
 def deliver_checkbox_free_text(pane_id, text, remote=None, *, content=None, **routing):
-    """Type an answer into a checkbox menu's free-text row, focusing it first if need be.
-
-    Text only lands in that row while the cursor is ON it (focus_menu_row says why), so a client
-    that typed while the cursor sat on row 1 had its sentence applied to the menu as navigation.
-    Focusing here rather than making the client orchestrate it means "type your answer and press
-    Send" works from any state the menu happens to be in.
-    """
     if content is None:
         content = question_screen(pane_id, remote=remote)
     row = free_text_row(content)
     if row is None:
         return False
     if not row["cursor"]:
-        if not row["checked"] and not _mutate_herdr(
-            "pane", "send-keys", pane_id, str(row["number"]), remote=remote, **routing
+        if not row["checked"] and not _pane_send_keys(
+            pane_id, str(row["number"]), remote=remote, **routing
         ):
             return False
         if not focus_menu_row(pane_id, content, row["number"], remote=remote, **routing):
             return False
         time.sleep(0.2)
-    # Replace what is there, do not add to it. `pane send-text` appends, so a second Send
-    # concatenated -- measured, "helo" then "XYZ" became "helo XYZ" -- which meant a typo made on
-    # a phone could not be corrected at all: there is no cursor to put in that row from here, and
-    # no way to see it except the mirror. Backspace does reach it (same measurement), so the row
-    # is emptied first and Send means "this is my answer" rather than "append this".
     current = free_text_value(content)
-    if current and not _mutate_herdr(
-        "pane", "send-keys", pane_id, *(["Backspace"] * len(current)), remote=remote, **routing
+    if current and not _pane_send_keys(
+        pane_id, *(["Backspace"] * len(current)), remote=remote, **routing
     ):
         return False
-    # No trailing Enter. Enter on this row TOGGLES its checkbox: measured, the answer went in as
-    # `❯ 5. [✔] Type something` -> type -> Enter -> `❯ 5. [ ] and dark mode please`, which is the
-    # text present and the option unselected. The text stays in the row until Submit takes it.
-    return _mutate_herdr("pane", "send-text", pane_id, text, remote=remote, **routing)
+    return _pane_send_text(pane_id, text, remote=remote, **routing)
+
+
+def deliver_codex_notes(pane_id, text, codex_q, remote=None, **routing):
+    if not codex_q.get("notes_open") and codex_q.get("can_add_notes"):
+        if not _pane_send_keys(pane_id, "Tab", remote=remote, **routing):
+            return False
+        time.sleep(0.12)
+    if backends.backend_of(pane_id):
+        return backends.send_text(pane_id, text, submit=True, force=True)
+    return submit_reply_text(pane_id, text, remote=remote, **routing)
 
 
 def question_response_index(text, question):
@@ -3030,7 +3051,7 @@ def respond_to_question(pane_id, text, question, remote=None, **routing):
     selected_index = question["selected_index"]
     direction = "Down" if target_index >= selected_index else "Up"
     keys = [direction] * abs(target_index - selected_index) + ["Enter"]
-    if not _mutate_herdr("pane", "send-keys", pane_id, *keys, remote=remote, **routing):
+    if not _pane_send_keys(pane_id, *keys, remote=remote, **routing):
         return False
     if not custom_response:
         return True
@@ -3044,6 +3065,8 @@ def respond_to_question(pane_id, text, question, remote=None, **routing):
         time.sleep(0.05)
     else:
         return False
+    if backends.backend_of(pane_id):
+        return backends.send_text(pane_id, text, submit=True, force=True)
     return submit_reply_text(pane_id, text, remote=remote, **routing)
 
 
@@ -4191,6 +4214,8 @@ async def handle_pane_reply(msg, ip, device):
         return response
 
     def delivery_reply(delivery):
+        if delivery is backends.Delivery.DELIVERED and command == "respond":
+            wake_poll_loop()
         if not targeted:
             return result(delivery is backends.Delivery.DELIVERED)
         if delivery is backends.Delivery.BLOCKED:
@@ -4291,13 +4316,20 @@ async def handle_pane_reply(msg, ip, device):
         pane_is_omp, pane_id, **routing
     )
     question = detect_question(content) if is_omp else None
-    numbered = detect_numbered_options(content) if not question else []
+    codex_q = detect_codex_question(content) if not question else None
+    numbered = (
+        codex_q["options"] if codex_q
+        else detect_numbered_options(content) if not question
+        else []
+    )
     menu_key = numbered_option_key(text, numbered)
     editor = custom_editor_active(content)
     if question:
         route = "question"
     elif menu_key and not editor:
         route = "menu"
+    elif codex_q and not menu_key and not editor and codex_q.get("can_add_notes"):
+        route = "codex-notes"
     elif not menu_key and detect_checkbox_options(content) and free_text_row_number(content) is not None:
         route = "checkbox-text"
     elif editor or (text.lower() in SAFE_RESPONSES and (not targeted or not numbered)):
@@ -4309,25 +4341,27 @@ async def handle_pane_reply(msg, ip, device):
     audit("respond", ip, device, pane_id, f"text={text!r}")
     if route == "refused":
         return error("free-text response requires a detected question")
-    if targeted and backend and route in ("question", "checkbox-text"):
-        return error("this question requires direct interaction with the pane")
     if route == "question":
         if targeted and question_response_index(text, question)[0] is None:
             return error("response does not match an option on the current question")
         delivered = await asyncio.to_thread(respond_to_question, pane_id, text, question, **routing)
     elif route == "menu":
-        # Pasting a numbered answer followed by Enter could select the highlighted default.
+        menu_keys = [menu_key, "Enter"] if (codex_q and codex_q.get("unanswered_confirm")) else [menu_key]
         if backend and targeted:
             return delivery_reply(await asyncio.to_thread(
-                backends.send_keys_result, pane_id, [menu_key], pane_kind=kind,
+                backends.send_keys_result, pane_id, menu_keys, pane_kind=kind,
                 chat_target=pane.get("chat_target"),
             ))
         if backend:
-            delivered = await asyncio.to_thread(backends.send_keys, pane_id, [menu_key])
+            delivered = await asyncio.to_thread(backends.send_keys, pane_id, menu_keys)
         else:
             delivered = await asyncio.to_thread(
-                _mutate_herdr, "pane", "send-keys", pane_id, menu_key, **routing
+                _mutate_herdr, "pane", "send-keys", pane_id, *menu_keys, **routing
             )
+    elif route == "codex-notes":
+        delivered = await asyncio.to_thread(
+            deliver_codex_notes, pane_id, text, codex_q, **routing
+        )
     elif route == "checkbox-text":
         screen = {"content": content} if targeted else {}
         delivered = await asyncio.to_thread(
@@ -4346,6 +4380,7 @@ async def handle_pane_reply(msg, ip, device):
     if not delivered:
         log.warning("Response delivery failed from %s: pane=%s", ip, pane_id)
         return error("response delivery failed", **({"delivery": "unconfirmed"} if targeted else {}))
+    wake_poll_loop()
     return result(True)
 
 
@@ -4689,7 +4724,7 @@ async def handle_client(ws):
                 request_id = msg.get("request_id")
 
                 def command_error(message):
-                    response = {"type": "error", "message": message}
+                    response = {"type": "error", "message": message, "scope": "send_keys", "pane_id": pane_id}
                     if request_id:
                         response["request_id"] = request_id
                     return response
@@ -4724,33 +4759,28 @@ async def handle_client(ws):
                         await ws.send(json.dumps(command_error("pane target changed; reopen its actions")))
                         continue
                     activity_note_seen(pane_id)
-                content = await asyncio.to_thread(read_pane, pane_id, remote=remote)
-                if targeted and generation != POLL_GENERATION:
-                    await ws.send(json.dumps(command_error("pane session changed; reopen its actions")))
-                    continue
-                menu = detect_approval_options(content) or detect_numbered_options(content)
                 digits = any(key.isdigit() for key in keys)
-                if digits and (menu or msg.get("prompt_id") is not None):
-                    # A digit aimed at a menu must echo the prompt_id of the menu on screen.
-                    # If the client echoes one but no menu is visible any more, the menu was
-                    # already answered (typically by the first of two taps) and the digit
-                    # would land in the agent's input line instead -- refuse it the same way.
-                    if not menu or question_prompt_id(pane_id, content) != msg.get("prompt_id", ""):
-                        await ws.send(json.dumps(command_error("prompt changed; refresh and try again")))
+                direct = msg.get("direct") is True and msg.get("prompt_id") is None
+                need_menu_check = (digits and not direct) or msg.get("prompt_id") is not None
+                if need_menu_check:
+                    content = await asyncio.to_thread(read_pane, pane_id, remote=remote)
+                    if targeted and generation != POLL_GENERATION:
+                        await ws.send(json.dumps(command_error("pane session changed; reopen its actions")))
                         continue
+                    menu = detect_approval_options(content) or detect_numbered_options(content)
+                    if digits and (menu or msg.get("prompt_id") is not None):
+                        if not menu or question_prompt_id(pane_id, content) != msg.get("prompt_id", ""):
+                            await ws.send(json.dumps(command_error("prompt changed; refresh and try again")))
+                            continue
                 log.info("Keys from %s (%s): pane=%s keys=%s", ip, device, pane_id, keys)
                 audit("send_keys", ip, device, pane_id, f"keys={keys}")
                 if backends.backend_of(pane_id):
                     ok = await asyncio.to_thread(backends.send_keys, pane_id, keys)
                     failure = "" if ok else "backend send_keys failed"
                 else:
-                    # Keys herdr's validator refuses (CSI_TILDE_KEYS / CSI_LETTER_KEYS) travel as raw
-                    # CSI bytes through `pane send-text`. Consecutive keys of one kind go out in a
-                    # single call, and the runs keep the order the client sent them -- a client that
-                    # queues [Escape, PageUp, Enter] gets those three in that order, not regrouped.
                     runs = []
                     for key in keys:
-                        sequence = key_escape_sequence(key)
+                        sequence = key_escape_sequence(key) or (key if key == "?" else "")
                         kind = "send-text" if sequence else "send-keys"
                         if runs and runs[-1][0] == kind:
                             runs[-1][1].append(sequence or key)
@@ -4776,6 +4806,8 @@ async def handle_client(ws):
                 if failure:
                     await ws.send(json.dumps(command_error("send_keys command failed")))
                     continue
+                if (agent_cache.get(pane_id) or {}).get("status") == "blocked":
+                    wake_poll_loop()
                 response = {"type": "command_result", "command": "send_keys", "ok": True}
                 if request_id:
                     response["request_id"] = request_id

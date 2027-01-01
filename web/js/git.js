@@ -9,7 +9,8 @@ let gitStatusReqId = 0;
 let gitDiffReqId = 0;
 let gitStatusState = null;
 let gitSelectedFile = null;
-const gitDiffCache = new Map(); // "path|staged" -> {diff, truncated, error}
+let gitDiffWrap = true;
+const gitDiffCache = new Map();
 
 let fileMentionReqId = 0;
 let fileMentionTimer = null;
@@ -18,12 +19,29 @@ let fileMentionRange = null; // {start, end}
 let fileMentionItems = [];
 let fileMentionIndex = 0;
 
+function syncGitWrapBtn() {
+  const btn = document.getElementById('gitWrapBtn');
+  if (!btn) return;
+  btn.setAttribute('aria-pressed', String(gitDiffWrap));
+  btn.textContent = tr(gitDiffWrap ? 'Wrap' : 'Scroll');
+}
+
+function toggleGitDiffWrap() {
+  gitDiffWrap = !gitDiffWrap;
+  syncGitWrapBtn();
+  renderGitDrawer();
+}
+
 function openGitDrawer() {
   const dialog = document.getElementById('gitDrawer');
   if (!dialog || !activePane) return;
   gitSelectedFile = null;
   gitDiffCache.clear();
-  if (!dialog.open) dialog.showModal();
+  syncGitWrapBtn();
+  if (!dialog.open) {
+    dialog.showModal();
+    dialog.focus({ preventScroll: true });
+  }
   refreshGitStatus();
 }
 
@@ -99,6 +117,94 @@ function receiveGitDiff(msg) {
   renderGitDrawer();
 }
 
+function gitLineDiffParts(oldStr, newStr) {
+  if (!oldStr || !newStr || oldStr === newStr) return null;
+  const maxLen = Math.max(oldStr.length, newStr.length);
+  const minLen = Math.min(oldStr.length, newStr.length);
+  let p = 0;
+  while (p < minLen && oldStr.charCodeAt(p) === newStr.charCodeAt(p)) p++;
+  let s = 0;
+  while (s < minLen - p && oldStr.charCodeAt(oldStr.length - 1 - s) === newStr.charCodeAt(newStr.length - 1 - s)) s++;
+  if (p + s === 0 || (p + s) / maxLen < 0.25) return null;
+  return {
+    oldParts: [oldStr.slice(0, p), oldStr.slice(p, oldStr.length - s), s ? oldStr.slice(oldStr.length - s) : ''],
+    newParts: [newStr.slice(0, p), newStr.slice(p, newStr.length - s), s ? newStr.slice(newStr.length - s) : ''],
+  };
+}
+
+function parseGitDiffLines(diffText) {
+  const rawLines = diffText.split('\n');
+  if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const rows = [];
+  let inHunk = false;
+  let oldLn = null;
+  let newLn = null;
+  const hunkRe = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/;
+  for (const line of rawLines) {
+    if (line.startsWith('diff ')) {
+      inHunk = false;
+      continue;
+    }
+    if (!inHunk) {
+      if (line.startsWith('index ') || line.startsWith('+++ ') || line.startsWith('--- ')) {
+        continue;
+      }
+      if (line.startsWith('new file ') || line.startsWith('deleted file ')
+          || line.startsWith('rename ') || line.startsWith('similarity ')
+          || line.startsWith('Binary files ')) {
+        rows.push({ kind: 'meta', raw: line });
+        continue;
+      }
+    }
+    const hm = hunkRe.exec(line);
+    if (hm) {
+      inHunk = true;
+      oldLn = parseInt(hm[1], 10);
+      newLn = parseInt(hm[2], 10);
+      rows.push({ kind: 'hunk', raw: line, range: line.slice(0, line.length - hm[3].length), ctx: hm[3] });
+      continue;
+    }
+    if (line.startsWith('@@')) {
+      inHunk = true;
+      rows.push({ kind: 'hunk', raw: line, range: line, ctx: '' });
+      continue;
+    }
+    if (line.startsWith('+')) {
+      rows.push({ kind: 'add', sign: '+', body: line.slice(1), ln: newLn !== null ? newLn++ : null });
+      continue;
+    }
+    if (line.startsWith('-')) {
+      rows.push({ kind: 'del', sign: '-', body: line.slice(1), ln: oldLn !== null ? oldLn++ : null });
+      continue;
+    }
+    const hasLead = line.startsWith(' ');
+    if (hasLead) {
+      if (oldLn !== null) oldLn++;
+      rows.push({ kind: 'ctx', sign: ' ', body: line.slice(1), ln: newLn !== null ? newLn++ : null });
+    } else {
+      rows.push({ kind: 'ctx', sign: ' ', body: line, ln: null });
+    }
+  }
+  for (let i = 0; i < rows.length; ) {
+    if (rows[i].kind !== 'del') { i++; continue; }
+    const delStart = i;
+    while (i < rows.length && rows[i].kind === 'del') i++;
+    const addStart = i;
+    while (i < rows.length && rows[i].kind === 'add') i++;
+    const pairs = Math.min(addStart - delStart, i - addStart);
+    for (let k = 0; k < pairs; k++) {
+      const d = rows[delStart + k];
+      const a = rows[addStart + k];
+      const parts = gitLineDiffParts(d.body, a.body);
+      if (parts) {
+        d.parts = parts.oldParts;
+        a.parts = parts.newParts;
+      }
+    }
+  }
+  return rows;
+}
+
 function renderGitDiffNode(entry) {
   const wrap = document.createElement('div');
   wrap.className = 'git-diff-box';
@@ -115,22 +221,53 @@ function renderGitDiffNode(entry) {
     return wrap;
   }
   const pre = document.createElement('pre');
-  pre.className = 'git-diff-pre';
-  for (const line of entry.diff.split('\n')) {
-    const span = document.createElement('div');
-    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ')) {
-      span.className = 'git-diff-meta';
-    } else if (line.startsWith('@@')) {
-      span.className = 'hist-diff-hunk';
-    } else if (line.startsWith('+')) {
-      span.className = 'hist-diff-add';
-    } else if (line.startsWith('-')) {
-      span.className = 'hist-diff-del';
-    } else {
-      span.className = 'hist-diff-ctx';
+  pre.className = gitDiffWrap ? 'git-diff-pre wrapped' : 'git-diff-pre';
+  for (const item of parseGitDiffLines(entry.diff)) {
+    const row = document.createElement('div');
+    if (item.kind === 'meta') {
+      row.className = 'git-diff-row git-diff-meta';
+      row.textContent = item.raw;
+      pre.append(row);
+      continue;
     }
-    span.textContent = line;
-    pre.append(span);
+    if (item.kind === 'hunk') {
+      row.className = 'git-diff-row hist-diff-hunk';
+      const rangeSpan = document.createElement('span');
+      rangeSpan.className = 'git-hunk-range';
+      rangeSpan.textContent = item.range;
+      row.append(rangeSpan);
+      if (item.ctx) {
+        const ctxSpan = document.createElement('span');
+        ctxSpan.className = 'git-hunk-ctx';
+        ctxSpan.textContent = item.ctx;
+        row.append(ctxSpan);
+      }
+      pre.append(row);
+      continue;
+    }
+    const kindCls = item.kind === 'add' ? 'hist-diff-add' : item.kind === 'del' ? 'hist-diff-del' : 'hist-diff-ctx';
+    row.className = `git-diff-row git-diff-code-row ${kindCls}`;
+    if (Number.isFinite(item.ln)) row.dataset.ln = String(item.ln);
+    const mark = document.createElement('span');
+    mark.className = 'git-diff-mark';
+    mark.textContent = item.sign;
+    const text = document.createElement('span');
+    text.className = 'git-diff-text';
+    if (item.parts) {
+      const [prefix, mid, suffix] = item.parts;
+      if (prefix) text.append(document.createTextNode(prefix));
+      if (mid) {
+        const m = document.createElement('mark');
+        m.className = item.kind === 'add' ? 'git-diff-chg-add' : 'git-diff-chg-del';
+        m.textContent = mid;
+        text.append(m);
+      }
+      if (suffix) text.append(document.createTextNode(suffix));
+    } else {
+      text.textContent = item.body;
+    }
+    row.append(mark, text);
+    pre.append(row);
   }
   wrap.append(pre);
   if (entry.truncated) {
@@ -156,6 +293,7 @@ function insertPathMentionFromGit(path) {
 function renderGitDrawer() {
   const body = document.getElementById('gitDrawerBody');
   const branchEl = document.getElementById('gitDrawerBranch');
+  syncGitWrapBtn();
   if (!body) return;
   const st = gitStatusState;
   if (!st) return;
@@ -185,7 +323,7 @@ function renderGitDrawer() {
     const key = `${f.path}|${useStaged ? '1' : '0'}`;
     const open = gitSelectedFile === key;
     const item = document.createElement('div');
-    item.className = 'git-file-item';
+    item.className = open ? 'git-file-item open' : 'git-file-item';
     const row = document.createElement('div');
     row.className = 'git-file-row';
 
@@ -198,7 +336,22 @@ function renderGitDrawer() {
     badge.textContent = f.status || 'M';
     const pathSpan = document.createElement('span');
     pathSpan.className = 'git-file-path';
-    pathSpan.textContent = f.path;
+    pathSpan.title = f.path;
+    const slash = String(f.path || '').lastIndexOf('/');
+    if (slash >= 0) {
+      const dirSpan = document.createElement('span');
+      dirSpan.className = 'git-file-dir';
+      dirSpan.textContent = f.path.slice(0, slash + 1);
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'git-file-name';
+      nameSpan.textContent = f.path.slice(slash + 1);
+      pathSpan.append(dirSpan, nameSpan);
+    } else {
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'git-file-name';
+      nameSpan.textContent = f.path;
+      pathSpan.append(nameSpan);
+    }
     btn.append(badge, pathSpan);
     if (f.additions || f.deletions) {
       const statSpan = document.createElement('span');

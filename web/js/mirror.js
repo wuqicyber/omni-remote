@@ -719,6 +719,17 @@ function showSendError(message){
   positionHistoryPanel();
 }
 function hideSendError(){document.getElementById('sendError').hidden=true; positionHistoryPanel();}
-function sendKey(k){if(!ws||!activePane)return;ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:[k]}));setTimeout(refreshPane,300);}
-function sendKeys(k){if(!ws||!activePane)return;ws.send(JSON.stringify({type:'send_keys',pane_id:activePane,keys:k}));setTimeout(refreshPane,300);}
+function sendKey(k, opts){sendKeys([k], opts);}
+function sendKeys(k, opts){
+  if(!ws||!activePane||!Array.isArray(k)||!k.length)return;
+  const payload = {type:'send_keys',pane_id:activePane,keys:k};
+  if (opts?.direct === true || k.some(x => /^\d$/.test(String(x)))) payload.direct = true;
+  ws.send(JSON.stringify(payload));
+  setTimeout(refreshPane,300);
+}
+function sendRawText(text){
+  if(!ws||!activePane||!text)return;
+  ws.send(JSON.stringify({type:'send_text',pane_id:activePane,text}));
+  setTimeout(refreshPane,300);
+}
 

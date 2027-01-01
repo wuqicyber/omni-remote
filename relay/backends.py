@@ -122,6 +122,9 @@ _OPENCODE_TITLE_PREFIX_RE = re.compile(r"^(?:oc|opencode)\s*\|\s*", re.IGNORECAS
 _OPENCODE_GENERIC_TITLE_RE = re.compile(r"^new session(?:\s*[-|].*)?$", re.IGNORECASE)
 _OPENCODE_GENERIC_TITLES = frozenset({"opencode", "oc", "new session"})
 _CODEX_GENERIC_TITLES = frozenset({"codex", "openai codex", "new chat", "new session", "new thread"})
+_CODEX_TITLE_LEAD_RE = re.compile(r"^[\s\u2800-\u28ff•●▸►◦✳✻✶✽✢·]+")
+_CODEX_TITLE_ELLIPSIS_RE = re.compile(r"(?:\.{3}|…)+$")
+_CODEX_NON_INTERACTIVE_THREAD_SOURCES = frozenset({"subagent", "automation", "voice_chat", "realtime_voice"})
 
 
 def _is_shell_hint(name) -> bool:
@@ -277,15 +280,29 @@ def _agent_hook_binding(backend: str, address: str, foreground: dict, record: di
 # evidence of identity here, never a command that Omni runs.
 _REX_RESUME_DECORATION = {
     "claude": {"--model", "--permission-mode", "--effort"},
-    "codex": {"-m", "--model", "-p", "--profile"},
+    "codex": {
+        "-m", "--model", "-p", "--profile", "-a", "--ask-for-approval",
+        "-s", "--sandbox", "-c", "--config", "-C", "--cd", "--add-dir",
+        "--local-provider", "--enable", "--disable",
+    },
+}
+_REX_RESUME_BOOL_FLAGS = {
+    "codex": {
+        "--full-auto", "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo", "--search", "--oss", "--no-alt-screen", "--skip-git-repo-check",
+    },
 }
 
 
 def _has_only_resume_decoration(agent: str, args: list[str]) -> bool:
     allowed = _REX_RESUME_DECORATION.get(agent, ())
+    bool_flags = _REX_RESUME_BOOL_FLAGS.get(agent, ())
     i = 0
     while i < len(args):
         key, equals, value = args[i].partition("=")
+        if key in bool_flags and not equals:
+            i += 1
+            continue
         if key not in allowed:
             return False
         i += 1
@@ -297,6 +314,36 @@ def _has_only_resume_decoration(agent: str, args: list[str]) -> bool:
         if not value or value.startswith("-"):
             return False
     return True
+
+
+def _extract_codex_resume_id(args: list[str]) -> str | None:
+    allowed = _REX_RESUME_DECORATION["codex"]
+    bool_flags = _REX_RESUME_BOOL_FLAGS["codex"]
+    session_id = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "resume" and session_id is None:
+            if i + 1 >= len(args) or not _UUID_RE.fullmatch(args[i + 1]):
+                return None
+            session_id = args[i + 1]
+            i += 2
+            continue
+        key, equals, value = arg.partition("=")
+        if key in bool_flags and not equals:
+            i += 1
+            continue
+        if key not in allowed:
+            return None
+        i += 1
+        if not equals:
+            if i == len(args):
+                return None
+            value = args[i]
+            i += 1
+        if not value or value.startswith("-"):
+            return None
+    return session_id
 
 
 def _rex_chat_binding(agent: str, session_id: str, block_id: str,
@@ -315,25 +362,30 @@ def _rex_chat_binding(agent: str, session_id: str, block_id: str,
             or _agent_program(cmd[0]) != agent
             or not any(_process_matches(p, agent, pid) for p in processes)):
         return None, None
-    option, equals, value = cmd[1].partition("=")
-    start = 2 if equals else 3
-    if not equals:
-        if len(cmd) < start:
+    if agent == "codex":
+        value = _extract_codex_resume_id(cmd[1:])
+        if not value:
             return None, None
-        value = cmd[2]
-    if not _has_only_resume_decoration(agent, cmd[start:]):
-        return None, None
-    if ((agent == "claude" and option in {"--resume", "-r"})
-            or (agent == "codex" and option == "resume" and not equals)):
         kind = "id"
-        if not _UUID_RE.fullmatch(value):
-            return None, None
-    elif (agent == "omp" and option in {"--resume", "-r"}) or (agent == "pi" and option == "--session"):
-        kind = "path"
-        if not os.path.isabs(value) or not value.endswith(".jsonl"):
-            return None, None
     else:
-        return None, None
+        option, equals, value = cmd[1].partition("=")
+        start = 2 if equals else 3
+        if not equals:
+            if len(cmd) < start:
+                return None, None
+            value = cmd[2]
+        if not _has_only_resume_decoration(agent, cmd[start:]):
+            return None, None
+        if agent == "claude" and option in {"--resume", "-r"}:
+            kind = "id"
+            if not _UUID_RE.fullmatch(value):
+                return None, None
+        elif (agent == "omp" and option in {"--resume", "-r"}) or (agent == "pi" and option == "--session"):
+            kind = "path"
+            if not os.path.isabs(value) or not value.endswith(".jsonl"):
+                return None, None
+        else:
+            return None, None
     ref = {"agent": agent, "kind": kind, "value": value}
     return ref, _opaque_id(session_id, block_id, pid, agent, kind, value)
 
@@ -804,8 +856,32 @@ def _norm_epoch_s(value) -> float | None:
     return v / 1000.0 if v > 10**11 else v
 
 
+def _clean_codex_title(title: str) -> str:
+    part = (title or "").split("|", 1)[0].strip()
+    part = _CODEX_TITLE_LEAD_RE.sub("", part)
+    part = _CODEX_TITLE_ELLIPSIS_RE.sub("", part).strip()
+    return part.casefold()
+
+
+def _codex_candidate_title(term_title: str, status_msg: str) -> str:
+    cleaned = _clean_codex_title(term_title)
+    if len(cleaned) >= 2 and cleaned not in _CODEX_GENERIC_TITLES:
+        return term_title
+    return status_msg or term_title
+
+
+def _codex_thread_is_interactive(source, thread_source) -> bool:
+    if isinstance(thread_source, str) and thread_source.strip().lower() in _CODEX_NON_INTERACTIVE_THREAD_SOURCES:
+        return False
+    if isinstance(source, str):
+        src = source.strip()
+        if src == "exec" or src.startswith('{"subagent"'):
+            return False
+    return True
+
+
 def _match_codex_title(matches: list, title: str):
-    clean_title = (title or "").split("|", 1)[0].strip().casefold()
+    clean_title = _clean_codex_title(title)
     if len(clean_title) < 2 or clean_title in _CODEX_GENERIC_TITLES:
         return None
     exact = [
@@ -885,16 +961,23 @@ def _probe_codex_daemon_session(cwd: str = "", title: str = "", *,
             cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)").fetchall()}
             has_archived = "archived" in cols
             has_updated = "updated_at" in cols
+            has_source = "source" in cols
+            has_thread_source = "thread_source" in cols
+            src_expr = "source" if has_source else "NULL"
+            tsrc_expr = "thread_source" if has_thread_source else "NULL"
             if active_ids:
                 ordered = sorted(active_ids)
                 placeholders = ",".join("?" for _ in ordered)
                 rows = conn.execute(
-                    f"SELECT id, cwd, name, title, rollout_path FROM threads WHERE id IN ({placeholders})",
+                    f"SELECT id, cwd, name, title, rollout_path, {src_expr}, {tsrc_expr} "
+                    f"FROM threads WHERE id IN ({placeholders})",
                     ordered,
                 ).fetchall()
                 matches = []
-                for sid, row_cwd, row_name, row_title, row_rollout in rows:
+                for sid, row_cwd, row_name, row_title, row_rollout, row_src, row_tsrc in rows:
                     if not isinstance(sid, str) or not _UUID_RE.fullmatch(sid):
+                        continue
+                    if not _codex_thread_is_interactive(row_src, row_tsrc):
                         continue
                     if not isinstance(row_cwd, str) or not os.path.isabs(row_cwd):
                         continue
@@ -910,14 +993,17 @@ def _probe_codex_daemon_session(cwd: str = "", title: str = "", *,
                         return None
             if chosen is None:
                 # Idle managed-daemon closes writer locks between turns.
-                select_cols = "id, cwd, name, title, rollout_path" + (", updated_at" if has_updated else "")
+                upd_expr = "updated_at" if has_updated else "NULL"
                 where = " WHERE COALESCE(archived, 0) = 0" if has_archived else ""
-                rows = conn.execute(f"SELECT {select_cols} FROM threads{where}").fetchall()
+                rows = conn.execute(
+                    f"SELECT id, cwd, name, title, rollout_path, {upd_expr}, {src_expr}, {tsrc_expr} "
+                    f"FROM threads{where}"
+                ).fetchall()
                 idle_matches = []
-                for row in rows:
-                    sid, row_cwd, row_name, row_title, row_rollout = row[:5]
-                    row_updated = row[5] if has_updated else None
+                for sid, row_cwd, row_name, row_title, row_rollout, row_updated, row_src, row_tsrc in rows:
                     if not isinstance(sid, str) or not _UUID_RE.fullmatch(sid):
+                        continue
+                    if not _codex_thread_is_interactive(row_src, row_tsrc):
                         continue
                     if not isinstance(row_cwd, str) or not os.path.isabs(row_cwd):
                         continue
@@ -1124,9 +1210,10 @@ def _live_proc_chat_binding(backend: str, address: str, foreground: dict | None,
         _proc_batch_local.procs = prev_batch
     if live_now != owner:
         return None, None
+    token_path = ref.get("transcript_path") if ref["kind"] == "path" else None
     token = _opaque_id(
         backend, scope, address, "live-proc", owner["pid"], owner["started"], owner["tty"],
-        ref["agent"], ref["kind"], ref["value"], ref.get("transcript_path"),
+        ref["agent"], ref["kind"], ref["value"], token_path,
     )
     _store_live_binding_cache(backend, scope, address, owner, agent, pane_cwd, title,
                               same_cwd_count, ref, token)
@@ -1164,10 +1251,20 @@ def _hc_chat_binding(hc_bin: str, raw_addr: str, agent: str = "", *,
             return None, None  # Opted-in OMP bridge is active (e.g. awaiting first save after /new).
     term_cwd = (fg.get("cwd") if isinstance(fg, dict) else "") or terminal.get("cwd") or ""
     term_title = (terminal.get("title") or "").strip()
+    if agent == "codex":
+        _, status_msg = _classify_hc_status_msg(terminal)
+        term_title = _codex_candidate_title(term_title, status_msg)
     return _live_proc_chat_binding(
         "hc", raw_addr, fg, agent, cwd=term_cwd, title=term_title,
         same_cwd_count=same_cwd_count, open_files_map=open_files_map, use_cache=use_cache,
     )
+
+
+def _classify_hc_status_msg(terminal: dict) -> tuple[str, str]:
+    raw_status = terminal.get("program_status")
+    if isinstance(raw_status, dict):
+        return str(raw_status.get("state") or ""), str(raw_status.get("message") or "").strip()
+    return "", ""
 
 
 def core_chat_current(meta: dict, target: str) -> bool:
@@ -1175,9 +1272,26 @@ def core_chat_current(meta: dict, target: str) -> bool:
     if not target or not hc_bin:
         return False
     agent = (meta.get("session_ref") or {}).get("agent", "")
-    return _hc_chat_binding(
-        hc_bin, meta["raw_id"], agent, same_cwd_count=meta.get("same_cwd_count", 1)
-    )[1] == target
+    raw_addr = meta["raw_id"]
+    terminal = _run_json([hc_bin, "get", raw_addr, "--json"], timeout=3.0)
+    if terminal.get("address") != raw_addr or terminal.get("state") != "live":
+        return False
+    _, current = _hc_chat_binding(
+        hc_bin, raw_addr, agent, terminal=terminal, allow_fetch=False,
+        same_cwd_count=meta.get("same_cwd_count", 1),
+    )
+    if current == target:
+        return True
+    if current is None and agent == "codex":
+        live_owner = meta.get("live_owner")
+        if isinstance(live_owner, dict):
+            fg = terminal.get("foreground")
+            _, _, hook_agent = _agent_hook_binding("hc", raw_addr, fg, _agent_hook_record("hc", raw_addr))
+            if not hook_agent:
+                owner, owner_agent = _live_agent_owner(fg, None, "codex")
+                if owner_agent == "codex" and owner == live_owner:
+                    return True
+    return False
 
 
 def _env_enabled(name: str, default: bool = True) -> bool:
@@ -1489,11 +1603,12 @@ def _detect_agent_kind(app_hint: str = "", process_name: str = "", argv: list[st
     return ""
 
 
-def _map_osc7501_status(state: str | None) -> str:
-    """Map OSC 7501 program status into relay status vocabulary."""
+def _map_osc7501_status(state: str | None, kind: str | None = None) -> str:
     s = (state or "").strip().lower()
-    if s in {"blocked", "error"}:
+    if s == "blocked":
         return "blocked"
+    if s == "error":
+        return "blocked" if (kind or "").strip() else "idle"
     if s == "working":
         return "working"
     if s == "done":
@@ -1593,7 +1708,8 @@ def _classify_hc_terminal(merged: dict) -> dict:
     status = merged.get("status")
     status_obj = status if isinstance(status, dict) else {}
     raw_status = status if isinstance(status, str) else status_obj.get("state")
-    status_state = _map_osc7501_status(raw_status) if raw_status else "idle"
+    status_kind = (status_obj.get("kind") or "").strip().lower()
+    status_state = _map_osc7501_status(raw_status, status_kind) if raw_status else "idle"
     status_app = status_obj.get("app") or ""
     merged_agent = merged.get("agent") or ""
     app_hint = ("" if _is_shell_hint(status_app) else status_app) or (
@@ -1609,7 +1725,7 @@ def _classify_hc_terminal(merged: dict) -> dict:
         agent_kind = (fg_name or "agent").strip().lower()
     return {
         "fg": fg, "cwd": cwd, "raw_status": raw_status or "",
-        "status_state": status_state, "status_msg": status_msg,
+        "status_state": status_state, "status_kind": status_kind, "status_msg": status_msg,
         "term_title": term_title, "fg_name": fg_name, "fg_argv": fg_argv,
         "agent_kind": agent_kind,
     }
@@ -1689,6 +1805,8 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     ws_map: dict[str, dict] = {}
     tab_map: dict[str, dict] = {}
     launch_spaces: dict[str, dict] = {}
+    with _lock:
+        prev_pane_meta = dict(_pane_meta)
     new_pane_meta: dict[str, dict] = {}
     live_hc_keys: set[tuple[str, str, str]] = set()
 
@@ -1710,8 +1828,12 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             if not owner or not owner_agent:
                 continue
             pane_cwd = cwd or (fg.get("cwd") if isinstance(fg, dict) else "") or ""
+            lookup_title = (
+                _codex_candidate_title(parsed["term_title"], parsed["status_msg"])
+                if agent_kind == "codex" else parsed["term_title"]
+            )
             hit, _, _ = _cached_live_binding_lookup(
-                "hc", "", raw_addr, owner, owner_agent, pane_cwd, parsed["term_title"], same_cwd,
+                "hc", "", raw_addr, owner, owner_agent, pane_cwd, lookup_title, same_cwd,
             )
             if hit:
                 continue
@@ -1741,6 +1863,7 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             project = os.path.basename(cwd.rstrip("/")) if cwd else "herdr-app"
             raw_status = parsed["raw_status"]
             status_state = parsed["status_state"]
+            status_kind = parsed.get("status_kind", "")
             status_msg = parsed["status_msg"]
             term_title = parsed["term_title"]
             fg_name = parsed["fg_name"]
@@ -1809,6 +1932,7 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             tab_map[tab_id]["pane_count"] += 1
 
             session_ref = chat_target = None
+            live_owner = None
             same_cwd_count = 1
             if host_label == "local":
                 bound_terminal = detail or (t if isinstance(t.get("foreground"), dict) else None)
@@ -1823,15 +1947,34 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                 )
                 if session_ref:
                     agent_kind = session_ref["agent"]
+                    if agent_kind == "codex":
+                        owner, owner_agent = _live_agent_owner(fg, None, "codex")
+                        if owner_agent == "codex" and owner:
+                            live_owner = dict(owner)
+                elif agent_kind == "codex":
+                    prev = prev_pane_meta.get(pane_id)
+                    if (prev and (prev.get("session_ref") or {}).get("agent") == "codex"
+                            and prev.get("chat_target") and isinstance(prev.get("live_owner"), dict)):
+                        _, _, hook_agent = _agent_hook_binding(
+                            "hc", raw_addr, fg, _agent_hook_record("hc", raw_addr),
+                        )
+                        if not hook_agent:
+                            owner, owner_agent = _live_agent_owner(fg, None, "codex")
+                            if owner_agent == "codex" and owner == prev["live_owner"]:
+                                session_ref = dict(prev["session_ref"])
+                                chat_target = prev["chat_target"]
+                                live_owner = dict(owner)
             new_pane_meta[pane_id] = {
                 "backend": "hc",
                 "raw_id": raw_addr,
                 "pane_kind": "agent" if agent_kind else "shell",
                 "status": status_state,
+                "status_kind": status_kind,
                 "cwd": cwd,
                 "same_cwd_count": same_cwd_count,
                 "session_ref": session_ref,
                 "chat_target": chat_target,
+                "live_owner": live_owner,
                 "process": {
                     "name": fg_name[:64],
                     "cmdline": " ".join(str(x) for x in fg_argv)[:200],
@@ -1846,6 +1989,7 @@ def poll_hc() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                     "label": label or raw_addr,
                     "workspace_label": ws_label,
                     "status": status_state,
+                    **({"blocked_kind": status_kind} if status_kind else {}),
                     "cwd": cwd,
                     "project": project,
                     "host": host_label,
@@ -2140,6 +2284,17 @@ class _RexUnixRPC:
         content = res.get("content")
         return content if isinstance(content, str) else ""
 
+    def terminal_input(self, session_id: str, block_id: str, parts: list[dict], *,
+                       timeout: float = 6.0) -> bool | None:
+        res = self.call(
+            "com.superlogical.terminal.input",
+            {"session_id": session_id, "block_id": block_id, "args": {"parts": parts}},
+            timeout=timeout,
+        )
+        if res is None:
+            return None
+        return isinstance(res.get("bytes_written"), int)
+
 
 class _RexUnixRPCPool:
     """Thread-safe persistent local Rex WebSocket pool.
@@ -2231,6 +2386,7 @@ def _rex_local_host(rex_bin: str) -> str:
 def _rex_chat_is_current(rex_bin: str, meta: dict, token: str) -> bool:
     sid, bid = meta["session_id"], meta["raw_id"]
     binding = meta.get("chat_binding")
+    sock_path = _rex_cached_unix_socket(rex_bin) if sid else None
     if binding in {"omp-bridge", "agent-hook", "live-proc"}:
         # A moved block's PID is only meaningful on the host that wrote the record.
         host = meta.get("host_id")
@@ -2238,17 +2394,30 @@ def _rex_chat_is_current(rex_bin: str, meta: dict, token: str) -> bool:
             return False
         agent = (meta.get("session_ref") or {}).get("agent", "")
         need_live_title = binding == "live-proc" and agent in ("codex", "opencode")
-        with ThreadPoolExecutor(max_workers=3 if need_live_title else 2) as pool:
-            view_fut = pool.submit(
-                _run_json,
-                [rex_bin, "--autostart=false", "session", "inspect", sid, "--json"],
-                timeout=3.0,
-            )
-            proc_fut = pool.submit(_rex_block_call, rex_bin, sid, bid, "process")
-            title_fut = pool.submit(_rex_block_call, rex_bin, sid, bid, "title") if need_live_title else None
-            view = view_fut.result()
-            process = proc_fut.result()
-            title_resp = title_fut.result() if title_fut else {}
+        view = process = title_resp = None
+        if sock_path:
+            try:
+                def _fetch(rpc):
+                    v = _rex_rpc_session_view(rpc, sid)
+                    p = rpc.block_call(sid, bid, "process")
+                    t = rpc.block_call(sid, bid, "title") if need_live_title else {}
+                    return v, p, t
+                view, process, title_resp = _rex_rpc_pool.run(sock_path, _fetch, timeout=3.0)
+            except Exception:
+                _rex_invalidate_whoami(rex_bin)
+                view = process = title_resp = None
+        if not isinstance(view, dict) or not isinstance(process, dict):
+            with ThreadPoolExecutor(max_workers=3 if need_live_title else 2) as pool:
+                view_fut = pool.submit(
+                    _run_json,
+                    [rex_bin, "--autostart=false", "session", "inspect", sid, "--json"],
+                    timeout=3.0,
+                )
+                proc_fut = pool.submit(_rex_block_call, rex_bin, sid, bid, "process")
+                title_fut = pool.submit(_rex_block_call, rex_bin, sid, bid, "title") if need_live_title else None
+                view = view_fut.result()
+                process = proc_fut.result()
+                title_resp = title_fut.result() if title_fut else {}
         if not any(
             b.get("block_id") == bid and b.get("host_id") == host
             for w in view.get("windows") or [] for layer in w.get("layers") or []
@@ -2256,6 +2425,7 @@ def _rex_chat_is_current(rex_bin: str, meta: dict, token: str) -> bool:
         ):
             return False
         fg = process.get("foreground")
+        ancestors = process.get("ancestors") or []
         if binding == "omp-bridge":
             _, current, _ = _rex_omp_binding(sid, bid, fg)
         elif binding == "agent-hook":
@@ -2265,22 +2435,51 @@ def _rex_chat_is_current(rex_bin: str, meta: dict, token: str) -> bool:
                 return False
             if _rex_omp_binding(sid, bid, fg)[2]:
                 return False
-            live_title = (
+            raw_live_title = (
                 str(title_resp.get("title") or "").strip()
                 if isinstance(title_resp, dict) and "title" in title_resp
-                else (meta.get("title") or "")
+                else ""
+            )
+            live_title = (
+                _codex_candidate_title(raw_live_title, meta.get("title") or "")
+                if agent == "codex"
+                else (raw_live_title if isinstance(title_resp, dict) and "title" in title_resp else (meta.get("title") or ""))
             )
             _, current = _live_proc_chat_binding(
-                "rex", bid, fg, agent, scope=sid, ancestors=process.get("ancestors") or [],
+                "rex", bid, fg, agent, scope=sid, ancestors=ancestors,
                 cwd=meta.get("cwd") or "", title=live_title,
                 same_cwd_count=meta.get("same_cwd_count", 1),
             )
+            if current is None and agent == "codex":
+                live_owner = meta.get("live_owner")
+                if isinstance(live_owner, dict):
+                    owner, owner_agent = _live_agent_owner(fg, ancestors, "codex")
+                    if owner_agent == "codex" and owner == live_owner:
+                        return True
         return current == token
-    process = _rex_block_call(rex_bin, sid, bid, "process")
-    if _agent_hook_binding("rex", bid, process.get("foreground"),
-                           _agent_hook_record("rex", bid), sid)[2]:
-        return False  # An observed hook supersedes even a previously valid resume record.
-    records = _rex_block_call(rex_bin, sid, bid, "program_resume_records").get("records") or []
+    process = None
+    records = None
+    if sock_path:
+        try:
+            def _fetch_resume(rpc):
+                if not _rex_rpc_ensure_attached(rpc, sid):
+                    return None, None
+                p = rpc.block_call(sid, bid, "process")
+                r = rpc.block_call(sid, bid, "program_resume_records").get("records") or []
+                return p, r
+            process, records = _rex_rpc_pool.run(sock_path, _fetch_resume, timeout=3.0)
+        except Exception:
+            _rex_invalidate_whoami(rex_bin)
+            process = records = None
+    if not isinstance(process, dict):
+        process = _rex_block_call(rex_bin, sid, bid, "process")
+    _, _, hook_agent = _agent_hook_binding(
+        "rex", bid, process.get("foreground"), _agent_hook_record("rex", bid), sid,
+    )
+    if hook_agent:
+        return False
+    if records is None:
+        records = _rex_block_call(rex_bin, sid, bid, "program_resume_records").get("records") or []
     _, current = _rex_chat_binding(meta["session_ref"]["agent"], sid, bid,
                                    [process.get("foreground"), *(process.get("ancestors") or [])],
                                    records)
@@ -2306,7 +2505,6 @@ def _rex_pick_status(records: list[dict], live_pids: set[int] | None = None) -> 
     if not records:
         return None
     # Drop stale records left by an exited agent whose owner PID is no longer in this pane.
-    priority = {"blocked": 0, "error": 1, "working": 2, "done": 3, "idle": 4}
     candidates = []
     for r in records:
         if not isinstance(r, dict):
@@ -2319,11 +2517,21 @@ def _rex_pick_status(records: list[dict], live_pids: set[int] | None = None) -> 
         candidates.append(r)
     if not candidates:
         return None
-    ranked = sorted(
-        candidates,
-        key=lambda r: (priority.get((r.get("state") or "").lower(), 5), 0 if not r.get("id") else 1),
-    )
-    return ranked[0]
+
+    def _rank(r: dict) -> tuple[int, int]:
+        st = (r.get("state") or "").strip().lower()
+        has_kind = bool((r.get("kind") or "").strip())
+        order = (
+            0 if st == "blocked" else
+            1 if (st == "error" and has_kind) else
+            2 if st == "working" else
+            3 if st == "done" else
+            4 if st == "error" else
+            5 if st == "idle" else 6
+        )
+        return (order, 0 if not r.get("id") else 1)
+
+    return min(candidates, key=_rank)
 
 def _rex_tiled_rects(window):
     """Use the tiled tree Rex already returned, never floating or inferred positions."""
@@ -2478,7 +2686,8 @@ def _classify_rex_block(info: dict) -> dict:
     ancestors = proc_data.get("ancestors") if isinstance(proc_data.get("ancestors"), list) else []
     cwd = (fg.get("cwd") or "").strip()
     status_rec = _rex_pick_status(info.get("status_records") or [], _rex_live_pids(fg, ancestors))
-    status_state = _map_osc7501_status(status_rec.get("state")) if status_rec else "idle"
+    status_kind = ((status_rec.get("kind") or "").strip().lower()) if status_rec else ""
+    status_state = _map_osc7501_status(status_rec.get("state"), status_kind) if status_rec else "idle"
     status_app = (
         (status_rec.get("effective_app") or status_rec.get("app") or "")
         if status_rec else ""
@@ -2500,7 +2709,7 @@ def _classify_rex_block(info: dict) -> dict:
         agent_kind = (fg_name or "agent").strip().lower()
     return {
         "fg": fg, "ancestors": ancestors, "cwd": cwd, "status_rec": status_rec,
-        "status_state": status_state, "status_msg": status_msg,
+        "status_state": status_state, "status_kind": status_kind, "status_msg": status_msg,
         "term_title": term_title, "fg_name": fg_name, "agent_kind": agent_kind,
     }
 
@@ -2726,6 +2935,8 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                                 if type(anc_pid) is int and anc_pid > 0:
                                     batch_pids.append(anc_pid)
 
+    with _lock:
+        prev_pane_meta = dict(_pane_meta)
     live_rex_keys: set[tuple[str, str, str]] = set()
     with _batch_chat_processes(batch_pids):
         prefetch_pids: list[int] = []
@@ -2744,8 +2955,12 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
             if not owner or not owner_agent:
                 continue
             pane_cwd = cwd or (fg.get("cwd") if isinstance(fg, dict) else "") or ""
+            lookup_title = (
+                _codex_candidate_title(parsed["term_title"], parsed["status_msg"])
+                if agent_kind == "codex" else parsed["term_title"]
+            )
             hit, _, _ = _cached_live_binding_lookup(
-                "rex", sid, bid, owner, owner_agent, pane_cwd, parsed["term_title"], same_cwd,
+                "rex", sid, bid, owner, owner_agent, pane_cwd, lookup_title, same_cwd,
             )
             if hit:
                 continue
@@ -2813,6 +3028,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                         project = os.path.basename(cwd.rstrip("/")) if cwd else ws_label
                         status_rec = parsed["status_rec"]
                         status_state = parsed["status_state"]
+                        status_kind = parsed.get("status_kind", "")
                         has_effective_status = bool(status_rec or parsed.get("fallback_status"))
                         status_msg = parsed["status_msg"]
                         fg_name = parsed["fg_name"]
@@ -2826,6 +3042,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                         resume_records = info.get("resume_records")
                         is_local = bool(local_host and blk.get("host_id") == local_host)
                         session_ref = chat_target = None
+                        live_owner = None
                         binding = "rex-resume"
                         reason = "chat-other-host"
                         same_cwd_count = 1
@@ -2848,15 +3065,35 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                                         agent_kind, sid, bid, [fg, *ancestors],
                                         resume_records if isinstance(resume_records, list) else [],
                                     )
+                                    effective_title = (
+                                        _codex_candidate_title(term_title, status_msg)
+                                        if agent_kind == "codex" else term_title
+                                    )
                                     if not session_ref:
                                         session_ref, chat_target = _live_proc_chat_binding(
                                             "rex", bid, fg, agent_kind, scope=sid, ancestors=ancestors,
-                                            cwd=cwd, title=term_title, same_cwd_count=same_cwd_count,
+                                            cwd=cwd, title=effective_title, same_cwd_count=same_cwd_count,
                                             open_files_map=open_files_map, use_cache=True,
                                         )
                                         if session_ref:
                                             agent_kind = session_ref["agent"]
                                             binding = "live-proc"
+                                            owner, _ = _live_agent_owner(fg, ancestors, agent_kind)
+                                            if owner:
+                                                live_owner = dict(owner)
+                                        elif agent_kind == "codex":
+                                            prev = prev_pane_meta.get(pane_id)
+                                            if (prev and prev.get("chat_binding") == "live-proc"
+                                                    and prev.get("host_id") == local_host
+                                                    and (prev.get("session_ref") or {}).get("agent") == "codex"
+                                                    and prev.get("chat_target")
+                                                    and isinstance(prev.get("live_owner"), dict)):
+                                                owner, owner_agent = _live_agent_owner(fg, ancestors, "codex")
+                                                if owner_agent == "codex" and owner == prev["live_owner"]:
+                                                    session_ref = dict(prev["session_ref"])
+                                                    chat_target = prev["chat_target"]
+                                                    binding = "live-proc"
+                                                    live_owner = dict(owner)
                                     reason = (
                                         "multi-pane-ambiguous"
                                         if agent_kind in ("codex", "opencode") and same_cwd_count > 1 else
@@ -2870,13 +3107,15 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                             "session_id": sid,
                             "pane_kind": "agent" if agent_kind else "shell",
                             "status": status_state,
+                            "status_kind": status_kind,
                             "window_id": wid,
                             "cwd": cwd,
                             "same_cwd_count": same_cwd_count,
-                            "title": term_title,
+                            "title": _codex_candidate_title(term_title, status_msg) if agent_kind == "codex" else term_title,
                             "session_ref": session_ref,
                             "chat_target": chat_target,
                             "chat_binding": binding,
+                            "live_owner": live_owner,
                             "host_id": local_host if is_local else None,
                             "process": {
                                 "name": fg_name[:64],
@@ -2891,6 +3130,7 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
                                 "label": display_label or f"{agent_kind}-{short_id}",
                                 "workspace_label": ws_label,
                                 "status": status_state if has_effective_status else "idle",
+                                **({"blocked_kind": status_kind} if status_kind else {}),
                                 "cwd": cwd,
                                 "project": project,
                                 "host": "local",
@@ -3018,6 +3258,8 @@ _REX_KEY_MAP = {
     "space": "space",
     "backspace": "backspace",
     "bs": "backspace",
+    "delete": "delete",
+    "del": "delete",
     "up": "up",
     "down": "down",
     "left": "left",
@@ -3034,6 +3276,10 @@ _HC_KEY_MAP = {
     "pageup": "pgup",
     "pagedown": "pgdn",
 }
+
+
+def _rex_key_is_text(key: str) -> bool:
+    return len(key) == 1 and not key.isalnum() and key != " "
 
 
 def normalize_key(key: str, backend: str) -> str:
@@ -3306,7 +3552,24 @@ def send_text_result(pane_id: str, text: str, submit: bool = False, force: bool 
             _rex_block_call(rex_bin, meta["session_id"], raw_id, "process").get("foreground")
         ):
             return Delivery.UNAVAILABLE
-        scope = ["-s", meta["session_id"]] if meta.get("session_id") else []
+        sid = meta.get("session_id")
+        sock_path = _rex_cached_unix_socket(rex_bin) if sid else None
+        if sock_path and sid:
+            parts = [{"paste": text}, {"key": "enter"}] if submit else [{"text": text}]
+            try:
+                def _send_rpc(rpc):
+                    if not _rex_rpc_ensure_attached(rpc, sid):
+                        return None
+                    return rpc.terminal_input(sid, raw_id, parts, timeout=6.0)
+                rpc_ok = _rex_rpc_pool.run(sock_path, _send_rpc, timeout=6.0)
+            except TimeoutError:
+                return Delivery.UNCONFIRMED
+            except Exception:
+                _rex_invalidate_whoami(rex_bin)
+                rpc_ok = None
+            if rpc_ok is True:
+                return Delivery.DELIVERED
+        scope = ["-s", sid] if sid else []
         args = [rex_bin, "--autostart=false", "send", *scope, "-b", raw_id]
         if submit:
             # Bracketed paste keeps Codex from treating Enter as part of a pasted text burst.
@@ -3372,10 +3635,42 @@ def send_keys_result(pane_id: str, keys: list[str], *, pane_kind: str | None = N
             return Delivery.UNAVAILABLE
         if chat_target and not _rex_chat_is_current(rex_bin, meta, chat_target):
             return Delivery.UNAVAILABLE
-        scope = ["-s", meta["session_id"]] if meta.get("session_id") else []
+        sid = meta.get("session_id")
+        sock_path = _rex_cached_unix_socket(rex_bin) if sid else None
+        if sock_path and sid:
+            parts = [
+                {"text": k} if _rex_key_is_text(k) else {"key": normalize_key(k, "rex")}
+                for k in keys
+            ]
+            try:
+                def _send_keys_rpc(rpc):
+                    if not _rex_rpc_ensure_attached(rpc, sid):
+                        return None
+                    return rpc.terminal_input(sid, raw_id, parts, timeout=6.0)
+                rpc_ok = _rex_rpc_pool.run(sock_path, _send_keys_rpc, timeout=6.0)
+            except TimeoutError:
+                return Delivery.UNCONFIRMED
+            except Exception:
+                _rex_invalidate_whoami(rex_bin)
+                rpc_ok = None
+            if rpc_ok is True:
+                return Delivery.DELIVERED
+        scope = ["-s", sid] if sid else []
+        runs: list[tuple[str, list[str]]] = []
         for k in keys:
-            mapped = normalize_key(k, "rex")
-            proc = _run_cmd([rex_bin, "--autostart=false", "send-key", *scope, "-b", raw_id, mapped], timeout=8.0)
+            kind = "send" if _rex_key_is_text(k) else "send-key"
+            token = k if kind == "send" else normalize_key(k, "rex")
+            if runs and runs[-1][0] == kind:
+                runs[-1][1].append(token)
+            else:
+                runs.append((kind, [token]))
+        for kind, tokens in runs:
+            argv = (
+                [rex_bin, "--autostart=false", "send", *scope, "-b", raw_id, "--", "".join(tokens)]
+                if kind == "send"
+                else [rex_bin, "--autostart=false", "send-key", *scope, "-b", raw_id, *tokens]
+            )
+            proc = _run_cmd(argv, timeout=8.0)
             if not proc or proc.returncode != 0:
                 return Delivery.UNCONFIRMED
         return Delivery.DELIVERED
