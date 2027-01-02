@@ -1,0 +1,44 @@
+relay/backends.py
+  h_0cc3b7d7475c37 100,3206-3207,3456-3457,3461-3468,3485-3612
+relay/herdr_relay.py
+  h_0cc3b7d7475c37 226,4581-4584,4606-4679
+tests/test_backends.py
+  h_0cc3b7d7475c37 2093-2233
+tests/test_web_history.py
+  h_0cc3b7d7475c37 1887-1935
+tests/test_web_selection.py
+  h_0cc3b7d7475c37 774-930
+tests/test_web_spaces.py
+  h_0cc3b7d7475c37 1543-1606
+web/app.css
+  h_0cc3b7d7475c37 423,642,677,1034-1035,1097-1105
+web/index.html
+  h_0cc3b7d7475c37 30,424,429,433,435,437,439-441,444
+web/js/cards.js
+  h_0cc3b7d7475c37 365-366,504-505
+web/js/chat.js
+  h_0cc3b7d7475c37 13,17-20,22-24,221,316,323,986-991
+web/js/diff.js
+  h_0cc3b7d7475c37 48-58
+web/js/git.js
+  h_0cc3b7d7475c37 424,453
+web/js/mirror.js
+  h_0cc3b7d7475c37 31-32,136,138-139,169,285,296-297,332,338-422,485-491,496,502,505,510-522,580,585,682-690,693
+web/js/nav.js
+  h_0cc3b7d7475c37 102,301-375
+web/js/omni.js
+  h_0cc3b7d7475c37 462,662-664,674-677
+web/js/state.js
+  h_0cc3b7d7475c37 419-429,432,437-443,462-476,482
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.2",
+  "base_commit_sha": "59eec675d735a3b645bbc8c6566d0714cbadd5a1",
+  "prompts": {},
+  "humans": {
+    "h_0cc3b7d7475c37": {
+      "author": "eleanor.zhu <eleanore.zhu@gmail.com>"
+    }
+  }
+}
