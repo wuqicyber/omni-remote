@@ -10,14 +10,18 @@ function positionHistoryPanel() {
     historyPanelObserver.observe(view);
     historyPanelObserver.observe(term);
   }
-  if (!panel || panel.style.display === 'none') return;
-  if (header) panel.style.top = header.offsetHeight + 'px';
+  let bottomDock = 0;
   if (view && term) {
     const vr = view.getBoundingClientRect();
     const tr = term.getBoundingClientRect();
-    const bottomDock = Math.max(0, Math.round(vr.bottom - tr.bottom));
-    panel.style.bottom = bottomDock + 'px';
+    if (vr.height > 0 && tr.bottom > 0) {
+      bottomDock = Math.max(0, Math.round(vr.bottom - tr.bottom));
+      view.style.setProperty('--term-bottom-dock', `${bottomDock}px`);
+    }
   }
+  if (!panel || panel.style.display === 'none') return;
+  if (header) panel.style.top = header.offsetHeight + 'px';
+  if (view && term) panel.style.bottom = bottomDock + 'px';
 }
 
 function showTerminalMode(explicit = false) {
@@ -214,6 +218,7 @@ const HISTORY_PAGE = 200;
 let historyRequestSequence = 0;
 let historyFilterKind = 'all'; // 'all' | 'user' | 'diff' | 'error'
 let historyMatchIndex = -1;
+let historyLastFilterSig = '';
 let history_ = {
   turns: [], total: 0, hasMore: false, fileTruncated: false,
   tools: true, loading: false, silent: false, unavailable: null,
@@ -308,14 +313,14 @@ function setHistoryFilterKind(kind) {
 function jumpHistoryMatch(delta) {
   const container = document.getElementById('historyTurns');
   if (!container) return;
-  const targets = [...container.querySelectorAll('.hist-msg, .hist-tool, .hist-tool-group')];
+  const targets = [...container.querySelectorAll(':scope > .msg, :scope > .history-tool-group')];
   if (!targets.length) return;
   if (historyMatchIndex < 0) historyMatchIndex = delta > 0 ? 0 : targets.length - 1;
   else historyMatchIndex = (historyMatchIndex + delta + targets.length) % targets.length;
   for (const node of container.querySelectorAll('.hist-jump-focus')) node.classList.remove('hist-jump-focus');
   const picked = targets[historyMatchIndex];
   picked.classList.add('hist-jump-focus');
-  picked.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  centerInScroller(document.getElementById('historyContent'), picked);
 }
 
 function toggleHistoryTools() {
@@ -978,6 +983,12 @@ function renderHistory() {
   const {turns, turnCountDelta} = mergedHistoryTurns();
   const totalCount = (history_.total || 0) + turnCountDelta;
   const needle = document.getElementById('historyFind').value.trim().toLowerCase();
+  const filterSig = `${historyFilterKind}|${needle}`;
+  if (filterSig !== historyLastFilterSig) {
+    historyLastFilterSig = filterSig;
+    historyMatchIndex = -1;
+    for (const node of el.querySelectorAll('.hist-jump-focus')) node.classList.remove('hist-jump-focus');
+  }
   const filtering = Boolean(needle) || historyFilterKind !== 'all';
   const shown = turns.filter(t => {
     if (historyFilterKind === 'user' && t.role !== 'user') return false;

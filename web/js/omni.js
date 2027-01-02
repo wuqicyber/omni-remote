@@ -459,7 +459,7 @@ function renderQuickKeys() {
     btn.type = 'button';
     btn.className = key === 'ctrl+c' ? 'qk-btn qk-danger' : 'qk-btn';
     btn.setAttribute('aria-label', tr(accessible));
-    btn.textContent = key === 'Enter' ? `${label} ${tr(accessible)}` : label;
+    btn.textContent = key === 'Enter' ? `${label} Enter` : label;
     btn.addEventListener('click', () => sendKey(key));
     keys.push(btn);
   }
@@ -659,7 +659,9 @@ function updateScrollFab() {
   const scroller = activeScrollContainer();
   if (!scroller) { fab.style.display = 'none'; return; }
   const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  fab.style.display = gap > 120 ? 'flex' : 'none';
+  const inTerminal = paneContentMode() === 'terminal';
+  const altUp = inTerminal && typeof paneAltScreen !== 'undefined' && paneAltScreen && paneAltScrolledUp;
+  fab.style.display = (gap > 120 || altUp) ? 'flex' : 'none';
 }
 
 function scrollToBottomNow() {
@@ -669,7 +671,10 @@ function scrollToBottomNow() {
   const hist = document.getElementById('termHistory');
   if (!hist || hist.style.display === 'none') {
     userScrolledUp = false;
-    if (typeof paneFollowing !== 'undefined' && !paneFollowing && typeof followPane === 'function') {
+    if (typeof paneAltScreen !== 'undefined' && paneAltScreen && paneAltScrolledUp
+        && typeof scrollAltPane === 'function') {
+      scrollAltPane('bottom', 1);
+    } else if (typeof paneFollowing !== 'undefined' && !paneFollowing && typeof followPane === 'function') {
       followPane();
     }
   }

@@ -1540,6 +1540,70 @@ class WebStripScrollTests(unittest.TestCase):
         self.assertTrue(self.open_chip_is_on_screen(),
                         "the pane you switched to was left off screen")
 
+    def test_sibling_chip_truncates_long_rex_uuid_suffixes(self):
+        tags = self.page.evaluate("""() => {
+          const longId = 'rex:block:01a2b186-c929-7dda-bd95-937d19bf5740';
+          const shortId = 'wA:pH';
+          handleMessage({
+            type: 'agents',
+            agents: [
+              {pane_id: longId, agent: 'claude', label: 'method-claude', status: 'done',
+               project: 'api', host: 'local', workspace_id: 'wA', tab_id: 'wA:t1', order: 0},
+              {pane_id: shortId, agent: 'codex', label: 'c2', status: 'done',
+               project: 'api', host: 'local', workspace_id: 'wA', tab_id: 'wA:t1', order: 1},
+            ],
+            panes: [],
+            spaces: {
+              workspaces: [{workspace_id: 'wA', label: 'api', number: 1, host: 'local', pane_count: 2}],
+              tabs: [{tab_id: 'wA:t1', workspace_id: 'wA', label: '1', number: 1, host: 'local', pane_count: 2}],
+            },
+          });
+          openTerminal(longId);
+          return [...document.querySelectorAll('#termSiblings .sib-tag')].map(e => e.textContent);
+        }""")
+        self.assertEqual(tags, ["19bf5740", "pH"])
+
+    def test_desktop_split_sidebar_shows_context_and_badges_without_clipping(self):
+        page = _shared["browser"].new_page(viewport={"width": 1272, "height": 847})
+        try:
+            page.goto(PAGE)
+            geom = page.evaluate("""() => {
+              const id = 'rex:block:01a2bf68-7fa9-78ca-a298-4d2b6cc230a9';
+              handleMessage({
+                type: 'agents',
+                agents: [{
+                  pane_id: id, agent: 'codex', model: 'GPT-6.3-Astra', label: 'local-fix',
+                  workspace_label: 'gui-specdec', project: 'gui-specdec',
+                  title: '排查电脑关机原因 | gui-specdec', status: 'working', host: 'local',
+                  workspace_id: 'rex:s1', tab_id: 'rex:w1', source: 'rex',
+                  last_active_at: Date.now() - 4 * 3600 * 1000, last_seen_at: Date.now(), order: 0,
+                }],
+                panes: [],
+                spaces: {
+                  workspaces: [{workspace_id: 'rex:s1', label: 'gui-specdec', number: 1, host: 'local', pane_count: 1}],
+                  tabs: [{tab_id: 'rex:w1', workspace_id: 'rex:s1', label: '汇报', number: 1, host: 'local', pane_count: 1}],
+                },
+              });
+              ws = {readyState: 1, send: () => {}};
+              openTerminal(id);
+              clearInterval(refreshInterval);
+              const card = document.querySelector('#agentListView .agent');
+              const info = card.querySelector('.info').getBoundingClientRect();
+              const ctx = card.querySelector('.card-context').getBoundingClientRect();
+              const ident = card.querySelector('.card-identity').getBoundingClientRect();
+              const meta = card.querySelector('.meta').getBoundingClientRect();
+              return {
+                infoW: Math.round(info.width),
+                ctxW: Math.round(ctx.width),
+                identInside: ident.right <= meta.right + 1,
+              };
+            }""")
+            self.assertGreaterEqual(geom["infoW"], 200)
+            self.assertGreater(geom["ctxW"], 20)
+            self.assertTrue(geom["identInside"])
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

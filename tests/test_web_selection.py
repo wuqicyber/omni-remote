@@ -771,5 +771,162 @@ class WebMirrorScrollAxisTests(unittest.TestCase, _Selecting):
         self.assertEqual(self.reads(), [])
 
 
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+@unittest.skipIf(_chrome() is None, "no chromium build available")
+class WebTerminalBrowsingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.page = _shared["browser"].new_page(viewport=PHONE)
+        cls.page.goto(PAGE)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.page.close()
+
+    def setUp(self):
+        self.page.evaluate("""s => {
+          closeTerminal();
+          activeWorkspace = null; activeTab = null;
+          handleMessage(s);
+          window.__sent = [];
+          ws = {readyState: 1, send: p => window.__sent.push(JSON.parse(p))};
+        }""", SNAPSHOT)
+
+    def test_csi_cursor_forward_expands_to_spaces_without_smearing_background(self):
+        res = self.page.evaluate("""() => {
+          const frag = ansiFragment('\\x1b[38;2;0;153;255mOpus\\x1b[1C5.6\\x1b[0m \\x1b[48;2;40;40;56mWork\\x1b[3C\\x1b[0m\\x1b[2Cend');
+          const host = document.createElement('div');
+          host.appendChild(frag);
+          const spans = [...host.children].map(s => ({text: s.textContent, bg: s.style.backgroundColor}));
+          return {text: host.textContent, spans};
+        }""")
+        self.assertEqual(res["text"], "Opus 5.6 Work     end")
+        gap_spans = [s for s in res["spans"] if s["text"] == "   "]
+        self.assertEqual(len(gap_spans), 1)
+        self.assertEqual(gap_spans[0]["bg"], "")
+
+    def test_multi_column_table_rows_do_not_stretch_as_outer_frames(self):
+        table = "\n".join([
+            "┌──────┬──────┬──────┐",
+            "│ A    │ B         │ C    │",
+            "│ 1         │ 2    │ 3    │",
+            "└──────┴──────┴──────┘",
+            "│ outer frame" + " " * 30 + "│",
+        ])
+        classes = self.page.evaluate("""body => {
+          openTerminal('wB:p2');
+          clearInterval(refreshInterval);
+          handleMessage({type: 'pane_content', pane_id: 'wB:p2', content: body});
+          return [...document.getElementById('termContent').children].map(c => c.className);
+        }""", table)
+        self.assertNotIn("term-framed-line", classes[1])
+        self.assertNotIn("term-col-line", classes[1])
+        self.assertNotIn("term-framed-line", classes[2])
+        self.assertNotIn("term-col-line", classes[2])
+        self.assertIn("term-framed-line", classes[4])
+
+    def test_osc8_http_links_render_as_safe_anchors_and_non_http_schemes_stay_plain(self):
+        res = self.page.evaluate("""() => {
+          openTerminal('wB:p2');
+          clearInterval(refreshInterval);
+          const body = [
+            '\\x1b[38;5;12m\\x1b]8;id=1;https://arxiv.org/abs/2503.14075\\x1b\\\\TwigVLM\\x1b]8;;\\x1b\\\\\\x1b[0m',
+            '\\x1b]8;;javascript:alert(1)\\x1b\\\\evil\\x1b]8;;\\x1b\\\\ \\x1b]8;;file:///etc/passwd\\x1b\\\\local\\x1b]8;;\\x1b\\\\',
+          ].join('\\n');
+          handleMessage({type: 'pane_content', pane_id: 'wB:p2', content: body});
+          const links = [...document.querySelectorAll('#termContent a')].map(a => ({
+            text: a.textContent,
+            href: a.getAttribute('href'),
+            target: a.target,
+            rel: a.rel,
+          }));
+          const updated = body.replace('2503.14075', '2504.00001');
+          handleMessage({type: 'pane_content', pane_id: 'wB:p2', content: updated});
+          const updatedHref = document.querySelector('#termContent a')?.getAttribute('href');
+          return {links, text: document.getElementById('termContent').textContent, updatedHref};
+        }""")
+        self.assertEqual(res["links"], [{
+            "text": "TwigVLM",
+            "href": "https://arxiv.org/abs/2503.14075",
+            "target": "_blank",
+            "rel": "noopener noreferrer",
+        }])
+        self.assertEqual(res["text"], "TwigVLM\nevil local")
+        self.assertEqual(res["updatedHref"], "https://arxiv.org/abs/2504.00001")
+
+    def test_mobile_quick_key_strip_fits_enter_esc_tab_and_ctrl_c_without_clipping(self):
+        self.page.evaluate("openTerminal('wB:p2'); clearInterval(refreshInterval);")
+        enter = self.page.locator("#quickKeyStrip").get_by_role("button", name="Terminal Enter")
+        self.assertTrue(enter.is_visible())
+        geom = self.page.evaluate("""() => {
+          const strip = document.getElementById('quickKeyStrip');
+          const sr = strip.getBoundingClientRect();
+          return [...strip.querySelectorAll('button')].slice(0, 4).map(b => ({
+            text: b.textContent,
+            inside: b.getBoundingClientRect().right <= sr.right + 1,
+          }));
+        }""")
+        self.assertEqual([g["text"] for g in geom], ["⏎ Enter", "Esc", "Tab", "Ctrl+C"])
+        self.assertTrue(all(g["inside"] for g in geom))
+
+    def test_terminal_search_highlights_survive_mirror_tick_until_closed(self):
+        res = self.page.evaluate("""() => {
+          openTerminal('wB:p2');
+          clearInterval(refreshInterval);
+          handleMessage({type: 'pane_content', pane_id: 'wB:p2', content: 'alpha NEEDLE beta\\nline two'});
+          window.__sent = [];
+          toggleSearch();
+          document.getElementById('searchInput').value = 'NEEDLE';
+          doSearch();
+          const marksBefore = document.querySelectorAll('#termContent mark').length;
+          lastMirrorTickAt = 0;
+          mirrorTick(false);
+          const sentDuringSearch = window.__sent.filter(m => m.type === 'read_pane').length;
+          handleMessage({type: 'pane_content', pane_id: 'wB:p2', content: 'unrelated repaint'});
+          const marksAfterInflight = document.querySelectorAll('#termContent mark').length;
+          hideSearch();
+          const sentAfterClose = window.__sent.filter(m => m.type === 'read_pane').length;
+          return {marksBefore, sentDuringSearch, marksAfterInflight, sentAfterClose};
+        }""")
+        self.assertEqual(res["marksBefore"], 1)
+        self.assertEqual(res["sentDuringSearch"], 0)
+        self.assertEqual(res["marksAfterInflight"], 1)
+        self.assertGreaterEqual(res["sentAfterClose"], 1)
+
+    def test_alt_screen_wheel_forwards_scroll_pane_and_fab_stays_above_keys_dock(self):
+        res = self.page.evaluate("""() => {
+          openTerminal('wB:p2');
+          clearInterval(refreshInterval);
+          const shortScreen = Array.from({length: 10}, (_, i) => 'row ' + i).join('\\n');
+          handleMessage({type: 'pane_content', pane_id: 'wB:p2', content: shortScreen, alt_screen: true});
+          const canMore = canLoadMore();
+          window.__sent = [];
+          altScrollLastAt = 0;
+          const tc = document.getElementById('termContent');
+          tc.dispatchEvent(new WheelEvent('wheel', {deltaY: -120, clientX: 195, clientY: 200, cancelable: true}));
+          const scrollUp = window.__sent.find(m => m.type === 'scroll_pane');
+          handleMessage({
+            type: 'pane_content', pane_id: 'wB:p2',
+            content: 'older row\\nJump to bottom (click) ↓',
+            alt_screen: true, from_scroll: 'up', read_id: scrollUp.read_id,
+          });
+          const fabVisibleOnBanner = document.getElementById('scrollBottomFab').style.display;
+          toggleKeysDock();
+          const fabRect = document.getElementById('scrollBottomFab').getBoundingClientRect();
+          const keysRect = document.getElementById('termKeys').getBoundingClientRect();
+          const fabAboveDock = fabRect.bottom <= keysRect.top + 1;
+          toggleKeysDock();
+          window.__sent = [];
+          scrollToBottomNow();
+          const scrollBottom = window.__sent.find(m => m.type === 'scroll_pane');
+          return {canMore, scrollUp, fabVisibleOnBanner, fabAboveDock, scrollBottom};
+        }""")
+        self.assertFalse(res["canMore"])
+        self.assertEqual(res["scrollUp"]["direction"], "up")
+        self.assertEqual(res["fabVisibleOnBanner"], "flex")
+        self.assertTrue(res["fabAboveDock"])
+        self.assertEqual(res["scrollBottom"]["direction"], "bottom")
+
+
 if __name__ == "__main__":
     unittest.main()

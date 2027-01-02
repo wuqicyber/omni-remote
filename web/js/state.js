@@ -416,14 +416,31 @@ function tryDemo() {
 
 const ANSI_COLORS = ['#000000','#cd3131','#0dbc79','#e5e510','#2472c8','#bc3fbc','#11a8cd','#e5e5e5','#666666','#f14c4c','#23d18b','#f5f543','#3b8eea','#d670d6','#29b8db','#ffffff'];
 
+function safeTermHref(raw) {
+  const url = String(raw || '').trim();
+  if (!/^https?:\/\/[^\s<>"'\x00-\x1f]+$/i.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 function ansiFragment(input) {
   const fragment=document.createDocumentFragment();
-  let state={fg:null,bg:null,inverse:false,hidden:false,fontWeight:'',opacity:'',fontStyle:'',textDecoration:'',textDecorationStyle:''};
+  let state={fg:null,bg:null,inverse:false,hidden:false,fontWeight:'',opacity:'',fontStyle:'',textDecoration:'',textDecorationStyle:'',href:null};
   let cursor=0;
   const control=/\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)|\x1b\[([0-?]*)([ -/]*[@-~])/g;
   const append=text=>{
     if(!text)return;
-    const span=document.createElement('span');
+    const span=state.href?document.createElement('a'):document.createElement('span');
+    if(state.href){
+      span.className='term-link';
+      span.href=state.href;
+      span.target='_blank';
+      span.rel='noopener noreferrer';
+    }
     span.textContent=text;
     if(state.hidden)span.style.visibility='hidden';
     const defaultFg='#ccc';
@@ -442,12 +459,27 @@ function ansiFragment(input) {
   for(const match of input.matchAll(control)){
     append(input.slice(cursor,match.index));
     cursor=match.index+match[0].length;
+    if(match[1]!==undefined){
+      if(match[1].startsWith('8;')){
+        const sep=match[1].indexOf(';',2);
+        const uri=sep>=0?match[1].slice(sep+1):'';
+        state.href=uri?safeTermHref(uri):null;
+      }
+      continue;
+    }
+    if(match[3]==='C'){
+      const n=Math.max(1,Math.min(256,parseInt(match[2]||'1',10)||1));
+      const gap=document.createElement('span');
+      gap.textContent=' '.repeat(n);
+      fragment.appendChild(gap);
+      continue;
+    }
     if(match[3]!=='m')continue;
     const fields=(match[2]||'0').split(';');
     const params=fields.map(value=>Number((value.split(':',1)[0])||0));
     for(let i=0;i<params.length;i++){
       const code=params[i];
-      if(code===0){state={fg:null,bg:null,inverse:false,hidden:false,fontWeight:'',opacity:'',fontStyle:'',textDecoration:'',textDecorationStyle:''};continue;}
+      if(code===0){state={fg:null,bg:null,inverse:false,hidden:false,fontWeight:'',opacity:'',fontStyle:'',textDecoration:'',textDecorationStyle:'',href:state.href};continue;}
       if(code===1){state.fontWeight='700';continue;}
       if(code===2){state.opacity='0.7';continue;}
       if(code===3){state.fontStyle='italic';continue;}

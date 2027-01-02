@@ -28,8 +28,8 @@
 const TERM_RULE_LINE_RE = /^(?=.*[─━═┄┅┈┉╌╍▔▁\-=_])[ \t\u2500-\u257f\u2581\u2594+\-=_]{4,}$/;
 const TERM_BOX_RULE_RE = /^([ \t]*[╭╰┌└├╞╟╔╚╠][─━═]{2,})([╮╯┐┘┤╡╢╗╝╣][ \t]*)$/;
 const TERM_TITLED_RULE_RE = /^([ \t]*[╭╰┌└├╞╟╔╚╠]?[─━═]{3,}[ \t]*)(\S.*?)([ \t]*[─━═]+)([╮╯┐┘┤╡╢╗╝╣]?[ \t]*)$/;
-const TERM_FRAME_PAD_RE = /^([ \t]*[│┃║](?:.*?\S)?)([ \t]{3,})([│┃║][ \t]*)$/;
-const TERM_COL_PAD_RE = /^(.+?\S)([ \t]{5,})([│┃║](?:.*?\S)?)([ \t]*)$/;
+const TERM_FRAME_PAD_RE = /^([ \t]*[│┃║](?:[^│┃║]*?\S)?)([ \t]{3,})([│┃║][ \t]*)$/;
+const TERM_COL_PAD_RE = /^([^│┃║]*\S)([ \t]{5,})([│┃║][^│┃║]*?\S?)([ \t]*)$/;
 const TERM_TRAILING_PAD_RE = /^(.*?\S)([ \t]{3,})$/;
 const TERM_BLANK_PAD_RE = /^[ \t]{4,}$/;
 const TERM_BOX_PARTS = ['term-rule-tail', 'term-right-rail'];
@@ -133,11 +133,10 @@ function mirrorLineNodes(content) {
   lines.push(tagTermLine(line));
   return lines;
 }
-// Same run, meaning the same box with the same styling -- its TEXT is compared separately, because
-// text is the part that can sometimes be healed instead of replaced.
-function mirrorSameRun(a, b) {
+function mirrorSameRunAttrs(a, b) {
   return a.nodeName === b.nodeName
-    && (a.nodeType !== 1 || a.getAttribute('style') === b.getAttribute('style'));
+    && (a.nodeType !== 1 || (a.getAttribute('style') === b.getAttribute('style')
+      && a.getAttribute('href') === b.getAttribute('href')));
 }
 
 function mirrorTextNode(node) {
@@ -167,7 +166,7 @@ function mirrorPatchRuns(line, want) {
   let i = 0, changed = false;
   for (; i < have.length && i < next.length; i++) {
     const a = have[i], b = next[i];
-    if (!mirrorSameRun(a, b)) break;
+    if (!mirrorSameRunAttrs(a, b)) break;
     const was = a.textContent, now = b.textContent;
     if (was === now) continue;
     const text = mirrorTextNode(a);
@@ -264,9 +263,6 @@ function mirrorTickIntervalMs() {
   return 3000;
 }
 
-// The interval's whole body, named so the rule can be measured rather than read. The read is not
-// even sent while a selection is held: it would cost the relay a herdr call -- an SSH round trip
-// for a remote host -- to fetch content this tick has already decided it may not render.
 function mirrorTick(scheduled = false) {
   if (document.visibilityState === 'hidden' || relayConnection === 'syncing') return;
   if (scheduled === true && Date.now() - lastMirrorTickAt < mirrorTickIntervalMs() - 50) return;
@@ -286,7 +282,7 @@ function mirrorTick(scheduled = false) {
     return;
   }
   if (!paneFollowing) return;
-  if (selectionInside(document.getElementById('termContent'))) return;
+  if (mirrorFrozen(document.getElementById('termContent'))) return;
   lastMirrorTickAt = Date.now();
   refreshPane();
 }
@@ -297,6 +293,8 @@ function hideTerminal() {
   if (typeof hideFileMentionMenu === 'function') hideFileMentionMenu();
   if (typeof closeGitDrawer === 'function') closeGitDrawer();
   activePane = null; clearInterval(refreshInterval);
+  paneAltScreen = false; paneAltScrolledUp = false;
+  resetAltScrollQueue();
   if (typeof syncActiveCard === 'function') syncActiveCard();
   if (typeof stopChatActivityTimer === 'function') stopChatActivityTimer();
   activateReplyPane(null);
@@ -331,12 +329,97 @@ function paneScrollback() {
   return a ? a.scrollback : undefined;
 }
 function canLoadMore() {
-  if (paneScrollback() === 0) return false;
+  if (paneAltScreen || paneScrollback() === 0) return false;
   return paneLines < PANE_LINES_MAX;
 }
 // Following the live screen, as opposed to holding a page of scrollback the reader asked for.
 // Only this mode auto-refreshes -- see mirrorTick.
 let paneFollowing = true;
+let paneAltScreen = false;
+let paneAltScrolledUp = false;
+const ALT_SCROLLED_BANNER_RE = /Jump to bottom|\d+\s+new messages?\s*\(ctrl\+End\)/i;
+const ALT_SCROLL_THROTTLE_MS = 85;
+let altScrollAcc = 0;
+let altScrollCol = 0.5;
+let altScrollRow = 0.4;
+let altScrollTimer = null;
+let altScrollLastAt = 0;
+
+function resetAltScrollQueue() {
+  altScrollAcc = 0;
+  if (altScrollTimer) {
+    clearTimeout(altScrollTimer);
+    altScrollTimer = null;
+  }
+}
+
+function terminalSearchActive() {
+  const bar = document.getElementById('termSearch');
+  const input = document.getElementById('searchInput');
+  return Boolean(bar && bar.style.display !== 'none' && input && input.value.trim().length >= 2);
+}
+
+function mirrorFrozen(el) {
+  return selectionInside(el) || terminalSearchActive();
+}
+
+function scrollAltPane(direction, steps = 3, colRatio = 0.5, rowRatio = 0.4) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !activePane || !paneAltScreen
+      || relayConnection === 'syncing' || switchingSession) return false;
+  const pane = paneById(activePane);
+  const source = pane?.agent && sourceOf(pane) === 'herdr-core' ? 'visible'
+    : terminalShouldWrap(pane) ? 'recent-unwrapped' : 'recent';
+  const view = `${activePane}|${source}|${paneLines}`;
+  if (view !== paneReadView) {
+    resetPaneReadWindow();
+    paneReadView = view;
+  }
+  const readId = ++paneReadSequence;
+  if (direction === 'up') paneAltScrolledUp = true;
+  else if (direction === 'bottom') paneAltScrolledUp = false;
+  ws.send(JSON.stringify({
+    type: 'scroll_pane',
+    pane_id: activePane,
+    direction,
+    steps: Math.max(1, Math.min(20, Math.round(steps) || 1)),
+    col_ratio: Math.max(0, Math.min(1, Number.isFinite(colRatio) ? colRatio : 0.5)),
+    row_ratio: Math.max(0, Math.min(1, Number.isFinite(rowRatio) ? rowRatio : 0.4)),
+    lines: paneLines,
+    format: 'ansi',
+    source,
+    read_id: readId,
+  }));
+  updateScrollFab();
+  return true;
+}
+
+function flushAltPaneScroll() {
+  altScrollTimer = null;
+  if (!altScrollAcc || !paneAltScreen || !activePane) {
+    altScrollAcc = 0;
+    return;
+  }
+  const delta = altScrollAcc;
+  altScrollAcc = 0;
+  altScrollLastAt = Date.now();
+  const direction = delta < 0 ? 'up' : 'down';
+  const steps = Math.max(1, Math.min(12, Math.round(Math.abs(delta) / 28)));
+  scrollAltPane(direction, steps, altScrollCol, altScrollRow);
+}
+
+function queueAltPaneScroll(deltaY, colRatio = 0.5, rowRatio = 0.4) {
+  if (!paneAltScreen || !activePane || !deltaY) return;
+  if (altScrollAcc && Math.sign(altScrollAcc) !== Math.sign(deltaY)) altScrollAcc = 0;
+  altScrollAcc += deltaY;
+  altScrollCol = colRatio;
+  altScrollRow = rowRatio;
+  const elapsed = Date.now() - altScrollLastAt;
+  if (!altScrollTimer && elapsed >= ALT_SCROLL_THROTTLE_MS) {
+    flushAltPaneScroll();
+  } else if (!altScrollTimer) {
+    altScrollTimer = setTimeout(flushAltPaneScroll, Math.max(16, ALT_SCROLL_THROTTLE_MS - elapsed));
+  }
+}
 // A read ID serves two purposes: older representations (Wrap, scrollback window,
 // pane or socket) can't repaint this one, and late replies after a newer frame
 // was accepted aren't applied. A newer request alone doesn't invalidate a slow read.
@@ -399,24 +482,44 @@ function receivePaneRead(msg) {
     }
   }
   const el = document.getElementById('termContent');
+  if (typeof msg.alt_screen === 'boolean') {
+    paneAltScreen = msg.alt_screen;
+    if (!paneAltScreen) {
+      paneAltScrolledUp = false;
+      resetAltScrollQueue();
+    }
+  }
   if (msg.not_modified === true) {
     if (id !== undefined && typeof msg.revision === 'string' && msg.revision === displayedPaneRevision(el)) {
       notePaneSynced('terminal');
     }
+    if (typeof updateScrollFab === 'function') updateScrollFab();
     return;
   }
   if (typeof msg.content !== 'string') return;
   // Some backends return "" on capture failure as well as for empty output.
   if (!msg.content && paneSyncPending && paneCached.terminal) return;
-  // A timer, manual read or response already in flight must not destroy a selection.
-  if (selectionInside(el)) return;
+  if (mirrorFrozen(el)) return;
   const prevHeight = el.scrollHeight;
   const prevScroll = el.scrollTop;
+  const hadAltBanner = paneAltScreen && ALT_SCROLLED_BANNER_RE.test(el.textContent || '');
   const changed = mirrorPatch(el, msg.content || '(empty)');
   el.__paneTag = id !== undefined && typeof msg.revision === 'string'
     ? {view: paneReadView, revision: msg.revision} : null;
   notePaneSynced('terminal');
-  if (changed) el.scrollTop = userScrolledUp ? prevScroll + el.scrollHeight - prevHeight : el.scrollHeight;
+  if (paneAltScreen) {
+    const hasAltBanner = ALT_SCROLLED_BANNER_RE.test(el.textContent || '');
+    if (hasAltBanner) paneAltScrolledUp = true;
+    else if (msg.from_scroll === 'bottom') paneAltScrolledUp = false;
+    else if (msg.from_scroll === 'up' && changed) paneAltScrolledUp = true;
+    else if (msg.from_scroll === 'down' && (!changed || hadAltBanner)) paneAltScrolledUp = false;
+  }
+  if (changed) {
+    const keepPos = msg.from_scroll !== 'bottom'
+      && (userScrolledUp || (paneAltScreen && (paneAltScrolledUp || msg.from_scroll === 'up')));
+    el.scrollTop = keepPos ? prevScroll + el.scrollHeight - prevHeight : el.scrollHeight;
+  }
+  if (typeof updateScrollFab === 'function') updateScrollFab();
 }
 
 // Back to the live screen, and the only way back once the reader has paged into scrollback. The
@@ -474,10 +577,12 @@ function toggleSearch() {
 }
 
 function hideSearch() {
+  const wasOpen = document.getElementById('termSearch').style.display !== 'none';
   document.getElementById('termSearch').style.display = 'none';
   document.getElementById('searchInput').value = '';
   setPressed('searchBtn', false);
   clearSearch();
+  if (wasOpen && paneFollowing && activePane && paneContentMode() === 'terminal') refreshPane();
 }
 
 function escapeHtml(text) {
@@ -574,9 +679,18 @@ function searchNav(dir) {
   scrollToMatch();
 }
 
+function centerInScroller(scroller, target) {
+  if (!scroller || !target) return;
+  const sr = scroller.getBoundingClientRect();
+  const tr = target.getBoundingClientRect();
+  if (!sr.height) return;
+  const top = Math.max(0, scroller.scrollTop + (tr.top - sr.top) - (sr.height - tr.height) / 2);
+  scroller.scrollTo({ top, behavior: 'smooth' });
+}
+
 function scrollToMatch() {
   const current = document.querySelector('.search-current');
-  if (current) current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (current) centerInScroller(document.getElementById('termContent'), current);
 }
 
 function clearSearch() {

@@ -223,7 +223,7 @@ ACTIVITY_FLUSH_DEBOUNCE = 10.0
 # own cursor at the desk without the client reading anything, and `seen` is about what YOU looked
 # at through the relay. So are the tab/workspace verbs, which name no pane.
 SEEN_ON = frozenset({
-    "read_pane", "get_history", "respond", "send_keys", "send_text", "agent_prompt",
+    "read_pane", "scroll_pane", "get_history", "respond", "send_keys", "send_text", "agent_prompt",
     "question_toggle", "question_submit", "upload_start",
 })
 
@@ -4578,6 +4578,10 @@ async def handle_client(ws):
                         "--format", read_format, remote=remote
                     )
                 reply = {"type": "pane_content", "pane_id": pane_id}
+                if backends.backend_of(pane_id):
+                    alt_screen = backends.pane_is_alt_screen(pane_id)
+                    if alt_screen is not None:
+                        reply["alt_screen"] = alt_screen
                 read_id = msg.get("read_id")
                 if type(read_id) is int and 0 < read_id < 2**53:
                     reply["read_id"] = read_id
@@ -4599,6 +4603,80 @@ async def handle_client(ws):
                         pane_process, pane_id, remote=remote
                     )
                 await ws.send(json.dumps(reply))
+            elif msg_type == "scroll_pane":
+                pane_id = msg.get("pane_id")
+                if pane_id not in known_panes:
+                    await ws.send(json.dumps({
+                        "type": "error", "scope": "scroll_pane", "message": "unknown pane_id",
+                    }))
+                    continue
+                direction = msg.get("direction")
+                if direction not in {"up", "down", "bottom"}:
+                    await ws.send(json.dumps({
+                        "type": "error", "scope": "scroll_pane", "pane_id": pane_id,
+                        "message": "invalid scroll direction",
+                    }))
+                    continue
+                try:
+                    steps = max(1, min(int(msg.get("steps", 3)), 20))
+                except (TypeError, ValueError):
+                    steps = 3
+                try:
+                    col_ratio = max(0.0, min(float(msg.get("col_ratio", 0.5)), 1.0))
+                except (TypeError, ValueError):
+                    col_ratio = 0.5
+                try:
+                    row_ratio = max(0.0, min(float(msg.get("row_ratio", 0.4)), 1.0))
+                except (TypeError, ValueError):
+                    row_ratio = 0.4
+                if backends.backend_of(pane_id):
+                    result = await asyncio.to_thread(
+                        backends.scroll_pane, pane_id, direction, steps,
+                        col_ratio=col_ratio, row_ratio=row_ratio,
+                    )
+                else:
+                    result = {"ok": False, "alt_screen": False}
+                cmd_reply = {
+                    "type": "command_result",
+                    "command": "scroll_pane",
+                    "pane_id": pane_id,
+                    "ok": bool(result.get("ok")),
+                }
+                if isinstance(result.get("alt_screen"), bool):
+                    cmd_reply["alt_screen"] = result["alt_screen"]
+                await ws.send(json.dumps(cmd_reply))
+                if result.get("ok"):
+                    await asyncio.sleep(0.08)
+                    read_format = msg.get("format", "ansi")
+                    if read_format not in {"text", "ansi"}:
+                        read_format = "ansi"
+                    read_source = str(msg.get("source", "recent-unwrapped")).replace("_", "-")
+                    if read_source not in READ_SOURCES:
+                        read_source = "recent-unwrapped"
+                    try:
+                        lines = max(1, min(int(msg.get("lines", 200)), MAX_READ_LINES))
+                    except (TypeError, ValueError):
+                        lines = 200
+                    content = await asyncio.to_thread(
+                        backends.read_pane_output, pane_id, lines, read_format, source=read_source,
+                    )
+                    pane_reply = {
+                        "type": "pane_content",
+                        "pane_id": pane_id,
+                        "content": content,
+                        "from_scroll": direction,
+                    }
+                    alt_screen = backends.pane_is_alt_screen(pane_id)
+                    if alt_screen is not None:
+                        pane_reply["alt_screen"] = alt_screen
+                    read_id = msg.get("read_id")
+                    if type(read_id) is int and 0 < read_id < 2**53:
+                        pane_reply["read_id"] = read_id
+                        if content:
+                            pane_reply["revision"] = hashlib.blake2s(
+                                content.encode("utf-8", errors="surrogatepass"), digest_size=16,
+                            ).hexdigest()
+                    await ws.send(json.dumps(pane_reply))
             elif msg_type == "get_history":
                 pane_id = msg["pane_id"]
                 request_id = msg.get("request_id")

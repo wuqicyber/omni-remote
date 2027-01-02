@@ -97,6 +97,7 @@ _OMP_CHAT_MAX_AGE = 15
 # Runtime mapping: public pane_id -> {"backend": "hc"|"rex", "raw_id": str, ...}
 _lock = threading.Lock()
 _pane_meta: dict[str, dict] = {}
+_pane_alt_screen: dict[str, bool] = {}
 _space_meta: dict[str, dict] = {}
 _tab_meta: dict[str, dict] = {}
 _hc_last_send_at: dict[str, float] = {}
@@ -3202,6 +3203,8 @@ def poll_rex() -> tuple[list[dict], list[dict], list[dict], list[dict]]:
         for k in [k for k, v in _pane_meta.items() if v.get("backend") == "rex"]:
             _pane_meta.pop(k, None)
         _pane_meta.update(new_pane_meta)
+        for k in [k for k in _pane_alt_screen if k.startswith("rex:") and k not in new_pane_meta]:
+            _pane_alt_screen.pop(k, None)
         for k in [k for k, v in _space_meta.items() if v.get("backend") == "rex"]:
             _space_meta.pop(k, None)
         _space_meta.update(new_space_meta)
@@ -3450,12 +3453,19 @@ def read_pane_output(pane_id: str, lines: int = 200, read_format: str = "text",
                 try:
                     def _cap(rpc):
                         if not _rex_rpc_ensure_attached(rpc, sid):
-                            return ""
-                        return rpc.format_screen(
+                            return "", None
+                        text = rpc.format_screen(
                             sid, raw_id, fmt,
                             unwrap=source == "recent-unwrapped", active_only=False,
                         )
-                    content = _rex_rpc_pool.run(sock_path, _cap, timeout=6.0)
+                        modes = rpc.block_call(sid, raw_id, "modes")
+                        screen = modes.get("screen") if isinstance(modes, dict) else None
+                        alt = (screen == "alternate") if isinstance(screen, str) else None
+                        return text, alt
+                    content, alt = _rex_rpc_pool.run(sock_path, _cap, timeout=6.0)
+                    if alt is not None:
+                        with _lock:
+                            _pane_alt_screen[pane_id] = alt
                 except Exception:
                     _rex_invalidate_whoami(rex_bin)
             if not content:
@@ -3470,6 +3480,134 @@ def read_pane_output(pane_id: str, lines: int = 200, read_format: str = "text",
         return "\n".join(out_lines[-max(1, int(lines)):])
 
     return ""
+
+
+def pane_is_alt_screen(pane_id: str) -> bool | None:
+    with _lock:
+        val = _pane_alt_screen.get(pane_id)
+    return val if isinstance(val, bool) else None
+
+
+def _rex_scroll_parts(
+    direction: str,
+    steps: int,
+    modes_resp: dict | None,
+    size_resp: dict | None,
+    *,
+    col_ratio: float = 0.5,
+    row_ratio: float = 0.4,
+) -> list[dict] | None:
+    if not isinstance(modes_resp, dict) or modes_resp.get("screen") != "alternate":
+        return None
+    if direction == "bottom":
+        return [{"key": "ctrl+end"}]
+    if direction not in ("up", "down"):
+        return None
+    count = max(1, min(int(steps), 20))
+    cols = size_resp.get("columns") if isinstance(size_resp, dict) else None
+    rows = size_resp.get("rows") if isinstance(size_resp, dict) else None
+    cols = cols if isinstance(cols, int) and cols > 0 else 80
+    rows = rows if isinstance(rows, int) and rows > 0 else 24
+    cr = max(0.0, min(1.0, float(col_ratio)))
+    rr = max(0.0, min(1.0, float(row_ratio)))
+    col = max(1, min(cols, int(round(cr * max(0, cols - 1))) + 1))
+    row = max(1, min(rows, int(round(rr * max(0, rows - 1))) + 1))
+    active = {
+        m.get("number")
+        for m in (modes_resp.get("modes") or [])
+        if isinstance(m, dict) and m.get("set") is True and not m.get("ansi")
+    }
+    has_mouse = bool(active & {1000, 1002, 1003})
+    if has_mouse and 1006 in active:
+        btn = 64 if direction == "up" else 65
+        return [{"text": f"\x1b[<{btn};{col};{row}M" * count}]
+    if has_mouse:
+        btn = 64 if direction == "up" else 65
+        c = min(col, 223)
+        r = min(row, 223)
+        return [{"text": f"\x1b[M{chr(btn + 32)}{chr(c + 32)}{chr(r + 32)}" * count}]
+    if 1007 in active:
+        key = "up" if direction == "up" else "down"
+        return [{"key": key} for _ in range(count)]
+    return [{"key": "pageup" if direction == "up" else "pagedown"}]
+
+
+def scroll_pane(
+    pane_id: str,
+    direction: str,
+    steps: int = 3,
+    *,
+    col_ratio: float = 0.5,
+    row_ratio: float = 0.4,
+) -> dict:
+    """Scroll an alternate-screen pane by live terminal mode. Never injects mouse bytes into primary screens."""
+    meta = get_pane_meta(pane_id)
+    if not meta or meta.get("backend") != "rex" or direction not in ("up", "down", "bottom"):
+        return {"ok": False, "alt_screen": False}
+    rex_bin = find_rex_bin()
+    sid = meta.get("session_id")
+    raw_id = meta.get("raw_id")
+    if not rex_bin or not sid or not raw_id:
+        return {"ok": False, "alt_screen": False}
+
+    sock_path = _rex_cached_unix_socket(rex_bin)
+    if sock_path:
+        try:
+            def _scroll_rpc(rpc):
+                if not _rex_rpc_ensure_attached(rpc, sid):
+                    return None
+                modes = rpc.block_call(sid, raw_id, "modes")
+                screen = modes.get("screen") if isinstance(modes, dict) else None
+                if not isinstance(screen, str):
+                    return {"ok": False, "alt_screen": False}
+                if screen != "alternate":
+                    return {"ok": False, "alt_screen": False}
+                size = rpc.block_call(sid, raw_id, "size")
+                parts = _rex_scroll_parts(
+                    direction, steps, modes, size, col_ratio=col_ratio, row_ratio=row_ratio,
+                )
+                if not parts:
+                    return {"ok": False, "alt_screen": True}
+                ok = rpc.terminal_input(sid, raw_id, parts, timeout=6.0) is True
+                return {"ok": ok, "alt_screen": True}
+
+            res = _rex_rpc_pool.run(sock_path, _scroll_rpc, timeout=6.0)
+            if isinstance(res, dict):
+                with _lock:
+                    _pane_alt_screen[pane_id] = bool(res.get("alt_screen"))
+                return res
+        except Exception:
+            _rex_invalidate_whoami(rex_bin)
+
+    modes = _rex_block_call(rex_bin, sid, raw_id, "modes")
+    screen = modes.get("screen") if isinstance(modes, dict) else None
+    alt = screen == "alternate"
+    with _lock:
+        if isinstance(screen, str):
+            _pane_alt_screen[pane_id] = alt
+    if not alt:
+        return {"ok": False, "alt_screen": False}
+    size = _rex_block_call(rex_bin, sid, raw_id, "size")
+    parts = _rex_scroll_parts(direction, steps, modes, size, col_ratio=col_ratio, row_ratio=row_ratio)
+    if not parts:
+        return {"ok": False, "alt_screen": True}
+    for part in parts:
+        if "text" in part:
+            proc = _run_cmd(
+                [rex_bin, "--autostart=false", "block", "call", "-s", sid, "-b", raw_id,
+                 "write", json.dumps({"data": part["text"]})],
+                timeout=6.0,
+            )
+            if not proc or proc.returncode != 0:
+                return {"ok": False, "alt_screen": True}
+        elif "key" in part:
+            proc = _run_cmd(
+                [rex_bin, "--autostart=false", "send-key", "-s", sid, "-b", raw_id, part["key"]],
+                timeout=6.0,
+            )
+            if not proc or proc.returncode != 0:
+                return {"ok": False, "alt_screen": True}
+    return {"ok": True, "alt_screen": True}
 
 
 def get_pane_process(pane_id: str) -> dict:

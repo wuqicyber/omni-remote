@@ -45,6 +45,17 @@ function handleMessage(msg) {
     showOmniToast(msg.ok ? 'Esc sent' : `Esc not sent: ${msg.message || 'request failed'}`);
     return;
   }
+  if (msg.type === 'command_result' && msg.command === 'scroll_pane') {
+    if (msg.pane_id === activePane && typeof msg.alt_screen === 'boolean') {
+      paneAltScreen = msg.alt_screen;
+      if (!paneAltScreen) {
+        paneAltScrolledUp = false;
+        if (typeof resetAltScrollQueue === 'function') resetAltScrollQueue();
+      }
+      if (typeof updateScrollFab === 'function') updateScrollFab();
+    }
+    return;
+  }
   const spaceCommand = msg.type === 'tab_created' || (msg.type === 'command_result'
     && ['focus', 'rename_tab', 'close_tab', 'rename_agent'].includes(msg.command));
   if (spaceCommand) {

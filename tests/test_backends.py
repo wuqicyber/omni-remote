@@ -2090,6 +2090,147 @@ console.log(JSON.stringify({initial, latest, cleared, shutdown: !existsSync(f)})
                 by3 = {a["pane_id"]: a for a in a3}
                 self.assertFalse(by3[f"rex:{bid1}"]["has_session"])
 
+    def test_rex_scroll_pane_encodes_modes_and_refuses_primary_screen(self):
+        mod = load_backends()
+        sgr_modes = {
+            "screen": "alternate",
+            "modes": [
+                {"number": 1000, "name": "mouse_event_normal", "set": True},
+                {"number": 1006, "name": "mouse_format_sgr", "set": True},
+            ],
+        }
+        x10_modes = {
+            "screen": "alternate",
+            "modes": [{"number": 1000, "name": "mouse_event_normal", "set": True}],
+        }
+        alt_scroll_modes = {
+            "screen": "alternate",
+            "modes": [{"number": 1007, "name": "mouse_alternate_scroll", "set": True}],
+        }
+        bare_alt_modes = {"screen": "alternate", "modes": []}
+        primary_modes = {"screen": "primary", "modes": [{"number": 1000, "set": True}, {"number": 1006, "set": True}]}
+        size = {"columns": 100, "rows": 30}
+
+        self.assertIsNone(mod._rex_scroll_parts("up", 3, primary_modes, size))
+        self.assertEqual(
+            mod._rex_scroll_parts("up", 2, sgr_modes, size, col_ratio=0.5, row_ratio=0.4),
+            [{"text": "\x1b[<64;51;13M\x1b[<64;51;13M"}],
+        )
+        self.assertEqual(
+            mod._rex_scroll_parts("down", 1, sgr_modes, size, col_ratio=0.0, row_ratio=1.0),
+            [{"text": "\x1b[<65;1;30M"}],
+        )
+        self.assertEqual(
+            mod._rex_scroll_parts("up", 1, x10_modes, size, col_ratio=0.5, row_ratio=0.4),
+            [{"text": "\x1b[M" + chr(64 + 32) + chr(51 + 32) + chr(13 + 32)}],
+        )
+        self.assertEqual(
+            mod._rex_scroll_parts("down", 2, alt_scroll_modes, size),
+            [{"key": "down"}, {"key": "down"}],
+        )
+        self.assertEqual(mod._rex_scroll_parts("up", 4, bare_alt_modes, size), [{"key": "pageup"}])
+        self.assertEqual(mod._rex_scroll_parts("bottom", 1, sgr_modes, size), [{"key": "ctrl+end"}])
+
+        sid, bid = "session:s1", "block:b1"
+        pane_id = f"rex:{bid}"
+        sent_parts = []
+        current_modes = [sgr_modes]
+
+        class FakeRPC:
+            def __init__(self, *_a, **_k):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return None
+            def call(self, method, *_a, **_k):
+                if method == "session.attach":
+                    return {"view": {}}
+                return {}
+            def block_call(self, _s, _b, method, *_a, **_k):
+                if method == "modes":
+                    return current_modes[0]
+                if method == "size":
+                    return size
+                return {}
+            def format_screen(self, *_a, **_k):
+                return "line1\nline2"
+            def terminal_input(self, _s, _b, parts, **_k):
+                sent_parts.append(parts)
+                return True
+
+        with mod._lock:
+            mod._pane_meta[pane_id] = {"backend": "rex", "raw_id": bid, "session_id": sid}
+        with mock.patch.object(mod, "find_rex_bin", return_value="rex"), \
+             mock.patch.object(mod, "_rex_cached_unix_socket", return_value="/tmp/fake.sock"), \
+             mock.patch.object(mod, "_RexUnixRPC", FakeRPC):
+            self.assertEqual(mod.read_pane_output(pane_id, 200, "ansi", source="recent-unwrapped"), "line1\nline2")
+            self.assertTrue(mod.pane_is_alt_screen(pane_id))
+
+            res_ok = mod.scroll_pane(pane_id, "up", 3, col_ratio=0.5, row_ratio=0.4)
+            self.assertEqual(res_ok, {"ok": True, "alt_screen": True})
+            self.assertEqual(sent_parts, [[{"text": "\x1b[<64;51;13M" * 3}]])
+
+            current_modes[0] = primary_modes
+            res_primary = mod.scroll_pane(pane_id, "up", 3)
+            self.assertEqual(res_primary, {"ok": False, "alt_screen": False})
+            self.assertFalse(mod.pane_is_alt_screen(pane_id))
+            self.assertEqual(len(sent_parts), 1)
+
+    def test_relay_scroll_pane_handler_forwards_scroll_and_returns_refreshed_screen(self):
+        with loaded_relay() as relay:
+            pane_id = "rex:block:01a1ecaf-07ab-7a93-bd98-9cea0233f8e9"
+            relay.known_panes.add(pane_id)
+
+            class FakeWS:
+                remote_address = ("127.0.0.1", 12345)
+                request = types.SimpleNamespace(headers={"User-Agent": "test", "Origin": ""})
+                def __init__(self, messages):
+                    self._msgs = iter(messages)
+                    self.sent = []
+                def __aiter__(self):
+                    return self
+                async def __anext__(self):
+                    try:
+                        return next(self._msgs)
+                    except StopIteration:
+                        raise StopAsyncIteration
+                async def send(self, payload):
+                    self.sent.append(json.loads(payload))
+
+            ws = FakeWS([
+                json.dumps({
+                    "type": "scroll_pane",
+                    "pane_id": pane_id,
+                    "direction": "up",
+                    "steps": 5,
+                    "col_ratio": 0.6,
+                    "row_ratio": 0.35,
+                    "read_id": 7,
+                }),
+                json.dumps({"type": "scroll_pane", "pane_id": pane_id, "direction": "sideways"}),
+            ])
+
+            async def run_client():
+                with mock.patch.object(relay, "send_current_snapshot", new=mock.AsyncMock()), \
+                     mock.patch.object(relay.backends, "scroll_pane", return_value={"ok": True, "alt_screen": True}) as sc, \
+                     mock.patch.object(relay.backends, "read_pane_output", return_value="scrolled top\nJump to bottom (click) ↓"), \
+                     mock.patch.object(relay.backends, "pane_is_alt_screen", return_value=True):
+                    await relay.handle_client(ws)
+                    return sc
+
+            sc = asyncio.run(run_client())
+            sc.assert_called_once_with(pane_id, "up", 5, col_ratio=0.6, row_ratio=0.35)
+            cmd = next(m for m in ws.sent if m.get("type") == "command_result" and m.get("command") == "scroll_pane")
+            self.assertEqual(cmd, {"type": "command_result", "command": "scroll_pane", "pane_id": pane_id, "ok": True, "alt_screen": True})
+            content = next(m for m in ws.sent if m.get("type") == "pane_content")
+            self.assertEqual(content["from_scroll"], "up")
+            self.assertTrue(content["alt_screen"])
+            self.assertEqual(content["read_id"], 7)
+            self.assertIn("Jump to bottom", content["content"])
+            err = next(m for m in ws.sent if m.get("type") == "error" and m.get("scope") == "scroll_pane")
+            self.assertEqual(err["message"], "invalid scroll direction")
+
 
 if __name__ == "__main__":
     unittest.main()

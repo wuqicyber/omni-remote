@@ -99,6 +99,7 @@ function showDock(which) {
   document.getElementById('quickDock').style.display = which === 'quick' ? '' : 'none';
   setPressed('keysDockBtn', keys);
   setPressed('quickDockBtn', which === 'quick');
+  if (typeof positionHistoryPanel === 'function') positionHistoryPanel();
   if(window.cue) cue(which ? 'page' : 'tick');
 }
 
@@ -297,6 +298,81 @@ document.getElementById('termContent').addEventListener('scroll', function() {
   mirrorScrollTop = el.scrollTop;
   if (moved && el.scrollTop === 0 && el.scrollHeight > el.clientHeight) loadMore();
 });
+{
+  const tc = document.getElementById('termContent');
+  const clampRowRatio = (el, clientY) => {
+    const r = el.getBoundingClientRect();
+    const raw = r.height > 0 ? (clientY - r.top) / r.height : 0.4;
+    return Math.max(0.15, Math.min(0.72, raw));
+  };
+  const clampColRatio = (el, clientX) => {
+    const r = el.getBoundingClientRect();
+    const raw = r.width > 0 ? (clientX - r.left) / r.width : 0.5;
+    return Math.max(0.05, Math.min(0.95, raw));
+  };
+  tc.addEventListener('wheel', function(e) {
+    if (!paneAltScreen || !activePane || e.ctrlKey || selectionInside(this)) return;
+    if (!e.deltaY || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+    const atTop = this.scrollTop <= 1;
+    const atBottom = this.scrollTop + this.clientHeight >= this.scrollHeight - 1;
+    if ((e.deltaY < 0 && atTop) || (e.deltaY > 0 && atBottom)) {
+      e.preventDefault();
+      const px = e.deltaMode === 1 ? e.deltaY * 28 : e.deltaMode === 2 ? e.deltaY * this.clientHeight : e.deltaY;
+      queueAltPaneScroll(px, clampColRatio(this, e.clientX), clampRowRatio(this, e.clientY));
+    }
+  }, { passive: false });
+  tc.addEventListener('keydown', function(e) {
+    if (kbdCaptureActive || !paneAltScreen || !activePane || isEditableElement(e.target)) return;
+    if (e.key === 'PageUp' && this.scrollTop <= 1) {
+      e.preventDefault();
+      scrollAltPane('up', 8);
+    } else if (e.key === 'PageDown' && this.scrollTop + this.clientHeight >= this.scrollHeight - 1) {
+      e.preventDefault();
+      scrollAltPane('down', 8);
+    } else if (e.ctrlKey && e.key === 'End') {
+      e.preventDefault();
+      scrollAltPane('bottom', 1);
+    }
+  });
+  let altTouch = null;
+  tc.addEventListener('touchstart', function(e) {
+    altTouch = null;
+    if (!paneAltScreen || !activePane || e.touches.length !== 1 || selectionInside(this)) return;
+    const t = e.touches[0];
+    if (t.clientX <= 28) return;
+    altTouch = { id: t.identifier, x: t.clientX, y: t.clientY, lastY: t.clientY, active: false };
+  }, { passive: true });
+  tc.addEventListener('touchmove', function(e) {
+    if (!altTouch || !paneAltScreen || !activePane || e.touches.length !== 1 || selectionInside(this)) return;
+    const t = Array.from(e.touches).find(x => x.identifier === altTouch.id);
+    if (!t) return;
+    const totalDx = t.clientX - altTouch.x;
+    const totalDy = t.clientY - altTouch.y;
+    if (!altTouch.active) {
+      if (Math.abs(totalDy) < 6 || Math.abs(totalDy) < Math.abs(totalDx) * 1.25) return;
+      const atTop = this.scrollTop <= 1;
+      const atBottom = this.scrollTop + this.clientHeight >= this.scrollHeight - 1;
+      if ((totalDy > 0 && atTop) || (totalDy < 0 && atBottom)) {
+        altTouch.active = true;
+        altTouch.lastY = t.clientY;
+        if (e.cancelable) e.preventDefault();
+      } else {
+        return;
+      }
+    }
+    const stepDy = t.clientY - altTouch.lastY;
+    if (Math.abs(stepDy) >= 24) {
+      if (e.cancelable) e.preventDefault();
+      altTouch.lastY = t.clientY;
+      queueAltPaneScroll(-stepDy * 1.6, clampColRatio(this, t.clientX), clampRowRatio(this, t.clientY));
+    } else if (e.cancelable) {
+      e.preventDefault();
+    }
+  }, { passive: false });
+  const endAltTouch = () => { altTouch = null; };
+  tc.addEventListener('touchend', endAltTouch, { passive: true });
+  tc.addEventListener('touchcancel', endAltTouch, { passive: true });
+}
 document.getElementById('historyContent').addEventListener('scroll', function() {
   if (this.scrollTop <= 4) loadOlderHistory();
 });

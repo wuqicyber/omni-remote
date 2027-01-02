@@ -362,7 +362,8 @@ function siblingChip(p, current) {
   name.title = name.textContent;   // the CSS clips it at 32vw; this is where the rest of it lives
   const tail = document.createElement('span');
   tail.className = 'sib-tag';
-  tail.textContent = p.pane_id.split(':').pop();
+  const rawTail = p.pane_id.split(':').pop();
+  tail.textContent = rawTail.length > 10 ? rawTail.slice(-8) : rawTail;
   chip.append(dot, name, tail);
   chip.setAttribute('aria-label',
     `${shell ? 'Terminal' : 'Agent'} ${name.textContent} ${tail.textContent}${current ? ', open' : ''}`);
@@ -500,6 +501,8 @@ function openTerminal(paneId) {
     // the reader was away goes into the box now -- after hideSendError, so its notice stays.
     cancelUploadsExcept(paneId);
     paneLines = PANE_LINES_BASE; paneFollowing = true; userScrolledUp = false;
+    paneAltScreen = false; paneAltScrolledUp = false;
+    if (typeof resetAltScrollQueue === 'function') resetAltScrollQueue();
     // A real switch is one of the two moments the sibling row may place itself; dropping the anchor
     // here is what asks for it, and what keeps a re-entry from asking again.
     sibsAnchoredTo = null;

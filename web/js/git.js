@@ -421,6 +421,7 @@ function hideFileMentionMenu() {
     menu.hidden = true;
     menu.replaceChildren();
   }
+  if (typeof positionHistoryPanel === 'function') positionHistoryPanel();
 }
 
 function renderFileMentionMenu() {
@@ -449,6 +450,7 @@ function renderFileMentionMenu() {
   });
   menu.replaceChildren(...nodes);
   menu.hidden = false;
+  if (typeof positionHistoryPanel === 'function') positionHistoryPanel();
 }
 
 function pickFileMention(path) {

@@ -420,8 +420,7 @@ body { font-family: var(--font-mono); background: var(--bg); color: var(--text);
 .compose-voice[aria-pressed="true"] { background: var(--red); border-color: var(--red); color: var(--on-accent); }
 
 /* Floating scroll-to-bottom FAB & lightweight native toast */
-.scroll-fab { position: absolute; right: 14px; bottom: 96px; z-index: 15; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border); background: color-mix(in srgb, var(--surface) 88%, transparent); color: var(--text); font-size: 1rem; font-weight: 700; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: var(--shadow-md); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); transition: transform 0.14s var(--ease), opacity 0.16s var(--ease); }
-.chat-view .scroll-fab { bottom: 62px; }
+.scroll-fab { position: absolute; right: 14px; bottom: calc(var(--term-bottom-dock, 96px) + 12px); z-index: 15; width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border); background: color-mix(in srgb, var(--surface) 88%, transparent); color: var(--text); font-size: 1rem; font-weight: 700; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: var(--shadow-md); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); transition: transform 0.14s var(--ease), opacity 0.16s var(--ease); }
 .scroll-fab:active { transform: scale(0.9); }
 .omni-toast { position: fixed; left: 50%; bottom: calc(74px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%) translateY(8px); z-index: 260; background: var(--text); color: var(--bg); font-size: 0.75rem; font-weight: 600; padding: 7px 14px; border-radius: 9999px; box-shadow: var(--shadow-md); opacity: 0; pointer-events: none; transition: opacity 0.18s var(--ease), transform 0.18s var(--ease); white-space: nowrap; }
 .omni-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
@@ -640,7 +639,7 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .term-history details.msg.tool[open] > .tool-head .tool-error { white-space: pre-wrap; overflow-wrap: anywhere; max-width: none; }
 .term-history .tool-result { padding-top: 4px; color: var(--muted); font: 0.7rem var(--font-mono); }
 .term-history .tool-full-target { margin: 4px 0 0 14px; color: var(--muted); font: 0.68rem/1.4 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.term-history .tool-output { margin: 4px 0 6px 14px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: color-mix(in srgb, var(--text) 4%, var(--bg)); color: var(--text); font: 0.7rem/1.45 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow-y: auto; }
+.term-history .tool-output { margin: 4px 0 6px 14px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: color-mix(in srgb, var(--text) 4%, var(--bg)); color: var(--text); font: 0.7rem/1.45 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow-y: auto; overscroll-behavior: contain; }
 
 /* The diff. Whitespace is load-bearing here, and the +/- marker lives in its own gutter so the
    code keeps its real indentation. */
@@ -675,6 +674,7 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 .session-name { font-weight: 500; flex: 1; }
 .session-url { font-size: 0.7rem; color: var(--muted); font-family: var(--font-mono); }
 .term-content { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 14px 14px 18px; background: var(--term-bg); color-scheme: dark; font-family: var(--font-term); font-size: var(--term-size, 12.5px); line-height: 1.42; white-space: pre; color: var(--term-text); -webkit-overflow-scrolling: touch; overscroll-behavior: contain; box-shadow: inset 0 1px 0 rgba(255,255,255,0.06); }
+.term-content .term-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .term-content.wrapped { overflow-x: hidden; overflow-y: auto; touch-action: pan-y pinch-zoom; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; line-height: 1.5; }
 /* Shrink filler in Wrap mode, with room left for the right rail/corner. Outside Wrap
    mode all segments stay inline, so ANSI styles and the original columns are preserved. */
@@ -1031,6 +1031,8 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
 /* Desktop */
 @media (min-width: 768px) {
   body { max-width: 960px; margin: 0 auto; padding: 0 max(16px, env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0px) max(16px, env(safe-area-inset-left, 0px)); }
+  .term-content.wrapped .term-col-line .term-frame-pad { font-size: inherit; }
+  .term-content.wrapped .term-col-line .term-col-right { margin-inline-start: 0; }
   /* relative, not static: the history panel is absolutely positioned, and a static parent sent it
      to the viewport instead -- full-bleed and over the app header.
      `top` has to go with the fixed positioning it was written for. Under `relative` it does not
@@ -1091,6 +1093,15 @@ body.compact-term .term-header .term-settings { display: grid; place-items: cent
   body.session-view-open > #agentListView .agents { display: block; padding: 8px 10px 24px; }
   body.session-view-open > .terminal-view.active { grid-column: 2; grid-row: 2; height: auto; min-height: 0; }
   body.session-view-open .term-header .back { display: none; }
+}
+@media (min-width: 960px), (min-width: 768px) and (pointer: coarse) {
+  body.session-view-open > #agentListView .agent { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 4px 9px; }
+  body.session-view-open > #agentListView .agent .dot { margin-top: 5px; }
+  body.session-view-open > #agentListView .agent:not(.shell) .pane-project { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; line-height: 1.32; }
+  body.session-view-open > #agentListView .agent:not(.shell) .meta { flex-wrap: wrap; row-gap: 3px; white-space: normal; }
+  body.session-view-open > #agentListView .agent .card-handle { display: none; }
+  body.session-view-open > #agentListView .agent .card-right { grid-column: 2; justify-content: flex-start; }
+  body.session-view-open > #agentListView .agent .card-timing { max-width: none; text-align: start; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 }
 @media (min-width: 1200px) {
   body { max-width: 1360px; }

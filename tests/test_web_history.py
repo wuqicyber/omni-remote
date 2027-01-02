@@ -1884,6 +1884,55 @@ class WebHistoryPanelTests(unittest.TestCase):
         finally:
             page.close()
 
+    def test_history_filter_jump_buttons_cycle_matching_turns(self):
+        page = _shared["browser"].new_page(viewport={"width": 390, "height": 844})
+        try:
+            page.goto(PAGE)
+            res = page.evaluate("""() => {
+              handleMessage({
+                type: 'agents',
+                agents: [{
+                  pane_id: 'w1:p1', agent: 'claude', label: 'c1', status: 'done',
+                  project: 'proj', host: 'local', workspace_id: 'w1', tab_id: 'w1:t1',
+                  has_session: true, scrollback: 0,
+                }],
+                panes: [],
+              });
+              ws = {readyState: 1, send: () => {}};
+              openTerminal('w1:p1');
+              clearInterval(refreshInterval);
+              if (!isConversationView()) openHistory();
+              handleMessage({
+                type: 'history', pane_id: 'w1:p1', request_id: history_.requestId,
+                total: 3, has_more: false,
+                messages: [
+                  {uuid: 'u1', role: 'user', text: 'find needle one', ts: '2026-01-01T00:00:00Z'},
+                  {uuid: 'a1', role: 'assistant', text: 'reply needle two', ts: '2026-01-01T00:00:01Z'},
+                  {uuid: 'u2', role: 'user', text: 'unrelated', ts: '2026-01-01T00:00:02Z'},
+                ],
+              });
+              toggleHistoryFind();
+              const input = document.getElementById('historyFind');
+              input.value = 'needle';
+              renderHistory();
+              jumpHistoryMatch(1);
+              const first = document.querySelector('#historyTurns .hist-jump-focus')?.textContent || '';
+              jumpHistoryMatch(1);
+              const second = document.querySelector('#historyTurns .hist-jump-focus')?.textContent || '';
+              input.value = 'unrelated';
+              renderHistory();
+              const resetIdx = historyMatchIndex;
+              jumpHistoryMatch(1);
+              const third = document.querySelector('#historyTurns .hist-jump-focus')?.textContent || '';
+              return {first, second, resetIdx, third};
+            }""")
+            self.assertIn("find needle one", res["first"])
+            self.assertIn("reply needle two", res["second"])
+            self.assertEqual(res["resetIdx"], -1)
+            self.assertIn("unrelated", res["third"])
+        finally:
+            page.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

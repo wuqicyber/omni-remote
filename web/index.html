@@ -27,7 +27,7 @@ import { play, bind } from './js/cuelume.js';
 window.cue = play;
 document.addEventListener('DOMContentLoaded', () => bind());
 </script>
-<link rel="stylesheet" href="app.css?v=inbox-2">
+<link rel="stylesheet" href="app.css?v=scroll-2">
 </head>
 <body>
 
@@ -421,27 +421,27 @@ document.addEventListener('DOMContentLoaded', () => bind());
       <input id="snippetNewInput" type="text" placeholder="Add snippet…" autocomplete="off" maxlength="400" onkeydown="if(event.key==='Enter'){event.preventDefault();addCustomSnippet();}" />
       <button type="button" onclick="addCustomSnippet()" data-i18n="Add">Add</button>
     </div>
-    <div id="cmdList" style="overflow-y:auto;padding:4px 12px;"></div>
+    <div id="cmdList" style="flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:4px 12px;"></div>
   </div>
 </div>
 <div id="omniToast" class="omni-toast" role="status" aria-live="polite" style="display:none"></div>
 
-<script src="js/state.js?v=inbox-1"></script>
+<script src="js/state.js?v=scroll-2"></script>
 <script src="js/fleet.js?v=fleet-1"></script>
 <script src="js/qr.js?v=qr-1"></script>
 <script src="js/markdown.js?v=chat-opt-1"></script>
-<script src="js/diff.js?v=inbox-1"></script>
+<script src="js/diff.js?v=scroll-1"></script>
 <script src="js/triage.js?v=inbox-1"></script>
-<script src="js/omni.js?v=inbox-1"></script>
+<script src="js/omni.js?v=scroll-2"></script>
 <script src="js/spaces.js?v=inbox-1"></script>
-<script src="js/cards.js?v=inbox-1"></script>
+<script src="js/cards.js?v=scroll-1"></script>
 <script src="js/pane-search.js?v=inbox-1"></script>
-<script src="js/mirror.js?v=inbox-1"></script>
-<script src="js/git.js?v=git-1"></script>
-<script src="js/chat.js?v=queue-refresh-1"></script>
+<script src="js/mirror.js?v=scroll-2"></script>
+<script src="js/git.js?v=scroll-1"></script>
+<script src="js/chat.js?v=scroll-2"></script>
 <script src="js/upload.js?v=codex-mobile-2"></script>
 <script src="js/replies.js?v=chat-opt-1"></script>
-<script src="js/nav.js"></script>
+<script src="js/nav.js?v=scroll-2"></script>
 <script src="js/palette.js?v=chat-opt-2"></script>
 <script src="js/push.js"></script>
 </body>
